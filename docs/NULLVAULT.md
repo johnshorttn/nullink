@@ -242,7 +242,8 @@ Server-side catalog entries `power-low`, `power-medium`, `power-hard` (group "Re
 prod allowlist; without the root helper socket every run returns `needs_privilege`). The list carries per-action flags
 (`destructive`, `danger`, `requires_confirm`, `requires_biometric`, `expected_downtime_s`, `reboot_window_s`,
 `cooldown_s`), and the app renders from those alone. A run is the usual fingerprint-signed device request (purpose `action`);
-the server sends a fixed verb to `/run/nullink-power/power.sock` (root helper in `deploy/nullink-power/`). Cooldowns
+the server sends a fixed op to `/run/nulldo-bridge/bridge.sock` (root socket-activated bridge in `deploy/nulldo-bridge/`),
+which runs the shared `nulldo reboot-low|medium|hard` verbs (also used by the direct-SSH fallback). Cooldowns
 (Low 2 min, Medium 10 min, Hard 30 min) are persisted, so a Nullink restart does not reset them; a refusal is 429
 `cooldown` with `retry_after_s`. Everything is audited. Rollout, the exact Medium unit list and rollback:
 `docs/REBOOT-ACTIONS-PROD-PLAN.md`.

@@ -4,8 +4,10 @@
 Server: off by default (not in any allowlist; prod allowlist unchanged), listed with flags only when allowlisted,
 fingerprint-signed run (purpose "action") like every other action, a fixed verb to the root helper socket (never a
 command line), "needs_privilege" when the helper is absent, persisted cooldown (Hard 30 min), audit + chained log for
-request/result/refusal. Helper (deploy/nullink-power): peer must be nullink, fixed verbs, root-side cooldown, Medium
-plan excludes the DeepSeek bridge and the admin/recovery plane, Nullink restarts last."""
+request/result/refusal. Bridge (deploy/nulldo-bridge): peer must be nullink, fixed ops. nulldo reboot-*: shared
+root-side cooldown, one Medium list (incl. nullmail; excludes the DeepSeek bridge, the admin/recovery plane, the mail
+delivery plane and the watchdog/sysrq pieces), docker restart only with the Redroid cap kept, Nullink restarts last,
+and the watchdog's `nulldo restart` path unchanged."""
 import importlib.machinery
 import importlib.util
 import json
@@ -294,9 +296,42 @@ class NulldoTests(TestCase):
         self.assertIn(["/usr/bin/docker", "restart", "-t", "30", "nullink-redroid"], self.ran)
         for never in ("nullink-deepseek-bridge.service", "nullink-master-gateway.service", "nullink-master-worker.service",
                       "nullink-oauth-gateway.service", "nullink-recovery-broker.service", "nullink-recovery-web.service",
-                      "nullink-ssh.service", "nullink-deploy-hook.service", "nullmail.service", "caddy.service",
-                      "tailscaled.service"):
+                      "nullink-ssh.service", "nullink-deploy-hook.service", "caddy.service", "tailscaled.service",
+                      "nullmail-control.service", "nullmail-submission.service", "nullmail-google-proxy.service",
+                      "postfix.service", "nullink-watchdog.service", "nullink-watchdog.timer", "sysrq-lock.service",
+                      "sysrq-lock.timer"):
             self.assertNotIn(never, units)
+        self.assertEqual(self.n.MEDIUM_UNITS, [
+            "nullink-slack-events.service", "nullink-chatgpt-bridge.service", "chatgpt-end-watch.service",
+            "chatgpt-end-watch-control.service", "nullink-inbox-wake.service", "nullink-a2a.service", "nullink-mcp.service",
+            "nullink-replit.service", "nullink-rt.service", "nullmail.service"])
+        flat = " ".join(" ".join(a) for a in self.ran)
+        self.assertNotIn("compose", flat); self.assertNotIn("docker update", flat); self.assertNotIn("sysrq", flat)
+
+    def test_redroid_cap_kept_and_reapplied_if_it_drifted(self):
+        caps = {"nullink-redroid": ["800000000 256", "0 0"], "nullink-ws-scrcpy": ["0 0", "0 0"]}
+        def run(argv, timeout=60):
+            self.ran.append(argv)
+            if argv[1] == "inspect":
+                return 0, caps[argv[-1]].pop(0) + "\n", ""
+            return 0, "", ""
+        self.n.run = run
+        self.assertEqual(self.call("root", "reboot-medium")[0], 3)            # reported, not silent
+        self.assertIn(["/usr/bin/docker", "update", "--cpus=0.8", "--cpu-shares=256", "nullink-redroid"], self.ran)
+        self.assertFalse(any(a[1] == "update" and a[-1] == "nullink-ws-scrcpy" for a in self.ran))
+        # unchanged cap: no update, rc 0
+        self.ran = []; caps["nullink-redroid"] = ["800000000 256", "800000000 256"]; caps["nullink-ws-scrcpy"] = ["0 0", "0 0"]
+        self.n.REBOOT_STATE = str(self.d / "nulldo" / "reboot2.json")
+        self.assertEqual(self.call("root", "reboot-medium")[0], 0)
+        self.assertFalse(any(a[1] == "update" for a in self.ran))
+
+    def test_watchdog_restart_path_unchanged(self):
+        # nullink-watchdog (root, no sudo) runs `nulldo restart`; it must not be touched by the reboot-tier cooldown
+        self.assertEqual(self.call("nvoob", "reboot-low")[0], 0)
+        self.ran = []
+        self.assertEqual(self.call("root", "restart")[0], 0)
+        self.assertEqual(self.ran, [["/usr/bin/systemctl", "restart", "nullink.service"]])
+        self.assertEqual(self.call("root", "restart")[0], 0)
 
     def test_hard_schedules_reboot(self):
         self.assertEqual(self.call("nvoob", "reboot-hard")[0], 0)

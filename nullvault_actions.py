@@ -92,8 +92,8 @@ CATALOG.update({
                   "privilege": "power", "verb": "low", "oob": "low", "timeout": 15, "limit": (1, 120), "params": {},
                   "destructive": True, "danger": "medium", "expected_downtime_s": 60, "reboot_window_s": 180, "cooldown_s": 120},
     "power-medium": {"label": "Medium reboot", "group": "Reboot",
-                     "description": "Restarts Nullink, Redroid and the bot services (not the DeepSeek bridge). Back in a few minutes.",
-                     "confirm": "Medium reboot: restart Nullink, Redroid and the bot services now? Bots stop mid-task and Redroid "
+                     "description": "Restarts Nullink, Redroid, Nullmail and the bot services (not the DeepSeek bridge). Back in a few minutes.",
+                     "confirm": "Medium reboot: restart Nullink, Redroid, Nullmail and the bot services now? Bots stop mid-task and Redroid "
                                 "restarts; expect a few minutes of downtime. The DeepSeek bridge is left alone.",
                      "privilege": "power", "verb": "medium", "oob": "medium", "timeout": 15, "limit": (1, 600), "params": {},
                      "destructive": True, "danger": "medium", "expected_downtime_s": 240, "reboot_window_s": 600, "cooldown_s": 600},
