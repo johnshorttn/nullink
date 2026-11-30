@@ -1,4 +1,4 @@
-# NullVault direct-SSH fallback (c): install and rollback (PROPOSAL, needs John's OK)
+# NullVault direct-SSH fallback (c): install and rollback (APPROVED by John 2026-11-30 11:29 AM ET)
 
 From `PROPOSAL-WATCHDOG-OOB-REBOOT.md` §(c). John's choices (2026-11-30 10:27 AM ET):
 * **One Ed25519 key per action** (Low, Medium, Hard), each forced to its own action.
@@ -11,7 +11,7 @@ From `PROPOSAL-WATCHDOG-OOB-REBOOT.md` §(c). John's choices (2026-11-30 10:27 A
 * The new host pieces are not touched. nullink-watchdog keeps calling the unchanged `nulldo restart`. softdog is left
   to PID 1. Hard is a plain `systemctl reboot`, and sysrq is never used.
 
-Nothing here is installed. No sshd_config, firewall, Caddy, DNS or Nullink-unit changes.
+No sshd_config, firewall, Caddy, DNS or Nullink-unit changes.
 
 ## Pieces (all in the repo)
 
