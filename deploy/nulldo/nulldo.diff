@@ -1,6 +1,6 @@
 --- nulldo.prod-b245923d	2026-11-30 10:37:12.737397787 -0500
-+++ nulldo	2026-11-30 10:37:12.737397787 -0500
-@@ -18,12 +18,60 @@
++++ nulldo	2026-11-30 11:20:36.135659077 -0500
+@@ -18,12 +18,65 @@
                           NAME in: vault-data-key, slack-morc-token, slack-morc-signing-secret,
                                    mcpgw-forward-secret
    actions                list the actions
@@ -36,12 +36,17 @@
 +# ---- reboot tiers: the ONLY copy of the Medium list (quick actions and direct SSH both land here).
 +# Excluded on purpose: nullink-deepseek-bridge (John: leave DeepSeek alone); the admin/recovery plane
 +# (nullink-master-gateway, nullink-master-worker, nullink-oauth-gateway, nullink-interserver-broker, nullink-recovery-*,
-+# nullink-ssh, nullink-deploy-hook); mail (nullmail*, opendkim, postfix); storycast*, linguasheet, mcp-gateway/mcpgw-*,
-+# sentinel, postgresql, guacamole*, caddy, tailscaled.
++# nullink-ssh, nullink-deploy-hook); the mail delivery plane (nullmail-control, nullmail-submission, nullmail-google-proxy,
++# nullmail-review-relay, opendkim, postfix); storycast*, linguasheet, mcp-gateway/mcpgw-*, sentinel, postgresql,
++# guacamole*, caddy, tailscaled; and the host safety pieces (nullink-watchdog.timer, softdog, sysrq-lock.timer).
++# nullmail.service (the web mailbox, User=nullmail) IS included: restarting it does not restart the units it Requires=.
 +MEDIUM_UNITS = ["nullink-slack-events.service", "nullink-chatgpt-bridge.service", "chatgpt-end-watch.service",
 +                "chatgpt-end-watch-control.service", "nullink-inbox-wake.service", "nullink-a2a.service",
-+                "nullink-mcp.service", "nullink-replit.service", "nullink-rt.service"]
++                "nullink-mcp.service", "nullink-replit.service", "nullink-rt.service", "nullmail.service"]
 +MEDIUM_CONTAINERS = ["nullink-redroid", "nullink-ws-scrcpy"]
++# Containers restart with `docker restart` ONLY (never compose: that would recreate them and drop the live caps).
++# The Redroid cap (0.8 CPU / 256 shares) must survive: read before, verify after, re-apply the same values if it drifted.
++CAP_FMT = "{{.HostConfig.NanoCpus}} {{.HostConfig.CpuShares}}"
 +NEVER_RESTART = {"nullink-deepseek-bridge.service"}
 +COOLDOWN_S = {"low": 120, "medium": 600, "hard": 1800}
 +REBOOT_STATE = "/var/lib/nulldo/reboot.json"
@@ -63,7 +68,7 @@
  ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
  CRED_FILES = {
      "vault-data-key": "/etc/nullink/vault/data.key",
-@@ -134,12 +182,243 @@
+@@ -134,12 +187,254 @@
  def a_actions(args):
      if args:
          raise ValueError("actions takes no arguments")
@@ -151,15 +156,26 @@
 +        if rc:
 +            bad.append(u)
 +    for c in MEDIUM_CONTAINERS:
++        _, before, _ = run(["/usr/bin/docker", "inspect", "-f", CAP_FMT, c], timeout=20)
 +        rc, _, _ = run(["/usr/bin/docker", "restart", "-t", "30", c], timeout=150)
 +        if rc:
 +            bad.append(c)
++        _, after, _ = run(["/usr/bin/docker", "inspect", "-f", CAP_FMT, c], timeout=20)
++        if before.split() != after.split() and _cap_ok(before):
++            nano, shares = before.split()
++            run(["/usr/bin/docker", "update", f"--cpus={int(nano) / 1e9:g}", f"--cpu-shares={int(shares)}", c], timeout=30)
++            bad.append(c + ":cap_reapplied")
 +    rc, _, _ = run(["/usr/bin/systemctl", "restart", UNIT], timeout=90)
 +    if rc:
 +        bad.append(UNIT)
 +    st = _wait_health()
 +    print(f"medium restarted; failed={','.join(bad) or 'none'}; health {st}")
 +    return (0 if not bad and st == 200 else 3), f"medium_failed_{len(bad)}_health_{st}"
++
++
++def _cap_ok(s):
++    p = s.split()
++    return len(p) == 2 and all(x.isdigit() for x in p) and p != ["0", "0"]
 +
 +
 +def a_reboot_hard(args):
@@ -309,7 +325,7 @@
  
  
  def main() -> int:
-@@ -155,6 +434,14 @@
+@@ -155,6 +450,14 @@
          log(who, action, args, "refused_caller", 126)
          print("nulldo: caller not allowed", file=sys.stderr)
          return 126
