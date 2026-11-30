@@ -217,3 +217,11 @@ import. It would show up as an alert saying import needed. Then I sync and proce
 - **Submit CLI.** `nullvault.py import-submit --file-ref config-signing-key` (as nullink) seals the config-signing key
   file, read in memory only, and submits it as "NullVault settings-signing key (v12)" with the Forge token
   (`secrets/nullvault_import_forge.token`). Only named references exist; no paths. It prints ids only.
+
+## 0.9.0: item types in the import queue (app 0.9.0-test, versionCode 14)
+
+- **Types.** `type` can be a legacy id (`login`, `note`, `secret`, `key`), a built-in template id (`nv.<name>`) or a custom template id (`c.<name>`), matching `^(nv|c)\.[a-z0-9_]{1,40}$`. `validate_doc` checks the structure and never echoes values.
+- **Doc v2.** `{"v":2,"type":"nv.server","title":"…","fields":{"host":"…","password":"…"},"extra":[{"label":"…","kind":"text","value":"…"}],"notes":"multi-line…","tags":["…"],"template":{…optional custom def…}}`. It is sealed exactly like v1 (X25519-HKDF-SHA256-A256GCM). The server only stores ciphertext.
+- **Submit CLI.** `nullvault.py import-submit-doc --doc-file -` (as nullink) reads the JSON doc on stdin, seals it to the approved device and prints only the import id, type and status. It returns exit 2 for an invalid doc. Use `--check` to validate only.
+- **No server schema change.** Typed records travel inside the E2E entry blob, so sync and backups are unchanged. Existing legacy and E2E entries need no migration. A 0.8.0 phone shows v2 imports as "unsupported import version" until it's updated.
+- **Pinning.** Prod still pins versionCodes ≤13, so a vc14 build syncs only after John OKs adding the pin.

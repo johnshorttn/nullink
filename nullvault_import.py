@@ -48,7 +48,17 @@ server = None
 TOKEN_PREFIX = "nlvi_"
 ALG = "X25519-HKDF-SHA256-A256GCM"
 INFO = b"nullvault-import-v1"
-TYPES = ("login", "note", "secret", "key")
+TYPES = ("login", "note", "secret", "key")          # 0.8.0 words (still accepted)
+# 0.9.0 (John via Morc 2026-11-29 "Add all and custom record types"): any built-in ("nv.server") or custom ("c.vnc_box")
+# record type. The server never sees the fields; the type is non-secret metadata shown on the alert and review card.
+TYPE_RE = re.compile(r"^(nv|c)\.[a-z0-9_]{1,40}$")
+FIELD_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+KINDS = ("text", "multiline", "concealed", "url", "email", "phone", "date", "month_year", "number", "port", "select",
+         "toggle", "totp", "file", "reference")
+
+
+def type_ok(t) -> bool:
+    return isinstance(t, str) and (t in TYPES or bool(TYPE_RE.match(t)))
 EXPIRY_SEC = 7 * 86400
 HISTORY_SEC = 30 * 86400
 MAX_TITLE = 120
@@ -391,7 +401,7 @@ def _submit(h, s: dict):
     if set(b) - {"import_id", "title", "type", "sealed"}:
         return h._json(400, {"error": "bad_request", "message": "unknown fields"})
     iid, title, typ, sealed = str(b.get("import_id") or ""), _clean_title(b.get("title")), b.get("type"), b.get("sealed")
-    if not ID_RE.match(iid) or title is None or typ not in TYPES or not isinstance(sealed, dict) \
+    if not ID_RE.match(iid) or title is None or not type_ok(typ) or not isinstance(sealed, dict) \
             or not 1 <= len(sealed) <= nv.device_cap():
         return h._json(400, {"error": "bad_request"})
     if not keys_for_submitters():
@@ -596,14 +606,83 @@ def _ref_plaintext(ref: str) -> tuple[str, str, dict]:
     return "NullVault settings-signing key (v12)", "key", fields
 
 
-def submit_ref(ref: str, token_file: str, base: str = "http://127.0.0.1:8766", device_id: str | None = None,
-               urlopen=None, host: str | None = None) -> dict:
-    """Seals a named server file to the published phone key(s) and submits it with the import token.
-    Returns only non-secret results. Refuses unless a published key verifies against its device's K_dev."""
+def _texts(v, what: str, limit: int = 20) -> list:
+    vs = [v] if isinstance(v, str) else v
+    if not isinstance(vs, list) or not all(isinstance(x, str) for x in vs):
+        raise ValueError(f"{what} must be text or a list of text")
+    if len(vs) > limit:
+        raise ValueError(f"too many values for {what}")
+    return vs
+
+
+def validate_doc(doc) -> tuple[str, str]:
+    """Checks a plaintext import document BEFORE it is sealed (same rules as the phone's BotImport.parse).
+    -> (title, type). Raises ValueError with a message that never contains field values.
+
+    v1 (0.8.0): {"v":1, "type", "title", "fields": {name: text}} (<= 50 fields). A template id as type ("nv.server")
+      makes the phone save a typed record; a "notes" field becomes the record's Notes.
+    v2 (0.9.0): {"v":2, "type", "title", "fields": {field_id: text | [text]}, "extra": [{"label","kind","value"|"values"}],
+      "notes": text, "tags": [text], "template": {custom template definition, id == type}}.
+    """
+    if not isinstance(doc, dict):
+        raise ValueError("document must be a JSON object")
+    v, typ, title = doc.get("v"), doc.get("type"), doc.get("title")
+    if v not in (1, 2):
+        raise ValueError("v must be 1 or 2")
+    if not type_ok(typ):
+        raise ValueError("type must be login/note/secret/key or a record type like nv.server or c.my_type")
+    if _clean_title(title) is None:
+        raise ValueError(f"title must be 1..{MAX_TITLE} characters")
+    fields = doc.get("fields", {} if v == 2 else None)
+    if not isinstance(fields, dict):
+        raise ValueError("fields must be an object")
+    if v == 1:
+        if set(doc) - {"v", "type", "title", "fields"}:
+            raise ValueError("unknown top-level keys for v1 (use v2 for notes/extra/template)")
+        if len(fields) > 50 or not all(isinstance(k, str) and isinstance(x, str) for k, x in fields.items()):
+            raise ValueError("v1 fields must be at most 50 name: text pairs")
+        return title, typ
+    if set(doc) - {"v", "type", "title", "fields", "extra", "notes", "tags", "template"}:
+        raise ValueError("unknown top-level keys")
+    if len(fields) > 120:
+        raise ValueError("too many fields")
+    for k, x in fields.items():
+        if not isinstance(k, str) or not FIELD_ID_RE.match(k):
+            raise ValueError("field ids must be lowercase letters, digits or _ (start with a letter)")
+        _texts(x, "field " + k)
+    extra = doc.get("extra", [])
+    if not isinstance(extra, list) or len(extra) > 50:
+        raise ValueError("extra must be a list of at most 50 fields")
+    for i, e in enumerate(extra):
+        if not isinstance(e, dict) or not isinstance(e.get("label"), str) or not e["label"].strip() \
+                or e.get("kind", "text") not in KINDS or set(e) - {"label", "kind", "value", "values"}:
+            raise ValueError(f"extra field {i + 1} needs a label and a known kind")
+        _texts(e.get("values", e.get("value", [])), f"extra field {i + 1}")
+    _texts(doc.get("notes", ""), "notes", 1)
+    _texts(doc.get("tags", []), "tags", 10)
+    t = doc.get("template")
+    if t is not None:
+        if not isinstance(t, dict) or t.get("id") != typ or not typ.startswith("c."):
+            raise ValueError("template must be a custom template whose id equals type (c.*)")
+        if not isinstance(t.get("label"), str) or not isinstance(t.get("sections"), list):
+            raise ValueError("template needs a label and sections")
+        ids = []
+        for sec in t["sections"]:
+            if not isinstance(sec, dict) or not isinstance(sec.get("fields"), list):
+                raise ValueError("template sections need fields")
+            for f in sec["fields"]:
+                if not isinstance(f, dict) or not FIELD_ID_RE.match(str(f.get("id", ""))) or f.get("kind", "text") not in KINDS:
+                    raise ValueError("template fields need an id and a known kind")
+                ids.append(f["id"])
+        if len(ids) != len(set(ids)):
+            raise ValueError("template field ids must be unique")
+    return title, typ
+
+
+def _submit_plaintext(build, token_file: str, base: str, device_id, urlopen, host) -> dict:
+    """Shared by submit_ref / submit_doc: fetch + verify published keys, seal [build()] -> (title, type, pt) per device."""
     import urllib.error
     import urllib.request
-    if ref not in FILE_REFS:
-        raise ValueError("unknown file reference (allowed: " + ", ".join(sorted(FILE_REFS)) + ")")
     op = urlopen or urllib.request.urlopen
     tok = Path(token_file).read_text(encoding="ascii").strip()
 
@@ -630,12 +709,36 @@ def submit_ref(ref: str, token_file: str, base: str = "http://127.0.0.1:8766", d
     if not good:
         return {"ok": False, "step": "keys", "error": "no_verified_import_key", "published": len(keys)}
     submitter = js["submitter"]
-    title, typ, fields = _ref_plaintext(ref)
+    title, typ, pt = build()
     iid = secrets.token_hex(16)
-    pt = json.dumps({"v": 1, "type": typ, "title": title, "fields": fields}, sort_keys=True, separators=(",", ":")).encode()
-    fields.clear()
     sealed = {k["device_id"]: seal(base64.b64decode(k["pub"]), pt, iid, submitter, k["device_id"]) for k in good}
     del pt
     st, js = call("POST", "/api/vault/import/submit", {"import_id": iid, "title": title, "type": typ, "sealed": sealed})
     return {"ok": st == 201, "status": st, "import_id": iid, "devices": sorted(sealed), "kids": [k["kid"] for k in good],
             "error": js.get("error"), "expires_at": js.get("expires_at")}
+
+
+def submit_ref(ref: str, token_file: str, base: str = "http://127.0.0.1:8766", device_id: str | None = None,
+               urlopen=None, host: str | None = None) -> dict:
+    """Seals a named server file to the published phone key(s) and submits it with the import token.
+    Returns only non-secret results. Refuses unless a published key verifies against its device's K_dev."""
+    if ref not in FILE_REFS:
+        raise ValueError("unknown file reference (allowed: " + ", ".join(sorted(FILE_REFS)) + ")")
+
+    def build():
+        title, typ, fields = _ref_plaintext(ref)
+        pt = json.dumps({"v": 1, "type": typ, "title": title, "fields": fields}, sort_keys=True, separators=(",", ":")).encode()
+        fields.clear()
+        return title, typ, pt
+    return _submit_plaintext(build, token_file, base, device_id, urlopen, host)
+
+
+def submit_doc(doc: dict, token_file: str, base: str = "http://127.0.0.1:8766", device_id: str | None = None,
+               urlopen=None, host: str | None = None) -> dict:
+    """0.9.0: seal any typed record document (validate_doc) to the published phone key(s) and submit it. The phone shows
+    it as "Import needed"; John approves or rejects it there. Returns only non-secret results."""
+    title, typ = validate_doc(doc)
+    pt = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    if len(pt) > MAX_CT - 64:
+        raise ValueError("document is too large")
+    return _submit_plaintext(lambda: (title, typ, pt), token_file, base, device_id, urlopen, host)

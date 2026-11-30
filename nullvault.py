@@ -1364,6 +1364,12 @@ def main(argv):
     isub.add_argument("--file-ref", required=True, choices=["config-signing-key"])
     isub.add_argument("--token-file", default=None); isub.add_argument("--device-id", default=None)
     isub.add_argument("--base", default="http://127.0.0.1:8766"); isub.add_argument("--host", default=None)
+    idoc = sub.add_parser("import-submit-doc", help="0.9.0: seal a typed record document (JSON on stdin or --doc-file) to the "
+                          "published phone key and submit it; values are never printed")
+    idoc.add_argument("--doc-file", default="-", help="path to the JSON document, or - for stdin (default)")
+    idoc.add_argument("--token-file", default=None); idoc.add_argument("--device-id", default=None)
+    idoc.add_argument("--base", default="http://127.0.0.1:8766"); idoc.add_argument("--host", default=None)
+    idoc.add_argument("--check", action="store_true", help="validate only; nothing is sealed or sent")
     args = ap.parse_args(argv)
     server.ensure_dirs()
     if args.cmd == "pin-add":
@@ -1436,6 +1442,24 @@ def main(argv):
                 print(iid, x["status"], x["submitter"], x["type"], x["title"][:60], time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(x["created_at"])))
         elif args.cmd == "import-purge":
             print(f"purged {imp.purge()}")
+        elif args.cmd == "import-submit-doc":
+            raw = sys.stdin.read() if args.doc_file == "-" else Path(args.doc_file).read_text(encoding="utf-8")
+            try:
+                doc = json.loads(raw)
+                del raw
+                if args.check:
+                    title, typ = imp.validate_doc(doc)
+                    print(json.dumps({"ok": True, "check": True, "type": typ, "title": title}, sort_keys=True))
+                    return 0
+                tf = args.token_file or os.environ.get("NULLVAULT_IMPORT_TOKEN_FILE") or str(server.BASE / "secrets" / "nullvault_import_forge.token")
+                r = imp.submit_doc(doc, tf, args.base, args.device_id, host=args.host)
+            except ValueError as e:     # json errors are ValueError too; messages never echo field values
+                print(json.dumps({"ok": False, "error": "invalid_document", "message": str(e)[:200] if not isinstance(e, json.JSONDecodeError) else "not valid JSON"}, sort_keys=True))
+                return 2
+            finally:
+                doc = None
+            print(json.dumps(r, sort_keys=True))
+            return 0 if r.get("ok") else 1
         else:
             tf = args.token_file or os.environ.get("NULLVAULT_IMPORT_TOKEN_FILE") or str(server.BASE / "secrets" / "nullvault_import_forge.token")
             r = imp.submit_ref(args.file_ref, tf, args.base, args.device_id, host=args.host)
