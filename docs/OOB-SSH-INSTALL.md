@@ -32,7 +32,7 @@ User `nvoob`: system user with its own group, password locked, shell `/bin/sh` (
 ## sudoers: `/etc/sudoers.d/nullvault-oob` (`visudo -c -f` passes locally)
 
 ```
-Defaults:nvoob !requiretty, env_reset, !lecture
+Defaults:nvoob env_reset, !lecture
 nvoob ALL=(root) NOPASSWD: /usr/local/sbin/nulldo reboot-low "", /usr/local/sbin/nulldo reboot-medium "", /usr/local/sbin/nulldo reboot-hard ""
 ```
 `""` means no arguments are allowed. `/etc/sudoers.d/nullink-nulldo` is unchanged.

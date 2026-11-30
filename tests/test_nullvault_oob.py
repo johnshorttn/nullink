@@ -127,6 +127,11 @@ class SudoersTests(TestCase):
                                  '/usr/local/sbin/nulldo reboot-medium "", /usr/local/sbin/nulldo reboot-hard ""'])
         self.assertNotIn("ALL)", self.path.read_text().replace("(root)", ""))
 
+    def test_only_settings_sudo_rs_knows(self):
+        # prod is sudo-rs 0.2.13 (2026-11-30 dry run): "unknown setting: 'requiretty'" makes the whole file invalid
+        d = [l for l in self.path.read_text().splitlines() if l.startswith("Defaults")]
+        self.assertEqual(d, ["Defaults:nvoob env_reset, !lecture"])
+
 
 class SetupScriptTests(TestCase):
     def test_dry_run_changes_nothing_and_never_touches_sshd(self):
