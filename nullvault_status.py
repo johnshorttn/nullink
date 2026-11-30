@@ -14,6 +14,14 @@ Monitor fix (2026-11-23): a failed `systemctl show` (timeout/OSError/empty outpu
 DOWN; a DOWN alert needs DOWN_CONFIRM consecutive real failed readings, and "is back" only follows an alerted DOWN.
 Left out because they need privileges nullink does not have: other units' journal errors, docker container state
 (docker socket), SMART/disk health, other users' process details, failed-login counts.
+
+Privileged health (PROPOSAL 2026-11-30, John 1:48 PM ET "Add them"; docs/HEALTH-PRIVILEGED-INSTALL-PLAN.md). Flag
+NULLVAULT_STATUS_PRIV=1 (default OFF). GET /api/vault/status/privileged (device Bearer nvd_ only; the background
+status-only token cannot read it) asks the root nulldo-bridge for five fixed, argument-free, read-only ops
+(health-journal|docker|smart|users|logins). Nullink is NOT added to adm, systemd-journal or docker. Each op returns
+a sanitized, size-capped JSON summary that nulldo caches root-side; this module caches again (PRIV_TTL) and
+rate-limits per device, so the phone cannot hammer the host. With the flag off, or the bridge op missing, the old
+"omitted" list / a per-section "unavailable" reason is shown instead.
 """
 from __future__ import annotations
 
@@ -49,6 +57,14 @@ OMITTED = ["journal errors of other units (needs adm/systemd-journal group)",
            "docker container state (needs the docker socket)",
            "SMART / disk hardware health (needs root)",
            "other users' process details and failed-login counts (needs root)"]
+PRIV_SECTIONS = {"journal": "health-journal", "docker": "health-docker", "disks": "health-smart",
+                 "users": "health-users", "logins": "health-logins"}
+PRIV_TTL = 60
+PRIV_TIMEOUT = 45
+PRIV_MAX = 16384
+PRIV_DEVICE_LIMIT = (30, 600)
+_priv_cache: dict = {}
+_priv_limits = None
 _UNIT = re.compile(r"^[A-Za-z0-9@_.:-]{1,80}$")
 _lock = threading.RLock()
 _cache: dict = {"t": 0.0, "data": None}
@@ -252,7 +268,8 @@ def collect(force: bool = False) -> dict:
     data = {"server_label": ext.server_label(), "time": _now_iso(now),
             "health": {"ok": True, "services_ok": (all(s["ok"] for s in raw) if not failed else None) if raw else None,
                        "down": [s["name"] for s in raw if s["ok"] is False], "check_failed": failed},
-            **hm, "services": svcs, "tokens": tokens, "omitted": OMITTED}
+            **hm, "services": svcs, "tokens": tokens, "omitted": [] if priv_enabled() else OMITTED,
+            "privileged": priv_enabled()}
     with _lock:
         _cache.update(t=now, data=data)
     return data
@@ -382,6 +399,56 @@ def start_monitor() -> bool:
     return True
 
 
+# ---------------------------------------------------------------- privileged health (root bridge, read-only)
+
+def priv_enabled() -> bool:
+    return os.environ.get("NULLVAULT_STATUS_PRIV", "0") == "1"
+
+
+def priv_bridge(op: str, device: str) -> dict:  # tests patch this
+    import uuid
+    import nullvault_actions as act
+    return act.bridge_call(op, uuid.uuid4().hex, device, PRIV_TIMEOUT)
+
+
+def _priv_one(section: str, device: str, now: float) -> dict:
+    op = PRIV_SECTIONS[section]
+    with _lock:
+        hit = _priv_cache.get(section)
+        if hit and 0 <= now - hit[0] < PRIV_TTL:
+            return hit[1]
+    try:
+        rep = priv_bridge(op, device)
+    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+        res = {"available": False, "reason": "bridge_not_installed"}
+    except (OSError, ValueError) as e:
+        res = {"available": False, "reason": "bridge_error_" + type(e).__name__}
+    else:
+        data = rep.get("result") if isinstance(rep, dict) else None
+        if rep.get("error") == "unknown_op":
+            res = {"available": False, "reason": "not_installed"}   # bridge present, health ops not installed yet
+        elif not rep.get("accepted") or not isinstance(data, dict):
+            res = {"available": False, "reason": str(rep.get("error") or "failed")[:40]}
+        elif len(json.dumps(data)) > PRIV_MAX:
+            res = {"available": False, "reason": "too_large"}
+        else:
+            ok = data.get("available", True) is not False and data.get("ok", True) is not False
+            res = {**data, "available": ok, **({} if ok else {"reason": str(data.get("reason") or data.get("error") or "failed")[:40]})}
+    with _lock:
+        _priv_cache[section] = (now, res)
+    return res
+
+
+def privileged(device: str, now: float | None = None) -> dict:
+    from concurrent.futures import ThreadPoolExecutor
+    now = time.time() if now is None else now
+    with ThreadPoolExecutor(max_workers=len(PRIV_SECTIONS)) as ex:
+        futs = {k: ex.submit(_priv_one, k, device, now) for k in PRIV_SECTIONS}
+        sections = {k: f.result() for k, f in futs.items()}
+    import nullvault_ext as ext
+    return {"server_label": ext.server_label(), "time": _now_iso(now), "ttl_s": PRIV_TTL, **sections}
+
+
 # ---------------------------------------------------------------- HTTP
 
 def route(h, method: str, path: str):
@@ -392,6 +459,20 @@ def route(h, method: str, path: str):
         if not d:
             return
         return h._json(200, collect())
+    if path == "/api/vault/status/privileged" and method == "GET":
+        if not priv_enabled():
+            return h._json(404, {"error": "not_found"})
+        d = nv._device_from_bearer(h)  # full device token only: the background status token (nvs_) is refused
+        if not d:
+            return
+        global _priv_limits
+        if _priv_limits is None:
+            import nullvault_ext as ext
+            _priv_limits = ext.RateLimit()
+        if not _priv_limits.hit("dev:" + d["device_id"], *PRIV_DEVICE_LIMIT):
+            return h._json(429, {"error": "rate_limited"})
+        server.vault_audit("device_status_privileged", device=d["device_id"], ip=nv._ctx(h)[0])
+        return h._json(200, privileged(d["device_id"]))
     if path == "/api/vault/status/token" and method == "POST":
         r = nv._verify_device_request(h, "status")
         if not r:

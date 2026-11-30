@@ -29,6 +29,7 @@ versionCode, wrong signing cert or APK hash (reported or attested), `debuggable`
 | `NULLVAULT_FILES` | `0` | `1` adds device Files access (fingerprint files session, Range downloads, signed uploads/deletes) |
 | `NULLVAULT_STATUS` | `0` | `1` adds the device server-status card (`GET /api/vault/status`, status-only `nvs_` tokens) and the down-alert monitor |
 | `NULLVAULT_STATUS_SERVICES` | built-in list | comma list of systemd units to show (or `data/nullvault/status_services.json`) |
+| `NULLVAULT_STATUS_PRIV` | `0` | `1` adds `GET /api/vault/status/privileged` (journal errors, containers, disks/SMART, users/processes, failed logins) through the root nulldo-bridge; needs the health-* nulldo verbs (docs/HEALTH-PRIVILEGED-INSTALL-PLAN.md) |
 | `NULLVAULT_STATUS_MONITOR` | `1` | `0` turns off the 60 s Slack down-alert monitor (status card still works) |
 | `NULLVAULT_NOTES` | `0` | `1` adds encrypted project notes (needs `NULLVAULT_LINKS=1`) |
 | `NULLVAULT_CHAT` | `0` | `1` adds Nullink rooms on the phone (10-min fingerprint chat session, polling) |

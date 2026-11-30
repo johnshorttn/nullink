@@ -10,6 +10,8 @@ re-checked with SO_PEERCRED) accepts one JSON line {"op": OP, "request_id": ...,
 Reboot ops: `nulldo reboot-X check` first (shared cooldown) -> one JSON reply -> then the real `nulldo reboot-X`
 runs in THIS unit (outside Nullink's cgroup, so restarting Nullink does not kill it).
 Key ops (direct-SSH rotation, owner-signed in Nullink): run synchronously, reply with nulldo's JSON output.
+Health ops (read-only, PROPOSAL docs/HEALTH-PRIVILEGED-INSTALL-PLAN.md): `nulldo health-*` with no arguments, synchronous,
+reply with nulldo's sanitized JSON (size-capped, cached root-side).
 Design: docs/REBOOT-ACTIONS-PROD-PLAN.md, docs/OOB-SSH-INSTALL.md.
 """
 import json
@@ -27,6 +29,10 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGE
 REBOOT = {"reboot-low": "reboot-low", "reboot-medium": "reboot-medium", "reboot-hard": "reboot-hard"}
 KEYS = {f"oob-key-{v}-{a}": ["oob-key-" + v, a] for v in ("add", "retire", "rollback", "revoke") for a in ("low", "medium", "hard")}
 KEYS["oob-key-status"] = ["oob-key-status"]
+# 2026-11-30 PROPOSAL (docs/HEALTH-PRIVILEGED-INSTALL-PLAN.md): read-only health summaries, no arguments, synchronous.
+HEALTH = {op: [op] for op in ("health-journal", "health-docker", "health-smart", "health-users", "health-logins")}
+HEALTH_TIMEOUT_S = 45
+HEALTH_MAX = 16384   # nulldo caps its JSON at 12000 bytes; anything bigger is refused, never truncated mid-JSON
 DELAY_S = {"reboot-low": 2, "reboot-medium": 2, "reboot-hard": 0}   # nulldo reboot-hard already waits 5 s
 STEP_TIMEOUT_S = 600
 
@@ -43,10 +49,10 @@ def peer_user(sock):
         return None
 
 
-def nulldo(argv, runner=subprocess.run, timeout=STEP_TIMEOUT_S):
+def nulldo(argv, runner=subprocess.run, timeout=STEP_TIMEOUT_S, keep=2000):
     try:
         p = runner([NULLDO, *argv], env=ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
-        return p.returncode, (p.stdout or "").strip()[-2000:]
+        return p.returncode, (p.stdout or "").strip()[-keep:]
     except subprocess.TimeoutExpired:
         return 124, "timeout"
 
@@ -62,7 +68,7 @@ def parse(raw, user):
     if not isinstance(req, dict) or set(req) - {"op", "request_id", "device"}:
         return None, "bad_request"
     op = req.get("op")
-    if op not in REBOOT and op not in KEYS:
+    if op not in REBOOT and op not in KEYS and op not in HEALTH:
         return None, "unknown_op"
     return op, str(req.get("request_id", ""))[:64]
 
@@ -72,6 +78,17 @@ def handle(raw, user, runner=subprocess.run):
     op, rid = parse(raw, user)
     if op is None:
         return {"accepted": False, "error": rid}, None
+    if op in HEALTH:
+        rc, out = nulldo(HEALTH[op], runner, HEALTH_TIMEOUT_S, HEALTH_MAX + 1)
+        if rc == 124:
+            return {"accepted": False, "rc": rc, "error": "timeout"}, None
+        try:
+            data = json.loads(out) if len(out) <= HEALTH_MAX and out.startswith("{") else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            return {"accepted": False, "rc": rc, "error": "bad_output"}, None
+        return {"accepted": rc == 0, "rc": rc, **({"error": "failed"} if rc else {}), "result": data}, None
     if op in KEYS:
         rc, out = nulldo(KEYS[op], runner, 60)
         try:
@@ -101,7 +118,9 @@ def main():
         raw = b""
     reply, follow = handle(raw, user)
     op, rid = parse(raw, user)
-    log({"event": "request", "peer": user, "op": op or "", "request_id": rid if op else "", "reply": reply})
+    # health replies carry host data (source IPs, process names): the journal gets their shape only, never the data
+    logged = {k: v for k, v in reply.items() if k != "result"} if op in HEALTH else reply
+    log({"event": "request", "peer": user, "op": op or "", "request_id": rid if op else "", "reply": logged})
     try:
         sock.sendall((json.dumps(reply) + "\n").encode())
         sock.shutdown(socket.SHUT_RDWR)
