@@ -887,6 +887,7 @@
       setMode("vault");
       loadVaultList();
       loadVaultDevices();
+      loadVaultReports();
     } else if (next === "mail") {
       // Nullmail is full-mode only (not a split secondary)
       if (layout.split) {
@@ -3163,6 +3164,16 @@ btnSplit.addEventListener("click", () => {
 
   // Vault -> Devices (static/vault-devices.js): owner session only; hidden for guests.
   let vaultDevicesUi = null;
+  let vaultReportsUi = null;
+  function loadVaultReports() {
+    try {
+      if (!window.NLVaultReports) return;
+      if (!vaultReportsUi) vaultReportsUi = window.NLVaultReports.mount({ doc: document, fetch: window.fetch.bind(window),
+        open: (u) => window.open(u, "_blank", "noopener") });
+      if (vaultReportsUi) vaultReportsUi.refresh();
+    } catch (_) {}
+  }
+
   function loadVaultDevices() {
     try {
       if (!window.NLVaultDevices) return;

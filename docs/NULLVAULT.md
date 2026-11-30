@@ -225,3 +225,12 @@ import. It would show up as an alert saying import needed. Then I sync and proce
 - **Submit CLI.** `nullvault.py import-submit-doc --doc-file -` (as nullink) reads the JSON doc on stdin, seals it to the approved device and prints only the import id, type and status. It returns exit 2 for an invalid doc. Use `--check` to validate only.
 - **No server schema change.** Typed records travel inside the E2E entry blob, so sync and backups are unchanged. Existing legacy and E2E entries need no migration. A 0.8.0 phone shows v2 imports as "unsupported import version" until it's updated.
 - **Pinning.** Prod still pins versionCodes ≤13, so a vc14 build syncs only after John OKs adding the pin.
+
+## 0.10: Reports (app 0.10.0-test, versionCode 15)
+
+- **What:** one Reports list in NullVault and in the Nullink web Vault tab. It covers portal reports (`/srv/nullverse-reports/*.html`), bot work reports and Page snapshots (`data/reports/items`). Reports are not vault secrets and are not end-to-end encrypted, same as the portal reports today. Nothing here touches entries, keys or E2E blobs.
+- **Delete:** a confirmation that names the report, then (on the phone) one fingerprint. The request carries the confirmed title, and the server refuses (`409 title_mismatch`) if it doesn't match. The report moves to `data/reports/trash/<trash_id>/`, so it 404s at `/reports/` at once. **Restore** moves it back and refuses to overwrite (`409 name_taken`). Nothing is purged.
+- **Routes:** phone `GET /api/vault/reports`, `GET /api/vault/reports/content?id=` (device token), `POST /api/vault/reports/act` (K_dev, purpose `report`, payload `report:{op,id,title|trash_id}`). Web (owner cookie, not guest; POSTs need an allowed Origin and no Authorization header): `GET /api/reports`, `GET /api/reports/view?id=` (served with a `sandbox` CSP), `POST /api/reports/delete|restore|upload`. `/api/portal/reports` and `/reports/<name>` are unchanged.
+- **Add path:** `nullvault.py report-add --kind bot|page --file PATH|- [--filename --title --source --by]` (as nullink; .md/.html/.txt, ≤2 MB), `report-list`, and `report-restore --trash-id`. Owner web upload: `POST /api/reports/upload`.
+- **Pages:** the server can't reach private Pages. A bot exports one only when asked: it reads the Page, writes a static HTML snapshot (no scripts) and adds it with `report-add --kind page --source <page url>`.
+- **Prod prerequisites** (not applied): see `docs/REPORTS-PROD-PLAN.md`. Until the folder ACL is in place, deleting a portal report answers `503 portal_read_only` and nothing moves.

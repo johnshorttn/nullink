@@ -32,6 +32,7 @@ import github_drive
 import ai_rooms
 import avatars
 import nullvault
+import nullvault_reports
 
 from phone_bridge import PhoneBridgeError, get_bridge
 
@@ -4096,6 +4097,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if nullvault.handles("GET", path):
             return nullvault.handle(self, "GET", path)  # NullVault device list; 404 unless NULLVAULT_ENABLED=1
+        if nullvault_reports.web_handles("GET", path):
+            return nullvault_reports.web_handle(self, "GET", path)  # Reports (owner session)
         if path.startswith("/api/avatars") and avatars.handle(self, "GET", path):
             return
         if path.startswith("/api/fm") and files_manager.handle(self, "GET", path, qs):
@@ -4189,6 +4192,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/app.js":
             return self._serve_static("app.js", "application/javascript; charset=utf-8")
         if path in ("/files-manager.js", "/fm-sort.js", "/vault-devices.js"):
+            return self._serve_static(path[1:], "application/javascript; charset=utf-8")
+        if path == "/vault-reports.js":
             return self._serve_static(path[1:], "application/javascript; charset=utf-8")
         if path in ("/editor.js", "/sanitize.js"):
             return self._serve_static(path[1:], "application/javascript; charset=utf-8")
@@ -4618,6 +4623,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if nullvault.handles("POST", path):
             return nullvault.handle(self, "POST", path)  # NullVault devices; 404 unless NULLVAULT_ENABLED=1
+        if nullvault_reports.web_handles("POST", path):
+            return nullvault_reports.web_handle(self, "POST", path)  # Reports (owner session)
         if path in ("/api/vault/deposit", "/api/vault/bot-read"):
             import vault_bot  # scoped bot access: add-only + per-read TOTP (2026-11-04)
             return vault_bot.handle(self, path)

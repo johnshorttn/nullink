@@ -125,6 +125,9 @@ STAGE3_ROUTES = {
     "/api/vault/import/status": "nullvault_import", "/api/vault/import/key": "nullvault_import",
     "/api/vault/import/pending": "nullvault_import", "/api/vault/import/decide": "nullvault_import",
     "/api/vault/import/ack": "nullvault_import",
+    # 0.10 Reports: portal + bot work reports + Page snapshots (not secrets; delete = move to a restorable trash)
+    "/api/vault/reports": "nullvault_reports", "/api/vault/reports/content": "nullvault_reports",
+    "/api/vault/reports/act": "nullvault_reports",
 }
 
 
@@ -919,7 +922,8 @@ def _sync_challenge(h):
     if not d:
         return
     purpose = str((h._read_json() or {}).get("purpose") or "sync")
-    if purpose not in ("sync", "write", "files", "status", "chat", "approve", "action", "import_key", "import", "import_ack"):
+    if purpose not in ("sync", "write", "files", "status", "chat", "approve", "action", "import_key", "import", "import_ack",
+                       "report"):
         return h._json(400, {"error": "bad_request"})
     n = nonce_issue(purpose, d["device_id"], SYNC_TTL)
     return h._json(200, {"nonce": n, "expires_in": SYNC_TTL, "purpose": purpose})
@@ -1350,6 +1354,13 @@ def main(argv):
     rk.add_argument("--confirm", action="store_true")
     sub.add_parser("e2e-status", help="0.6.0: E2E header present? legacy item counts (no secrets)")
     sub.add_parser("list"); sub.add_parser("verify")
+    ra = sub.add_parser("report-add", help="0.10: add a bot work report or a Page snapshot (.md/.html/.txt) to Reports")
+    ra.add_argument("--kind", required=True, choices=["bot", "page"]); ra.add_argument("--file", required=True, help="path or - for stdin")
+    ra.add_argument("--filename", default=None); ra.add_argument("--title", default=None)
+    ra.add_argument("--source", default=None); ra.add_argument("--by", default=None)
+    sub.add_parser("report-list", help="0.10: list Reports and the Reports trash")
+    rr = sub.add_parser("report-restore", help="0.10: restore a report from the Reports trash")
+    rr.add_argument("--trash-id", required=True)
     g = sub.add_parser("gen-lease-key", help="write a new Ed25519 lease key (base64) to a 0600 file")
     g.add_argument("--out", required=True)
     gc = sub.add_parser("gen-config-key", help="0.7.0: write the config-signing key (0600, no overwrite); prints the PUBLIC key only")
@@ -1465,6 +1476,29 @@ def main(argv):
             r = imp.submit_ref(args.file_ref, tf, args.base, args.device_id, host=args.host)
             print(json.dumps(r, sort_keys=True))
             return 0 if r.get("ok") else 1
+        return 0
+    elif args.cmd in ("report-add", "report-list", "report-restore"):
+        import nullvault_reports as rep
+        rep.bind(sys.modules[__name__], server)
+        try:
+            if args.cmd == "report-add":
+                data = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
+                name = args.filename or (Path(args.file).name if args.file != "-" else "report.md")
+                meta = rep.add(args.kind, data, name, args.title or "", args.source or "", args.by or "cli")
+                print(json.dumps({"ok": True, "id": meta["id"], "kind": meta["kind"], "title": meta["title"],
+                                  "size": meta["size"], "sha256": meta["sha256"]}, sort_keys=True))
+                server.vault_audit("report_add", id=meta["id"], kind=meta["kind"], size=meta["size"], by=meta["added_by"])
+            elif args.cmd == "report-list":
+                for r in rep.list_reports():
+                    print(r["id"], r["kind"], r["size"], time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(r["modified"] or 0)), r["title"][:70])
+                for t in rep.list_trash():
+                    print("TRASH", t["trash_id"], t["id"], t["title"][:60])
+            else:
+                r = rep.restore(args.trash_id, "cli")
+                server.vault_audit("report_restore", id=r["id"], by="cli")
+                print(json.dumps(r, sort_keys=True))
+        except rep.ReportError as e:
+            print(json.dumps({"ok": False, "error": e.error}, sort_keys=True)); return 2
         return 0
     elif args.cmd == "gen-lease-key":
         out = Path(args.out)
