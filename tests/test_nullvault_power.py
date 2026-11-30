@@ -248,7 +248,7 @@ class NulldoTests(TestCase):
         self.ran = []
         n.run = lambda argv, timeout=60: (self.ran.append(argv), (0, "", ""))[1]
         n.health = lambda: (200, "ok")
-        n.time.sleep = lambda s: None
+        p = mock.patch.object(n.time, "sleep", lambda s: None); p.start(); self.addCleanup(p.stop)
 
     def call(self, who, *argv):
         env = {"SUDO_USER": who} if who != "root" else {}
