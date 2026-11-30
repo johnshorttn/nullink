@@ -22,8 +22,10 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import time
+import uuid
 
 import nullvault_ext as ext
 
@@ -73,6 +75,36 @@ CATALOG: dict[str, dict] = {
                        "privilege": "nulldo", "timeout": 100, "limit": (1, 600),
                        "argv": [SUDO, "-n", NULLDO, "restart"], "params": {}},
 }
+
+# 0.11.0 (John 2026-11-30 10:06 AM ET: "Low reboot, Medium reboot, Hard reboot"; 10:07 AM: server-side allowlisted, flags
+# from the server, nothing hardcoded in the app). privilege "power": NOT run as a command line. The request goes to the
+# root-owned, socket-activated nulldo-bridge (deploy/nulldo-bridge/, proposal docs/REBOOT-ACTIONS-PROD-PLAN.md) over a
+# unix socket as a fixed op; the bridge runs `nulldo reboot-low|medium|hard` (the ONE implementation, shared with the
+# nvoob direct-SSH fallback) outside Nullink's own unit, so Nullink gets no sudo and no new privileges. Off by default: not in any allowlist, and without the helper socket every
+# run answers "needs_privilege". Each has a cooldown persisted in data/ (a Low/Medium run restarts Nullink, so an
+# in-memory limit alone would reset) and the helper enforces its own cooldown again as root.
+BRIDGE_SOCKET_DEFAULT = "/run/nulldo-bridge/bridge.sock"
+POWER_STATE = "power_state.json"
+CATALOG.update({
+    "power-low": {"label": "Low reboot", "group": "Reboot",
+                  "description": "Restarts the Nullink service only. Back in about a minute.",
+                  "confirm": "Low reboot: restart Nullink now? The app and web vault drop for about a minute; requests in flight fail.",
+                  "privilege": "power", "verb": "low", "oob": "low", "timeout": 15, "limit": (1, 120), "params": {},
+                  "destructive": True, "danger": "medium", "expected_downtime_s": 60, "reboot_window_s": 180, "cooldown_s": 120},
+    "power-medium": {"label": "Medium reboot", "group": "Reboot",
+                     "description": "Restarts Nullink, Redroid and the bot services (not the DeepSeek bridge). Back in a few minutes.",
+                     "confirm": "Medium reboot: restart Nullink, Redroid and the bot services now? Bots stop mid-task and Redroid "
+                                "restarts; expect a few minutes of downtime. The DeepSeek bridge is left alone.",
+                     "privilege": "power", "verb": "medium", "oob": "medium", "timeout": 15, "limit": (1, 600), "params": {},
+                     "destructive": True, "danger": "medium", "expected_downtime_s": 240, "reboot_window_s": 600, "cooldown_s": 600},
+    "power-hard": {"label": "Hard reboot", "group": "Reboot",
+                   "description": "Reboots the whole VPS. Everything on it goes down until it boots again.",
+                   "confirm": "HARD REBOOT: reboot the entire VPS now? EVERY service on it goes down (Nullink, mail, bots, Redroid, "
+                              "the sites) for several minutes, and if it does not come back only the host's console can fix it. "
+                              "Only do this when a Low or Medium reboot did not help.",
+                   "privilege": "power", "verb": "hard", "oob": "hard", "timeout": 15, "limit": (1, 1800), "params": {},
+                   "destructive": True, "danger": "high", "expected_downtime_s": 300, "reboot_window_s": 900, "cooldown_s": 1800},
+})
 limits = ext.RateLimit()
 
 
@@ -180,7 +212,15 @@ def command(n: str) -> dict:
             "confirm": c.get("confirm", ""), "privilege": c["privilege"],
             "params": {"type": "object", "properties": params,
                        "required": [k for k, s in params.items() if "default" not in s], "additionalProperties": False},
-            "args": legacy_args(params)}
+            "args": legacy_args(params),
+            # 0.11.0 flags (older apps ignore unknown keys). Every run is fingerprint + device signed already, so
+            # requires_biometric is always true; the app shows a confirm for every run, stronger for danger "high".
+            "destructive": bool(c.get("destructive", False)), "danger": c.get("danger", "none"),
+            "requires_confirm": True, "requires_biometric": True,
+            "expected_downtime_s": int(c.get("expected_downtime_s", 0)), "reboot_window_s": int(c.get("reboot_window_s", 0)),
+            "cooldown_s": int(c.get("cooldown_s", 0)),
+            # 0.12.0: the direct-SSH key tier for this action ("" = no SSH fallback); the app maps it to its local key.
+            "oob": c.get("oob", "")}
 
 
 def listing() -> dict:
@@ -188,6 +228,94 @@ def listing() -> dict:
     cmds = [command(n) for n in allowlist()]
     ver = hashlib.sha256(json.dumps(cmds, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
     return {"enabled": enabled(), "version": ver, "actions": cmds}
+
+
+def _power_state_path():
+    return nv.nv_dir() / POWER_STATE
+
+
+def power_state() -> dict:
+    try:
+        d = json.loads(_power_state_path().read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cooldown_left(name: str, now: float | None = None) -> int:
+    spec = CATALOG[name]
+    last = power_state().get(name)
+    if not isinstance(last, (int, float)):
+        return 0
+    return max(0, int(last + spec.get("cooldown_s", 0) - (time.time() if now is None else now)))
+
+
+def _mark_power(name: str):
+    st = power_state()
+    st[name] = time.time()
+    p = _power_state_path()
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(st))
+    os.replace(tmp, p)
+
+
+def bridge_call(op: str, request_id: str, device: str, timeout: float = 10) -> dict:  # tests patch this
+    """One JSON line to the root nulldo-bridge, one JSON line back. Raises OSError when the bridge is absent."""
+    path = os.environ.get("NULLVAULT_BRIDGE_SOCKET", BRIDGE_SOCKET_DEFAULT)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+        sk.settimeout(timeout)
+        sk.connect(path)
+        sk.sendall((json.dumps({"op": op, "request_id": request_id, "device": device[:64]}) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n") and len(buf) < 65536:
+            chunk = sk.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    rep = json.loads(buf.decode() or "{}")
+    if not isinstance(rep, dict):
+        raise ValueError("bad reply")
+    return rep
+
+
+def power_request(verb: str, request_id: str, device: str, timeout: float = 10) -> tuple[int, str]:  # tests patch this
+    """reboot-<verb> through the bridge. rc 0 = accepted (the bridge acts after replying); 75 = cooldown."""
+    try:
+        rep = bridge_call("reboot-" + verb, request_id, device, timeout)
+    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+        return 126, f"no new privileges: nulldo bridge not installed ({type(e).__name__})"
+    except (OSError, ValueError) as e:
+        return 1, f"nulldo bridge error: {type(e).__name__}"
+    if rep.get("accepted") is True:
+        return 0, str(rep.get("message") or f"{verb} accepted")
+    return (75 if rep.get("error") == "cooldown" else 1), str(rep.get("error") or "refused")
+
+
+def _run_power(h, d, name, spec, ip):
+    left = cooldown_left(name)
+    if left > 0:
+        ext.chained_append(LOG, {"event": "refused", "action": name, "reason": "cooldown", "retry_after_s": left, "device_id": d["device_id"]})
+        server.vault_audit("device_action", device=d["device_id"], action=name, rc=-1, result="cooldown", ip=ip)
+        return h._json(429, {"error": "cooldown", "retry_after_s": left})
+    if not limits.hit("dev:" + d["device_id"], *DEVICE_LIMIT) or not limits.hit("act:" + name, *spec["limit"]):
+        ext.chained_append(LOG, {"event": "refused", "action": name, "reason": "rate_limited", "device_id": d["device_id"]})
+        return h._json(429, {"error": "rate_limited"})
+    rid = uuid.uuid4().hex
+    ext.chained_append(LOG, {"event": "run", "action": name, "verb": spec["verb"], "request_id": rid, "device_id": d["device_id"], "ip": ip})
+    t0 = time.time()
+    rc, out = power_request(spec["verb"], rid, d["device_id"], spec["timeout"])
+    out = out[-OUT_MAX:]
+    result = "accepted" if rc == 0 else ("needs_privilege" if _needs_privilege(rc, out) else ("cooldown" if rc == 75 else "failed"))
+    if rc == 0:
+        _mark_power(name)
+    ext.chained_append(LOG, {"event": "result", "action": name, "request_id": rid, "rc": rc, "result": result,
+                             "secs": round(time.time() - t0, 2), "output_sha256": hashlib.sha256(out.encode()).hexdigest(),
+                             "device_id": d["device_id"]})
+    server.vault_audit("device_action", device=d["device_id"], action=name, rc=rc, result=result, ip=ip)
+    nv.alert(f"NullVault quick action `{name}` from device {d['device_id'][:12]}: {result} (rc {rc}).")
+    return h._json(200, {"ok": rc == 0, "action": name, "rc": rc, "result": result, "output": out, "request_id": rid,
+                         "expected_downtime_s": spec["expected_downtime_s"] if rc == 0 else 0,
+                         "reboot_window_s": spec["reboot_window_s"] if rc == 0 else 0})
 
 
 def _run(h):
@@ -203,6 +331,8 @@ def _run(h):
     args = validate_args(spec["params"], a.get("args"))
     if args is None:
         return h._json(400, {"error": "bad_args"})
+    if spec["privilege"] == "power":
+        return _run_power(h, d, name, spec, nv._ctx(h)[0])
     if not limits.hit("dev:" + d["device_id"], *DEVICE_LIMIT) or not limits.hit("act:" + name, *spec["limit"]):
         ext.chained_append(LOG, {"event": "refused", "action": name, "reason": "rate_limited", "device_id": d["device_id"]})
         return h._json(429, {"error": "rate_limited"})

@@ -1,0 +1,20 @@
+# PROPOSAL (docs/REBOOT-ACTIONS-PROD-PLAN.md) - not installed. Install to /etc/systemd/system/.
+[Unit]
+Description=nulldo bridge request (one connection)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/nulldo-bridge
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+User=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=nulldo-bridge
+ReadWritePaths=/var/log/nulldo.log -/var/lib/nulldo -/var/lib/nvoob/.ssh -/etc/nullvault-oob -/opt/nullink/data/nullvault/oob
+TimeoutStopSec=30
+RuntimeMaxSec=1800

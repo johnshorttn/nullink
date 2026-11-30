@@ -234,3 +234,15 @@ import. It would show up as an alert saying import needed. Then I sync and proce
 - **Add path:** `nullvault.py report-add --kind bot|page --file PATH|- [--filename --title --source --by]` (as nullink; .md/.html/.txt, ≤2 MB), `report-list`, and `report-restore --trash-id`. Owner web upload: `POST /api/reports/upload`.
 - **Pages:** the server can't reach private Pages. A bot exports one only when asked: it reads the Page, writes a static HTML snapshot (no scripts) and adds it with `report-add --kind page --source <page url>`.
 - **Prod prerequisites** (not applied): see `docs/REPORTS-PROD-PLAN.md`. Until the folder ACL is in place, deleting a portal report answers `503 portal_read_only` and nothing moves.
+
+
+## 0.11.0 reboot quick actions (Low / Medium / Hard)
+
+Server-side catalog entries `power-low`, `power-medium`, `power-hard` (group "Reboot"), **off by default** (not in the
+prod allowlist; without the root helper socket every run returns `needs_privilege`). The list carries per-action flags
+(`destructive`, `danger`, `requires_confirm`, `requires_biometric`, `expected_downtime_s`, `reboot_window_s`,
+`cooldown_s`), and the app renders from those alone. A run is the usual fingerprint-signed device request (purpose `action`);
+the server sends a fixed verb to `/run/nullink-power/power.sock` (root helper in `deploy/nullink-power/`). Cooldowns
+(Low 2 min, Medium 10 min, Hard 30 min) are persisted, so a Nullink restart does not reset them; a refusal is 429
+`cooldown` with `retry_after_s`. Everything is audited. Rollout, the exact Medium unit list and rollback:
+`docs/REBOOT-ACTIONS-PROD-PLAN.md`.

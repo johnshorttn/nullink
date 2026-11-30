@@ -312,6 +312,10 @@ class ActionsTests(S3Base):
 
     def test_catalog_is_fixed_argv_no_shell(self):
         for name, spec in act.CATALOG.items():
+            if spec["privilege"] == "power":      # 0.11.0: no argv at all; a fixed verb to the root helper socket
+                self.assertNotIn("argv", spec)
+                self.assertIn(spec["verb"], ("low", "medium", "hard"))
+                continue
             self.assertTrue(spec["argv"][0].startswith("/"), name)
             for part in spec["argv"]:
                 self.assertNotIn(part, ("sh", "bash", "-c", "/bin/sh", "/bin/bash"))

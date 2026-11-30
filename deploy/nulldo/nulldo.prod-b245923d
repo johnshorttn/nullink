@@ -1,0 +1,181 @@
+#!/usr/bin/python3 -I
+"""nulldo - fixed-allowlist admin helper for the Nullink service account (2026-10-26).
+
+Installed root:root 0755 at /usr/local/sbin/nulldo. Reached only through the single sudoers
+drop-in /etc/sudoers.d/nullink-nulldo:  nullink ALL=(root) NOPASSWD: /usr/local/sbin/nulldo
+
+Rules: named actions only; every argument is matched against a strict regex/allowlist; no
+shell, no eval, no caller-supplied paths or commands; children get a fixed argv and a clean
+env. Every call (caller, action, args, result) is appended to /var/log/nulldo.log (root 0600).
+Secret file contents are never printed or logged (cred-check reports metadata only).
+
+Actions:
+  status                 systemctl show nullink.service (fixed property list)
+  restart                systemctl restart nullink.service, then wait for :8766/health
+  health                 GET http://127.0.0.1:8766/health
+  journal [N]            last N (1-200, default 50) lines of journalctl -u nullink.service
+  cred-check NAME        owner/mode/size/exists of one allowlisted root-only file (no content)
+                         NAME in: vault-data-key, slack-morc-token, slack-morc-signing-secret,
+                                  mcpgw-forward-secret
+  actions                list the actions
+"""
+import json, os, pwd, re, stat, subprocess, sys, time, urllib.request
+
+LOG = "/var/log/nulldo.log"
+UNIT = "nullink.service"
+ALLOWED_CALLERS = {"nullink", "root"}
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
+CRED_FILES = {
+    "vault-data-key": "/etc/nullink/vault/data.key",
+    "slack-morc-token": "/etc/nullink/slack/morc.token",
+    "slack-morc-signing-secret": "/etc/nullink/slack/morc.signing_secret",
+    "mcpgw-forward-secret": "/etc/mcp-gateway/slack_forward_secret",
+}
+SHOW_PROPS = "Id,ActiveState,SubState,MainPID,User,Group,ExecMainStartTimestamp,NRestarts,Result"
+
+
+def caller() -> str:
+    su = os.environ.get("SUDO_USER", "")
+    if su:
+        return su
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return str(os.getuid())
+
+
+def log(who, action, args, result, rc):
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "caller": who,
+           "uid": os.getuid(), "sudo_uid": os.environ.get("SUDO_UID", ""), "action": action[:40],
+           "args": [a[:60] for a in args][:4], "result": result[:200], "rc": rc}
+    fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, (json.dumps(rec, ensure_ascii=True) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def run(argv, timeout=60):
+    p = subprocess.run(argv, env=ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       timeout=timeout, check=False)
+    return p.returncode, p.stdout, p.stderr
+
+
+def health():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8766/health", timeout=5) as r:
+            return r.status, r.read(400).decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001
+        return 0, type(e).__name__
+
+
+def a_status(args):
+    if args:
+        raise ValueError("status takes no arguments")
+    rc, out, err = run(["/usr/bin/systemctl", "show", UNIT, "--no-pager", "--property=" + SHOW_PROPS])
+    sys.stdout.write(out)
+    return rc, "ok" if rc == 0 else "systemctl_failed"
+
+
+def a_restart(args):
+    if args:
+        raise ValueError("restart takes no arguments")
+    rc, out, err = run(["/usr/bin/systemctl", "restart", UNIT], timeout=90)
+    if rc != 0:
+        sys.stderr.write(err[-500:])
+        return rc, "restart_failed"
+    for _ in range(30):
+        st, body = health()
+        if st == 200:
+            print("restarted; health 200")
+            return 0, "restarted_health_200"
+        time.sleep(1)
+    print("restarted; health NOT ok")
+    return 3, "restarted_health_failed"
+
+
+def a_health(args):
+    if args:
+        raise ValueError("health takes no arguments")
+    st, body = health()
+    print(st, body)
+    return (0 if st == 200 else 3), f"health_{st}"
+
+
+def a_journal(args):
+    if len(args) > 1:
+        raise ValueError("journal takes at most one argument")
+    n = 50
+    if args:
+        if not re.fullmatch(r"[1-9][0-9]{0,2}", args[0]) or not 1 <= int(args[0]) <= 200:
+            raise ValueError("N must be an integer 1-200")
+        n = int(args[0])
+    rc, out, err = run(["/usr/bin/journalctl", "-u", UNIT, "-n", str(n), "--no-pager", "-o", "short-iso"])
+    sys.stdout.write(out)
+    return rc, f"journal_{n}"
+
+
+def a_cred_check(args):
+    if len(args) != 1 or args[0] not in CRED_FILES:
+        raise ValueError("cred-check NAME, NAME one of: " + ", ".join(sorted(CRED_FILES)))
+    path = CRED_FILES[args[0]]
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        print(json.dumps({"name": args[0], "exists": False}))
+        return 1, "missing"
+    info = {"name": args[0], "exists": True, "regular": stat.S_ISREG(st.st_mode),
+            "owner": pwd.getpwuid(st.st_uid).pw_name, "gid": st.st_gid,
+            "mode": oct(stat.S_IMODE(st.st_mode)), "size": st.st_size}
+    print(json.dumps(info))
+    return 0, f"present_mode_{info['mode']}_size_{st.st_size}"
+
+
+def a_actions(args):
+    if args:
+        raise ValueError("actions takes no arguments")
+    print("status | restart | health | journal [1-200] | cred-check " + "|".join(sorted(CRED_FILES)) + " | actions")
+    return 0, "ok"
+
+
+ACTIONS = {"status": a_status, "restart": a_restart, "health": a_health, "journal": a_journal,
+           "cred-check": a_cred_check, "actions": a_actions}
+
+
+def main() -> int:
+    os.umask(0o077)
+    who = caller()
+    argv = sys.argv[1:]
+    action = argv[0] if argv else ""
+    args = argv[1:]
+    if os.geteuid() != 0:
+        print("nulldo: must be run via sudo", file=sys.stderr)
+        return 126
+    if who not in ALLOWED_CALLERS:
+        log(who, action, args, "refused_caller", 126)
+        print("nulldo: caller not allowed", file=sys.stderr)
+        return 126
+    if not re.fullmatch(r"[a-z][a-z-]{0,20}", action or "") or action not in ACTIONS:
+        log(who, action, args, "refused_unknown_action", 2)
+        print("nulldo: unknown action (try: nulldo actions)", file=sys.stderr)
+        return 2
+    if len(args) > 2 or any(len(a) > 64 or not re.fullmatch(r"[A-Za-z0-9-]+", a) for a in args):
+        log(who, action, args, "refused_bad_args", 2)
+        print("nulldo: invalid arguments", file=sys.stderr)
+        return 2
+    try:
+        rc, result = ACTIONS[action](args)
+    except ValueError as e:
+        log(who, action, args, "refused_bad_args", 2)
+        print(f"nulldo: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # noqa: BLE001
+        log(who, action, args, "error_" + type(e).__name__, 1)
+        print("nulldo: error " + type(e).__name__, file=sys.stderr)
+        return 1
+    log(who, action, args, result, rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

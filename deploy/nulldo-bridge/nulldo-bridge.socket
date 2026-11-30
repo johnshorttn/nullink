@@ -1,0 +1,16 @@
+# PROPOSAL (docs/REBOOT-ACTIONS-PROD-PLAN.md) - not installed. Install to /etc/systemd/system/.
+[Unit]
+Description=nulldo bridge for the sandboxed Nullink service (nullink group only)
+
+[Socket]
+ListenStream=/run/nulldo-bridge/bridge.sock
+SocketUser=root
+SocketGroup=nullink
+SocketMode=0660
+DirectoryMode=0750
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=2
+
+[Install]
+WantedBy=sockets.target

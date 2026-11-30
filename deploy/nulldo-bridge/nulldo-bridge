@@ -1,0 +1,118 @@
+#!/usr/bin/python3 -I
+"""nulldo-bridge: root socket bridge from the sandboxed Nullink service to a FIXED set of nulldo verbs (PROPOSAL).
+
+Why: nullink.service has NoNewPrivileges=yes, so `sudo nulldo` cannot run from inside Nullink. Instead of weakening
+that sandbox, this socket-activated unit (nulldo-bridge.socket, Accept=yes, socket root:nullink 0660, peer uid
+re-checked with SO_PEERCRED) accepts one JSON line {"op": OP, "request_id": ..., "device": ...} and runs
+/usr/local/sbin/nulldo with a fixed argv picked by OP. The reboot plans themselves live ONLY in nulldo
+(reboot-low|medium|hard), shared with the nvoob direct-SSH path. No caller text reaches any argv.
+
+Reboot ops: `nulldo reboot-X check` first (shared cooldown) -> one JSON reply -> then the real `nulldo reboot-X`
+runs in THIS unit (outside Nullink's cgroup, so restarting Nullink does not kill it).
+Key ops (direct-SSH rotation, owner-signed in Nullink): run synchronously, reply with nulldo's JSON output.
+Design: docs/REBOOT-ACTIONS-PROD-PLAN.md, docs/OOB-SSH-INSTALL.md.
+"""
+import json
+import os
+import pwd
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+NULLDO = "/usr/local/sbin/nulldo"
+ALLOWED_USER = "nullink"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
+REBOOT = {"reboot-low": "reboot-low", "reboot-medium": "reboot-medium", "reboot-hard": "reboot-hard"}
+KEYS = {f"oob-key-{v}-{a}": ["oob-key-" + v, a] for v in ("add", "retire", "rollback", "revoke") for a in ("low", "medium", "hard")}
+KEYS["oob-key-status"] = ["oob-key-status"]
+DELAY_S = {"reboot-low": 2, "reboot-medium": 2, "reboot-hard": 0}   # nulldo reboot-hard already waits 5 s
+STEP_TIMEOUT_S = 600
+
+
+def log(ev):
+    print(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **ev}, sort_keys=True), file=sys.stderr, flush=True)
+
+
+def peer_user(sock):
+    try:
+        _pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        return pwd.getpwuid(uid).pw_name
+    except (OSError, KeyError):
+        return None
+
+
+def nulldo(argv, runner=subprocess.run, timeout=STEP_TIMEOUT_S):
+    try:
+        p = runner([NULLDO, *argv], env=ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
+        return p.returncode, (p.stdout or "").strip()[-2000:]
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+
+
+def parse(raw, user):
+    """-> (op, request_id) or (None, error)."""
+    if user != ALLOWED_USER:
+        return None, "forbidden"
+    try:
+        req = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None, "bad_request"
+    if not isinstance(req, dict) or set(req) - {"op", "request_id", "device"}:
+        return None, "bad_request"
+    op = req.get("op")
+    if op not in REBOOT and op not in KEYS:
+        return None, "unknown_op"
+    return op, str(req.get("request_id", ""))[:64]
+
+
+def handle(raw, user, runner=subprocess.run):
+    """-> (reply dict, follow-up argv or None). Pure apart from the nulldo runner (tests pass a fake)."""
+    op, rid = parse(raw, user)
+    if op is None:
+        return {"accepted": False, "error": rid}, None
+    if op in KEYS:
+        rc, out = nulldo(KEYS[op], runner, 60)
+        try:
+            data = json.loads(out) if out.startswith("{") else {"output": out}
+        except ValueError:
+            data = {"output": out}
+        return ({"accepted": rc == 0, "rc": rc, **({"error": "failed"} if rc else {}), "result": data}, None)
+    rc, out = nulldo([REBOOT[op], "check"], runner, 30)
+    if rc == 4:
+        try:
+            left = int(out.rsplit("=", 1)[1])
+        except (IndexError, ValueError):
+            left = 0
+        return {"accepted": False, "error": "cooldown", "retry_after_s": left}, None
+    if rc != 0:
+        return {"accepted": False, "error": "failed", "rc": rc}, None
+    return {"accepted": True, "message": f"{op} accepted"}, [REBOOT[op]]
+
+
+def main():
+    sock = socket.socket(fileno=os.dup(0))
+    sock.settimeout(5)
+    user = peer_user(sock)
+    try:
+        raw = sock.recv(1024).split(b"\n", 1)[0]
+    except OSError:
+        raw = b""
+    reply, follow = handle(raw, user)
+    op, rid = parse(raw, user)
+    log({"event": "request", "peer": user, "op": op or "", "request_id": rid if op else "", "reply": reply})
+    try:
+        sock.sendall((json.dumps(reply) + "\n").encode())
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+    if follow:
+        time.sleep(DELAY_S[op])
+        rc, out = nulldo(follow)
+        log({"event": "done", "op": op, "request_id": rid, "rc": rc, "output": out[-300:]})
+
+
+if __name__ == "__main__":
+    main()
