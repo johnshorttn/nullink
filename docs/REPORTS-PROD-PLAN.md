@@ -33,3 +33,11 @@ No sudoers, nulldo allowlist, Caddy or DNS change; no reboot.
 - Code: `cd /opt/nullink && git revert --no-edit <merge sha> && sudo -n -u nullink sudo -n /usr/local/sbin/nulldo restart`.
 - ACL: `sudo setfacl -x u:nullink /srv/nullverse-reports` (compare with `$B/acl-before.txt`; `getfacl` then shows no `user:nullink`).
 - Store: `/opt/nullink/data/reports` can stay (unused by the old code) or be removed after checking it holds nothing John wants.
+
+## Found while applying (2026-11-30 1:10 AM ET)
+The nullink unit runs with `ProtectSystem=strict` and `ReadWritePaths=/opt/nullink/data /opt/nullink/uploads /opt/nullink/scratch
+/opt/nullink/playground /opt/nullink/secrets`. Inside the service `/srv/nullverse-reports` stays read-only even with the ACL,
+so deleting a PORTAL report answers `503 portal_read_only` and nothing moves. Bot and Page reports (under data/) delete and
+restore normally. Enabling portal deletes needs one more change that is NOT in this plan (a unit drop-in, John's OK):
+`/etc/systemd/system/nullink.service.d/reports-rw.conf` with `[Service]` + `ReadWritePaths=/srv/nullverse-reports`, then
+`systemctl daemon-reload` + nulldo restart. Rollback: remove that file, daemon-reload, restart. The ACL stays harmless without it.
