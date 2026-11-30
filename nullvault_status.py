@@ -61,6 +61,18 @@ PRIV_SECTIONS = {"journal": "health-journal", "docker": "health-docker", "disks"
                  "users": "health-users", "logins": "health-logins"}
 PRIV_TTL = 60
 PRIV_TIMEOUT = 45
+# vc23 phone test 2026-11-30: "Containers: Unavailable (bridge_error_ConnectionResetError)". nulldo-bridge.socket has
+# MaxConnections=4 and MaxConnectionsPerSource=2 (per peer: all of Nullink), and the five sections were fetched in
+# parallel, so systemd accepted then dropped the extra connections with the request unread -> ECONNRESET in Nullink
+# (NRefused=10 on prod; the dropped op never reached the bridge log). One health call at a time keeps the second
+# per-peer slot free for power/OOB ops; the whole fetch is bounded; a dropped connection is retried once.
+PRIV_CONCURRENCY = 1
+PRIV_BUDGET_S = 40          # all five sections, end to end
+PRIV_FAIL_TTL = 5           # failures are not cached for the full TTL
+PRIV_STALE_MAX = 600        # on failure, a good result up to 10 min old is shown, marked stale
+PRIV_RETRY_DELAY_S = 0.3
+_priv_sem = threading.BoundedSemaphore(PRIV_CONCURRENCY)
+_priv_good: dict = {}
 PRIV_MAX = 16384
 PRIV_DEVICE_LIMIT = (30, 600)
 _priv_cache: dict = {}
@@ -405,22 +417,46 @@ def priv_enabled() -> bool:
     return os.environ.get("NULLVAULT_STATUS_PRIV", "0") == "1"
 
 
-def priv_bridge(op: str, device: str) -> dict:  # tests patch this
+def priv_bridge(op: str, device: str, timeout: float = PRIV_TIMEOUT) -> dict:  # tests patch this
     import uuid
     import nullvault_actions as act
-    return act.bridge_call(op, uuid.uuid4().hex, device, PRIV_TIMEOUT)
+    return act.bridge_call(op, uuid.uuid4().hex, device, max(1.0, min(PRIV_TIMEOUT, timeout)))
 
 
-def _priv_one(section: str, device: str, now: float) -> dict:
+def _priv_call(op: str, device: str, deadline: float) -> dict:
+    """One bridge call under the concurrency limit, bounded by [deadline]; a dropped connection is retried once."""
+    for attempt in (0, 1):
+        left = deadline - time.monotonic()
+        if left <= 1:
+            raise TimeoutError("budget")
+        if not _priv_sem.acquire(timeout=left):
+            raise TimeoutError("busy")
+        try:
+            return priv_bridge(op, device, min(PRIV_TIMEOUT, deadline - time.monotonic()))
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            if attempt:
+                raise
+        finally:
+            _priv_sem.release()
+        time.sleep(PRIV_RETRY_DELAY_S)
+    raise TimeoutError("unreachable")
+
+
+def _priv_one(section: str, device: str, now: float, deadline: float | None = None) -> dict:
     op = PRIV_SECTIONS[section]
+    deadline = time.monotonic() + PRIV_BUDGET_S if deadline is None else deadline
     with _lock:
         hit = _priv_cache.get(section)
-        if hit and 0 <= now - hit[0] < PRIV_TTL:
+        if hit and 0 <= now - hit[0] < (PRIV_TTL if hit[1].get("available") else PRIV_FAIL_TTL):
             return hit[1]
     try:
-        rep = priv_bridge(op, device)
+        rep = _priv_call(op, device, deadline)
     except (FileNotFoundError, ConnectionRefusedError, PermissionError):
         res = {"available": False, "reason": "bridge_not_installed"}
+    except (TimeoutError, socket.timeout):
+        res = {"available": False, "reason": "timeout"}
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+        res = {"available": False, "reason": "bridge_busy"}
     except (OSError, ValueError) as e:
         res = {"available": False, "reason": "bridge_error_" + type(e).__name__}
     else:
@@ -435,16 +471,21 @@ def _priv_one(section: str, device: str, now: float) -> dict:
             ok = data.get("available", True) is not False and data.get("ok", True) is not False
             res = {**data, "available": ok, **({} if ok else {"reason": str(data.get("reason") or data.get("error") or "failed")[:40]})}
     with _lock:
+        if res.get("available"):
+            _priv_good[section] = (now, res)
+        else:
+            good = _priv_good.get(section)
+            if good and 0 <= now - good[0] < PRIV_STALE_MAX:
+                res = {**good[1], "stale": True, "stale_age_s": int(now - good[0]), "stale_reason": res.get("reason")}
         _priv_cache[section] = (now, res)
     return res
 
 
 def privileged(device: str, now: float | None = None) -> dict:
-    from concurrent.futures import ThreadPoolExecutor
     now = time.time() if now is None else now
-    with ThreadPoolExecutor(max_workers=len(PRIV_SECTIONS)) as ex:
-        futs = {k: ex.submit(_priv_one, k, device, now) for k in PRIV_SECTIONS}
-        sections = {k: f.result() for k, f in futs.items()}
+    deadline = time.monotonic() + PRIV_BUDGET_S
+    # sequential on purpose (see PRIV_CONCURRENCY): each call is cached root-side and normally takes < 1 s
+    sections = {k: _priv_one(k, device, now, deadline) for k in PRIV_SECTIONS}
     import nullvault_ext as ext
     return {"server_label": ext.server_label(), "time": _now_iso(now), "ttl_s": PRIV_TTL, **sections}
 

@@ -218,11 +218,11 @@ class PrivilegedStatusTests(S2Base):
         super().setUp()
         os.environ["NULLVAULT_STATUS_PRIV"] = "1"
         self.addCleanup(os.environ.pop, "NULLVAULT_STATUS_PRIV", None)
-        st._priv_cache.clear(); st._priv_limits = None
+        st._priv_cache.clear(); st._priv_good.clear(); st._priv_limits = None
         self.ops = []
 
     def fake(self, reply):
-        def f(op, device):
+        def f(op, device, timeout=None):
             self.ops.append(op)
             if isinstance(reply, Exception):
                 raise reply
@@ -265,6 +265,57 @@ class PrivilegedStatusTests(S2Base):
         with self.fake({"accepted": True, "result": {"ok": False, "error": "journalctl_timeout", "units": []}}):
             js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
         self.assertEqual((js["journal"]["available"], js["journal"]["reason"]), (False, "journalctl_timeout"))
+
+    def test_sections_are_fetched_one_at_a_time(self):
+        # vc23: five parallel connections vs MaxConnectionsPerSource=2 -> systemd dropped some -> ECONNRESET
+        import threading
+        live, peak = [0], [0]
+        lk = threading.Lock()
+        def slow(op):
+            with lk:
+                live[0] += 1; peak[0] = max(peak[0], live[0])
+            time.sleep(0.02)
+            with lk:
+                live[0] -= 1
+            return {"accepted": True, "result": {"ok": True, "verb": op}}
+        with self.fake(slow):
+            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertEqual(peak[0], 1)
+        self.assertTrue(all(js[k]["available"] for k in st.PRIV_SECTIONS))
+
+    def test_dropped_connection_is_retried_once_then_clean_reason(self):
+        calls = {"n": 0}
+        def flaky(op):
+            calls["n"] += 1
+            if op == "health-docker" and calls.setdefault("docker", 0) < 1:
+                calls["docker"] = 1
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return {"accepted": True, "result": {"ok": True, "verb": op}}
+        with mock.patch.object(st, "PRIV_RETRY_DELAY_S", 0), self.fake(flaky):
+            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertTrue(js["docker"]["available"]); self.assertEqual(self.ops.count("health-docker"), 2)
+        st._priv_cache.clear(); st._priv_good.clear(); self.ops.clear()
+        with mock.patch.object(st, "PRIV_RETRY_DELAY_S", 0), self.fake(ConnectionResetError(104, "reset")):
+            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertEqual(js["docker"], {"available": False, "reason": "bridge_busy"})
+        self.assertEqual(self.ops.count("health-docker"), 2)          # one retry, no more
+
+    def test_failure_shows_last_good_marked_stale_and_is_not_cached_long(self):
+        with self.fake(lambda op: {"accepted": True, "result": {"ok": True, "verb": op, "count": 7}}):
+            self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))
+        st._priv_cache.clear()
+        with mock.patch.object(st, "PRIV_RETRY_DELAY_S", 0), self.fake(ConnectionResetError(104, "reset")):
+            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        d = js["docker"]
+        self.assertTrue(d["available"]); self.assertTrue(d["stale"]); self.assertEqual(d["stale_reason"], "bridge_busy")
+        self.assertEqual(d["count"], 7)
+
+    def test_whole_fetch_is_bounded(self):
+        with mock.patch.object(st, "PRIV_BUDGET_S", 0.5), self.fake(lambda op: (time.sleep(0.3), {"accepted": True, "result": {"ok": True}})[1]):
+            t0 = time.monotonic()
+            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertIn("timeout", [js[k].get("reason") for k in st.PRIV_SECTIONS])
 
     def test_rate_limit(self):
         with self.fake({"accepted": True, "result": {"ok": True}}):

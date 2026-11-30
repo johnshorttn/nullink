@@ -687,3 +687,22 @@ index d203c2a..75843c6 100755
  
  def main() -> int:
 ```
+
+## 2026-11-30 fix: "Containers: Unavailable (bridge_error_ConnectionResetError)" (vc23 phone test)
+
+Cause (read-only on prod): `nulldo-bridge.socket` has `MaxConnections=4` and `MaxConnectionsPerSource=2`, and for a unix
+socket the "source" is the peer, so all of Nullink shares 2 slots. `privileged()` opened five bridge connections at once
+(ThreadPoolExecutor, one per section). systemd accepted and immediately closed the extras with the request unread, which
+Nullink sees as ECONNRESET. `systemctl show nulldo-bridge.socket` showed NRefused=10; the dropped `health-docker`
+requests (about 6:29 and 6:33 PM ET) never reached the bridge log, while the ones that did ran in 0.2–0.6 s with
+1.2 KB of output. nulldo health-docker itself is fine: fast, small and rc 0.
+
+Fix (Nullink only, `nullvault_status.py`):
+- one bridge call at a time (`PRIV_CONCURRENCY = 1`), keeping the second per-peer slot for power and OOB ops;
+- a 40 s budget for the whole fetch, with each call's timeout set to what's left;
+- a dropped connection is retried once, then reported as `bridge_busy`;
+- failures are cached for 5 s, not 60;
+- a good result up to 10 min old is shown with `stale: true`.
+
+No nulldo, bridge, socket-unit or sudoers change is needed. It takes effect when Nullink restarts, which needs John's OK.
+Optional and not required: raise `MaxConnectionsPerSource` in the socket unit (a privileged install; not proposed).
