@@ -1,4 +1,5 @@
-# PROPOSAL (docs/REBOOT-ACTIONS-PROD-PLAN.md) - not installed. Install to /etc/systemd/system/.
+# Installed per docs/REBOOT-ACTIONS-PROD-PLAN.md (John OK 2026-11-30 11:29 AM ET). The dir must be traversable (0755): the
+# socket itself (root:nullink 0660) is the access control, and the bridge re-checks the peer with SO_PEERCRED.
 [Unit]
 Description=nulldo bridge for the sandboxed Nullink service (nullink group only)
 
@@ -7,7 +8,7 @@ ListenStream=/run/nulldo-bridge/bridge.sock
 SocketUser=root
 SocketGroup=nullink
 SocketMode=0660
-DirectoryMode=0750
+DirectoryMode=0755
 Accept=yes
 MaxConnections=4
 MaxConnectionsPerSource=2

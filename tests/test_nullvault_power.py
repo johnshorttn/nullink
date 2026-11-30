@@ -175,6 +175,12 @@ class Proc:
 
 class BridgeTests(TestCase):
     """deploy/nulldo-bridge: fixed ops -> fixed nulldo argv; the reboot plan itself is only in nulldo."""
+    def test_socket_unit_modes(self):
+        # 2026-11-30 install: systemd made /run/nulldo-bridge root:root, so 0750 locked nullink out of its own socket
+        u = (ROOT / "deploy/nulldo-bridge/nulldo-bridge.socket").read_text()
+        for line in ("SocketUser=root", "SocketGroup=nullink", "SocketMode=0660", "DirectoryMode=0755", "Accept=yes"):
+            self.assertIn("\n" + line + "\n", u)
+
 
     def setUp(self):
         self.b = load_script("deploy/nulldo-bridge/nulldo-bridge", "nulldo_bridge")
