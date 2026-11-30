@@ -11,14 +11,14 @@ Facts checked read-only on the VPS (2026-11-30): `/srv/nullverse-reports` is `ro
    git rev-parse HEAD > $B/HEAD.txt; git bundle create $B/prod.bundle --all; sudo tar czf $B/srv-reports.tgz -C /srv nullverse-reports;
    getfacl -p /srv/nullverse-reports > $B/acl-before.txt; sudo -n -u nullink cat data/nullvault/release_pins.json > $B/release_pins.json.before;
    systemctl show nullink -p MainPID -p NRestarts > $B/service-before.txt` (+ health and route codes as usual).
-2. Let Nullink rename files in the reports folder (directory ACL only; files keep root:caddy 644):
+2. Let Nullink rename files in the reports folder (directory ACL only; files keep root:caddy 644; needs root):
    `sudo setfacl -m u:nullink:rwx /srv/nullverse-reports`
 3. Store for bot work reports, Page snapshots and the trash (Nullink-owned, private):
    `sudo -n -u nullink install -d -m 700 /opt/nullink/data/reports /opt/nullink/data/reports/items /opt/nullink/data/reports/trash`
 4. Code: merge both PRs (fast-forward), then `cd /opt/nullink && git merge --ff-only origin/main`.
 5. Restart Nullink only: `sudo -n -u nullink sudo -n /usr/local/sbin/nulldo restart` (nullink-slack-events is not touched).
 6. Pin vc15 for the phone: `sudo -n -u nullink python3 /opt/nullink/nullvault.py pin-add --version-code 15 --version-name 0.10.0-test
-   --channel test --cert-sha256 69a9ba1dc648af702dc3fdc33e1a836fa7231ac3ec983cd82fc9c4e535fc6dcf --apk-sha256 <APK SHA-256>`.
+   --channel test --cert-sha256 69a9ba1dc648af702dc3fdc33e1a836fa7231ac3ec983cd82fc9c4e535fc6dcf --apk-sha256 53f2e0555070b90b0263bf63419f45ced044f4851d2bf94252ce2c56f44f4373` (nullvault-test-arm64-0.10.0-1354bcd.apk, Files id ed6048098d77).
 7. Checks: health 200; unauthenticated codes unchanged plus `GET /api/reports` 401, `GET /api/vault/reports` 401;
    `report-list` shows the 6 portal reports; `/api/portal/reports` and `/reports/<name>` unchanged.
 8. Optional: file the existing bot work reports (each one is a separate add, so nothing goes up unasked):
