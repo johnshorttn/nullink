@@ -128,6 +128,7 @@ STAGE3_ROUTES = {
     # 0.10 Reports: portal + bot work reports + Page snapshots (not secrets; delete = move to a restorable trash)
     "/api/vault/reports": "nullvault_reports", "/api/vault/reports/content": "nullvault_reports",
     "/api/vault/reports/act": "nullvault_reports",
+    "/api/vault/reports/tags": "nullvault_reports",  # 0.14: user tags (view/filter only), device token
     # 0.12.0 direct-SSH fallback key enrolment/rotation (NULLVAULT_OOB, default off; public keys only)
     "/api/vault/oob-keys": "nullvault_oob", "/api/vault/oob-keys/act": "nullvault_oob",
 }
@@ -1360,6 +1361,7 @@ def main(argv):
     ra.add_argument("--kind", required=True, choices=["bot", "page"]); ra.add_argument("--file", required=True, help="path or - for stdin")
     ra.add_argument("--filename", default=None); ra.add_argument("--title", default=None)
     ra.add_argument("--source", default=None); ra.add_argument("--by", default=None)
+    ra.add_argument("--tag", action="append", default=None, help="0.14: a user tag (repeatable; view/filter only)")
     sub.add_parser("report-list", help="0.10: list Reports and the Reports trash")
     rr = sub.add_parser("report-restore", help="0.10: restore a report from the Reports trash")
     rr.add_argument("--trash-id", required=True)
@@ -1486,13 +1488,14 @@ def main(argv):
             if args.cmd == "report-add":
                 data = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
                 name = args.filename or (Path(args.file).name if args.file != "-" else "report.md")
-                meta = rep.add(args.kind, data, name, args.title or "", args.source or "", args.by or "cli")
+                meta = rep.add(args.kind, data, name, args.title or "", args.source or "", args.by or "cli", tags=args.tag)
                 print(json.dumps({"ok": True, "id": meta["id"], "kind": meta["kind"], "title": meta["title"],
                                   "size": meta["size"], "sha256": meta["sha256"]}, sort_keys=True))
                 server.vault_audit("report_add", id=meta["id"], kind=meta["kind"], size=meta["size"], by=meta["added_by"])
             elif args.cmd == "report-list":
                 for r in rep.list_reports():
-                    print(r["id"], r["kind"], r["size"], time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(r["modified"] or 0)), r["title"][:70])
+                    print(r["id"], r["kind"], r["size"], time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(r["modified"] or 0)), r["title"][:70],
+                          ("[" + ",".join(r.get("tags") or []) + "]"))
                 for t in rep.list_trash():
                     print("TRASH", t["trash_id"], t["id"], t["title"][:60])
             else:

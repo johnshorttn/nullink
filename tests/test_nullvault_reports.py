@@ -230,12 +230,170 @@ class WebRouteTests(ReportsBase):
         self.assertEqual(self.req("/api/reports", cookie=self.owner, host="nullverse.cloud")[0], 404)  # not on the portal host
 
 
+class TagTests(ReportsBase):
+    """0.14 (John 1:45/1:46 PM ET): tags are view filters ("only show those reports from tags, such as bots or server")."""
+    PT = "portal.powertoys-0.102-utilities.html"
+
+    def test_builtin_auto_tags(self):
+        (self.portal / "vps-health-watchdog.html").write_text("<title>VPS health watchdog</title>x")
+        page = rep.add("page", b"<title>Guild notes</title>x", "notes.html", source="https://x/guild/alpha")
+        by = {r["id"]: r for r in rep.list_reports()}
+        self.assertEqual(by[self.bot["id"]]["auto_tags"], ["bots", "bot:anvil"])
+        self.assertEqual(by["portal.vps-health-watchdog.html"]["auto_tags"], ["server", "portal"])
+        self.assertEqual(by[page["id"]]["auto_tags"], ["page", "guild:alpha"])
+        self.assertEqual(by[self.PT]["auto_tags"], ["portal"])
+        self.assertEqual(rep.auto_tags({"kind": "portal", "filename": "nullmail-gmail-design-report.html", "title": "Nullmail"}), ["portal"])
+        self.assertIn("bots", rep.auto_tags({"kind": "portal", "filename": "SPARK-REPORT-x.html", "title": "y"}))
+        tags = [t["tag"] for t in rep.listing()["tags"]]
+        self.assertEqual(tags[:2], ["bots", "server"])  # built-ins first, always offered
+
+    def test_user_tags_persist_in_a_sidecar_without_touching_report_files(self):
+        before = (self.portal / "powertoys-0.102-utilities.html").stat().st_mtime_ns
+        meta_before = (rep.items_dir() / (self.bot["id"] + ".json")).read_bytes()
+        r = rep.set_user_tags(self.PT, ["Tools", " tools ", "Windows  apps"])
+        self.assertEqual(r["user_tags"], ["tools", "windows apps"])
+        self.assertEqual(r["tags"], ["portal", "tools", "windows apps"])
+        rep.set_user_tags(self.bot["id"], ["fluid"])
+        self.assertEqual((self.portal / "powertoys-0.102-utilities.html").stat().st_mtime_ns, before)
+        self.assertEqual((rep.items_dir() / (self.bot["id"] + ".json")).read_bytes(), meta_before)
+        doc = json.loads(rep.tags_path().read_text())
+        self.assertEqual(doc, {"version": 1, "tags": {self.bot["id"]: ["fluid"], self.PT: ["tools", "windows apps"]}})
+        # a "restart" = a fresh read of the sidecar
+        self.assertEqual(rep.find(self.PT)["user_tags"], ["tools", "windows apps"])
+        rep.set_user_tags(self.PT, [])
+        self.assertNotIn(self.PT, json.loads(rep.tags_path().read_text())["tags"])
+
+    def test_tag_rules(self):
+        for bad, err in ((["a:b"], "bad_tag"), ([""], "bad_tag"), ([1], "bad_tag"), ("x", "bad_tags"),
+                         ([f"t{i}" for i in range(rep.TAG_MAX + 1)], "too_many_tags")):
+            with self.assertRaises(rep.ReportError) as e:
+                rep.set_user_tags(self.PT, bad)
+            self.assertEqual(e.exception.error, err)
+        with self.assertRaises(rep.ReportError) as e:
+            rep.set_user_tags("bot.000000000000", ["x"])
+        self.assertEqual(e.exception.error, "not_found")
+
+    def test_filter_shows_only_reports_with_the_picked_tags(self):
+        rep.set_user_tags(self.PT, ["tools"])
+        self.assertEqual([r["id"] for r in rep.listing(["bots"])["reports"]], [self.bot["id"]])
+        self.assertEqual([r["id"] for r in rep.listing(["tools"])["reports"]], [self.PT])
+        self.assertEqual(len(rep.listing(["bots", "tools"])["reports"]), 2)
+        self.assertEqual(rep.listing(["nothing"])["reports"], [])
+        self.assertEqual(len(rep.listing()["reports"]), 2)
+
+    def test_tags_travel_to_the_trash_and_back(self):
+        rep.set_user_tags(self.PT, ["tools"])
+        d = rep.delete(self.PT, "PowerToys 0.102 utilities", "t")
+        self.assertNotIn(self.PT, json.loads(rep.tags_path().read_text())["tags"])
+        self.assertEqual(rep.list_trash()[0]["user_tags"], ["tools"])
+        rep.restore(d["trash_id"], "t")
+        self.assertEqual(rep.find(self.PT)["user_tags"], ["tools"])
+
+    def test_cli_add_with_tags(self):
+        f = Path(tempfile.mkdtemp()) / "FORGE-REPORT-x.md"
+        f.write_text("# Forge x\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(nullvault.main(["report-add", "--kind", "bot", "--file", str(f), "--tag", "Weekly"]), 0)
+        got = rep.find(json.loads(out.getvalue())["id"])
+        self.assertEqual(got["tags"], ["bots", "bot:forge", "weekly"])
+
+
+class BatchDeleteTests(ReportsBase):
+    PT = "portal.powertoys-0.102-utilities.html"
+
+    def setUp(self):
+        super().setUp()
+        self.dev = self.register()
+
+    def items(self):
+        return [{"id": self.bot["id"], "title": self.bot["title"]}, {"id": self.PT, "title": "PowerToys 0.102 utilities"}]
+
+    def test_store_batch_uses_the_named_delete_and_reports_each_item(self):
+        its = self.items() + [{"id": self.PT, "title": "x"}, {"id": "bot.000000000000", "title": "gone"},
+                              {"id": "nope", "title": ""}]
+        its[1] = {"id": self.PT, "title": "wrong"}
+        r = rep.delete_batch(its, "t")
+        self.assertEqual((r["ok"], r["deleted"], r["failed"]), (False, 1, 4))
+        self.assertEqual([x.get("error") for x in r["results"]], [None, "title_mismatch", "duplicate", "not_found", "not_found"])
+        self.assertTrue((self.portal / "powertoys-0.102-utilities.html").exists())
+        self.assertEqual([t["id"] for t in rep.list_trash()], [self.bot["id"]])
+        rep.restore(r["results"][0]["trash_id"], "t")
+        self.assertIsNotNone(rep.find(self.bot["id"]))
+
+    def test_batch_limits(self):
+        for bad in (None, [], "x"):
+            with self.assertRaises(rep.ReportError) as e:
+                rep.delete_batch(bad, "t")
+            self.assertEqual(e.exception.error, "bad_request")
+        with self.assertRaises(rep.ReportError) as e:
+            rep.delete_batch([{"id": "bot.000000000000", "title": "x"}] * (rep.BATCH_MAX + 1), "t")
+        self.assertEqual((e.exception.status, e.exception.error), (413, "batch_too_large"))
+        self.assertEqual(len(rep.list_reports()), 2)
+
+    def test_phone_batch_is_one_signed_request_and_cannot_be_replayed(self):
+        st, js, _, nonce = self.signed_call(self.dev, "/api/vault/reports/act", "report",
+                                            extra={"report": {"op": "delete_batch", "items": self.items()}})
+        self.assertEqual(st, 200, js)
+        self.assertEqual((js["ok"], js["deleted"], js["failed"]), (True, 2, 0))
+        self.assertEqual(rep.list_reports(), [])
+        self.assertEqual(len(rep.list_trash()), 2)
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/reports/act", "report", nonce=nonce,
+                                        extra={"report": {"op": "delete_batch", "items": self.items()}})
+        self.assertEqual((st, js.get("error")), (403, "nonce_invalid"))
+        audit = server.VAULT_AUDIT_FILE.read_text()
+        self.assertIn("report_delete_batch", audit)
+
+    def test_phone_batch_needs_the_report_purpose_and_the_token(self):
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/reports/act", "sync",
+                                        extra={"report": {"op": "delete_batch", "items": self.items()}})
+        self.assertEqual(st, 400, js)
+        self.assertEqual(self.req("/api/vault/reports/act", "POST", {"report": {"op": "delete_batch", "items": self.items()}})[0], 401)
+        self.assertEqual(len(rep.list_reports()), 2)
+
+    def test_phone_partial_failure_is_reported(self):
+        its = [{"id": self.bot["id"], "title": self.bot["title"]}, {"id": self.PT, "title": "stale"}]
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/reports/act", "report",
+                                        extra={"report": {"op": "delete_batch", "items": its}})
+        self.assertEqual(st, 200, js)
+        self.assertEqual((js["ok"], js["deleted"], js["failed"]), (False, 1, 1))
+        self.assertEqual(js["results"][1], {"id": self.PT, "ok": False, "error": "title_mismatch"})
+
+    def test_phone_tags_route_and_filter(self):
+        self.assertEqual(self.req("/api/vault/reports/tags", "POST", {"id": self.PT, "tags": ["x"]})[0], 401)
+        st, _, js, _ = self.req("/api/vault/reports/tags", "POST", {"id": self.PT, "tags": ["Tools"]}, headers=self.bearer(self.dev))
+        self.assertEqual((st, js["user_tags"]), (200, ["tools"]))
+        st, _, js, _ = self.req("/api/vault/reports/tags", "POST", {"id": self.PT, "tags": ["a:b"]}, headers=self.bearer(self.dev))
+        self.assertEqual((st, js["error"]), (400, "bad_tag"))
+        st, _, js, _ = self.req("/api/vault/reports?tag=tools", headers=self.bearer(self.dev))
+        self.assertEqual((st, self.ids(js), js["tag_filter"]), (200, [self.PT], ["tools"]))
+        self.assertEqual(js["batch_max"], rep.BATCH_MAX)
+        self.assertIn("report_tags", server.VAULT_AUDIT_FILE.read_text())
+
+    def test_web_batch_tags_and_gates(self):
+        body = {"items": self.items()}
+        self.assertEqual(self.web("/api/reports/delete-batch", body, origin="https://evil.example")[2].get("error"), "bad_origin")
+        self.assertEqual(self.web("/api/reports/delete-batch", body, headers={"Authorization": "Bearer x"})[0], 403)
+        self.assertEqual(self.web("/api/reports/delete-batch", body, cookie=False)[0], 401)
+        self.assertEqual(self.web("/api/reports/tags", {"id": self.PT, "tags": ["x"]}, cookie=False)[0], 401)
+        self.assertEqual(len(rep.list_reports()), 2)
+        st, _, js, _ = self.web("/api/reports/tags", {"id": self.PT, "tags": ["tools"]})
+        self.assertEqual((st, js["tags"]), (200, ["portal", "tools"]))
+        st, _, js, _ = self.web("/api/reports?tag=bots")
+        self.assertEqual(self.ids(js), [self.bot["id"]])
+        st, _, js, _ = self.web("/api/reports/delete-batch", body)
+        self.assertEqual((st, js["deleted"], js["failed"]), (200, 2, 0), js)
+        self.assertEqual(rep.list_reports(), [])
+        st, _, js, _ = self.web("/api/reports")
+        self.assertEqual(len(js["trash"]), 2)
+
+
 class ReportsUiWiringTests(unittest.TestCase):
     def test_section_script_and_route(self):
         html = (ROOT / "static" / "index.html").read_text()
         panel = html[html.index('id="panel-vault"'):]
         self.assertIn('id="vault-reports"', panel[:panel.index("</main>")])
-        self.assertIn('<script src="/vault-reports.js?v=vr1"></script>', html)
+        self.assertIn('<script src="/vault-reports.js?v=vr2"></script>', html)
         self.assertIn("loadVaultReports();", (ROOT / "static" / "app.js").read_text())
         self.assertIn('if path == "/vault-reports.js":', (ROOT / "server.py").read_text())
 
@@ -243,4 +401,4 @@ class ReportsUiWiringTests(unittest.TestCase):
     def test_js_flows(self):
         r = subprocess.run([NODE, str(ROOT / "tests" / "js" / "vault_reports_test.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("OK 6", r.stdout)
+        self.assertIn("OK 10", r.stdout)

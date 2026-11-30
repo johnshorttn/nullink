@@ -511,8 +511,9 @@
           </details>
           <details id="vault-reports" class="vault-devices vault-reports hidden" open>
             <summary>Reports</summary>
-            <p class="hint">Portal reports, bot work reports and Page snapshots. Delete asks first, then moves the report to the trash below, where Restore brings it back.</p>
-            <div class="vault-devices-actions"><button type="button" id="vault-reports-refresh" class="ghost tiny">Refresh</button></div>
+            <p class="hint">Portal reports, bot work reports and Page snapshots. Pick tags to show only those reports. Delete asks first, then moves the report to the trash below, where Restore brings it back.</p>
+            <div id="vault-reports-tags" class="vault-reports-tags" role="group" aria-label="Show reports tagged"></div>
+            <div class="vault-devices-actions"><span id="vault-reports-batch" class="vault-reports-batch"></span><button type="button" id="vault-reports-refresh" class="ghost tiny">Refresh</button></div>
             <p id="vault-reports-status" class="vault-reports-status" role="status" aria-live="polite"></p>
             <ul id="vault-reports-list" class="vault-devices-list"></ul>
             <details class="vault-reports-trash-wrap"><summary>Trash</summary><ul id="vault-reports-trash" class="vault-devices-list"></ul></details>
@@ -716,7 +717,7 @@
   <script src="/favorites.js?v=fav2"></script>
   <script src="/fm-sort.js?v=fs1"></script>
   <script src="/vault-devices.js?v=vd1"></script>
-  <script src="/vault-reports.js?v=vr1"></script>
+  <script src="/vault-reports.js?v=vr2"></script>
   <script src="/files-manager.js?v=fm5-fs3"></script>
   <script src="/server-drive.js?v=sd3"></script>
   <script type="module" src="/editor.js?v=ed1"></script>

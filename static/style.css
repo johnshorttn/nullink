@@ -2788,3 +2788,10 @@ body.is-guest #guest-audit-btn { display: none !important; }
 .vault-devices-status { margin: 6px 0; min-height: 1.2em; }
 .vault-devices-status.ok { color: #9fe0b0; }
 .vault-devices-status.err { color: #ff9a9a; }
+
+/* 0.14 Reports: tag filter chips (top of the list), per-report chips, select mode */
+.vault-reports-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
+.vault-reports-tags .chip { cursor: pointer; font-size: .9rem; }
+.vault-report-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.vault-report-tags .chip { font-size: .75rem; padding: 1px 6px; }
+.vault-reports-batch { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }

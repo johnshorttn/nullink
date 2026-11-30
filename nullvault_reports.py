@@ -22,6 +22,32 @@ Routes
   web (owner cookie session, not guest; POSTs need an allowed Origin and no Authorization header):
     GET  /api/reports, GET /api/reports/view?id=.. (sandboxed), POST /api/reports/delete {id,title},
     POST /api/reports/restore {trash_id}, POST /api/reports/upload {kind,title,filename,content,source}
+
+0.14 tags + batch delete (John 2026-11-30 1:45 PM ET: "On reports, add tags for view only, also add batch delete where
+I can tick a checkbox and delete with 1 auth").
+  Tags are for viewing and filtering only; they never gate access. Every report carries
+    auto_tags  derived on each listing, never stored. Built in (John 1:46 PM ET: "View only means to only show those
+               reports from tags, such as bots or server"): "bots" (bot work reports, and any report whose title/file
+               says work report or NAME-REPORT), "server" (watchdog / health / ops / status / uptime / incident ...
+               words in the title, file name or source). Also "portal" | "page" (the source), "bot:<name>" from a bot
+               report's file name or added_by (ANVIL-REPORT-x.md -> bot:anvil), "guild:<name>" when the source names
+               a guild (guild:x, guild/x, guilds/x, guild=x).
+  Picking tags in the list shows only the reports that carry them (any of the picked tags); nothing is hidden or
+  locked server-side.
+    user_tags  John's own, kept in the sidecar DATA/reports/tags.json ({"version":1,"tags":{report_id:[...]}}),
+               written atomically; report files and their metadata are never rewritten. A delete carries the report's
+               user tags into the trash meta and a restore puts them back.
+    tags       auto_tags + user_tags, de-duplicated (what the chips and the filter use).
+  Set or clear user tags (the whole list; [] clears):
+    phone  POST /api/vault/reports/tags {id, tags:[...]}  device token, like the non-secret layout sync (no fingerprint)
+    web    POST /api/reports/tags {id, tags:[...]}         owner session + Origin, like the other web POSTs
+  Batch delete: ONE authorised request carries the whole list, and every item goes through the same delete() as a
+  single delete (named: each item carries its confirmed title; to the restorable trash). At most BATCH_MAX items.
+    phone  POST /api/vault/reports/act  payload.report = {op: "delete_batch", items: [{id, title}, ...]}; the same
+           K_dev-signed purpose "report" envelope as one delete, so one fingerprint covers the batch and its nonce is
+           spent once (a replay is refused).
+    web    POST /api/reports/delete-batch {items: [{id, title}, ...]}
+    -> {ok, deleted, failed, results: [{id, ok, trash_id | error}, ...]} (ok = nothing failed; partial results kept)
 """
 from __future__ import annotations
 
@@ -48,6 +74,17 @@ MAX_SOURCE = 300
 PORTAL_NAME = re.compile(r"^[A-Za-z0-9._-]{1,120}\.html$")
 ID_RE = re.compile(r"^(?:portal\.[A-Za-z0-9._-]{1,120}\.html|(?:bot|page)\.[0-9a-f]{12})$")
 TRASH_RE = re.compile(r"^t[0-9a-f]{16}$")
+BATCH_MAX = 50
+TAG_MAX = 10           # user tags per report
+TAG_LEN = 24
+USER_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9 ._-]{0,23}$")  # no ":" so a user tag never looks like an auto tag
+_BOT_NAME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]{1,23})[-_ ](?:[A-Za-z0-9]+[-_ ])?REPORT", re.I)
+_GUILD_RE = re.compile(r"(?:^|[^A-Za-z0-9])guilds?[:/=]([A-Za-z0-9][A-Za-z0-9_-]{0,31})", re.I)
+_BY_SKIP = {"", "cli", "owner", "test", "t"}
+BUILTIN_TAGS = ("bots", "server")  # always offered first in the filter bar
+_WORK_RE = re.compile(r"(?:\bwork[-_ ]?report|\bbot[-_ ]report|(?-i:(?:^|[^A-Za-z])[A-Z]{3,}[-_]REPORT)(?![A-Za-z]))", re.I)
+_SERVER_RE = re.compile(r"(?<![A-Za-z])(?:watchdog|health|healthcheck|ops|server|uptime|incident|outage|monitor(?:ing)?|"
+                        r"status|load|cpu|memory|disk|reboot|vps|systemd|lmkd)(?![A-Za-z])", re.I)
 EXT_TYPES = {".html": "text/html", ".htm": "text/html", ".md": "text/markdown", ".markdown": "text/markdown",
              ".txt": "text/plain"}
 VIEW_CSP = ("sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; "
@@ -76,6 +113,136 @@ def items_dir() -> Path:
 
 def trash_dir() -> Path:
     return store_dir() / "trash"
+
+
+def tags_path() -> Path:
+    return store_dir() / "tags.json"
+
+
+# ---------------------------------------------------------------- tags (view + filter only; never permissions)
+
+def norm_tag(v) -> str | None:
+    t = re.sub(r"\s+", " ", str(v if v is not None else "")).strip().lower()[:TAG_LEN].strip()
+    return t if USER_TAG_RE.match(t) else None
+
+
+def clean_user_tags(tags) -> list[str]:
+    if not isinstance(tags, list):
+        raise ReportError(400, "bad_tags")
+    out = []
+    for v in tags:
+        t = norm_tag(v) if isinstance(v, str) else None
+        if t is None:
+            raise ReportError(400, "bad_tag")
+        if t not in out:
+            out.append(t)
+    if len(out) > TAG_MAX:
+        raise ReportError(400, "too_many_tags")
+    return out
+
+
+def _load_tags() -> dict:
+    try:
+        d = json.loads(tags_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    m = d.get("tags") if isinstance(d, dict) else None
+    if not isinstance(m, dict):
+        return {}
+    out = {}
+    for k, v in m.items():
+        if ID_RE.match(str(k)) and isinstance(v, list):
+            vs = [t for t in (norm_tag(x) for x in v if isinstance(x, str)) if t]
+            if vs:
+                out[k] = list(dict.fromkeys(vs))[:TAG_MAX]
+    return out
+
+
+def _save_tags(m: dict) -> None:
+    store_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    server._atomic_write_json(tags_path(), {"version": 1, "tags": {k: v for k, v in sorted(m.items()) if v}})
+
+
+def auto_tags(rep: dict) -> list[str]:
+    """Built-in view tags (John 1:46 PM ET: "View only means to only show those reports from tags, such as bots or
+    server"): "bots" = bot and work reports, "server" = watchdog / health / ops reports, plus the source kind
+    ("portal" | "page"), "bot:<name>" and "guild:<name>". Derived on every listing; never stored."""
+    kind = str(rep.get("kind") or "")
+    text = " ".join(str(rep.get(k) or "") for k in ("title", "filename", "source"))
+    out = []
+    if kind == "bot" or _WORK_RE.search(text):
+        out.append("bots")
+    if _SERVER_RE.search(text):
+        out.append("server")
+    if kind in ("portal", "page"):
+        out.append(kind)
+    if kind == "bot":
+        m = _BOT_NAME_RE.match(str(rep.get("filename") or "")) or _BOT_NAME_RE.match(str(rep.get("title") or ""))
+        name = m.group(1).lower() if m else ""
+        if not name:
+            by = str(rep.get("added_by") or "").strip().lower()
+            if by not in _BY_SKIP and re.match(r"^[a-z][a-z0-9_-]{1,23}$", by):
+                name = by
+        if name and name not in ("bot", "work"):
+            out.append("bot:" + name)
+    for field in ("source", "filename"):
+        g = _GUILD_RE.search(str(rep.get(field) or ""))
+        if g:
+            out.append("guild:" + g.group(1).lower())
+            break
+    return list(dict.fromkeys(out))
+
+
+def _with_tags(items: list[dict], tagmap: dict | None = None) -> list[dict]:
+    m = _load_tags() if tagmap is None else tagmap
+    for r in items:
+        a, u = auto_tags(r), list(m.get(r["id"], []))
+        r["auto_tags"], r["user_tags"] = a, u
+        r["tags"] = list(dict.fromkeys(a + u))
+    return items
+
+
+def set_user_tags(rid: str, tags) -> dict:
+    clean = clean_user_tags(tags)
+    with _lock:
+        rep = find(rid)
+        if not rep:
+            raise ReportError(404, "not_found")
+        m = _load_tags()
+        if clean:
+            m[rid] = clean
+        else:
+            m.pop(rid, None)
+        _save_tags(m)
+    a = auto_tags(rep)
+    return {"ok": True, "id": rid, "user_tags": clean, "auto_tags": a, "tags": list(dict.fromkeys(a + clean))}
+
+
+def all_tags(items: list[dict]) -> list[dict]:
+    """Tag -> count over the current list (the filter bar)."""
+    counts: dict[str, int] = {}
+    for r in items:
+        for t in r.get("tags") or []:
+            counts[t] = counts.get(t, 0) + 1
+    for t in BUILTIN_TAGS:
+        counts.setdefault(t, 0)
+    def order(kv):
+        t = kv[0]
+        return (0 if t in BUILTIN_TAGS else 2 if ":" in t else 1, BUILTIN_TAGS.index(t) if t in BUILTIN_TAGS else 0, t)
+    return [{"tag": t, "count": n, "builtin": t in BUILTIN_TAGS} for t, n in sorted(counts.items(), key=order)]
+
+
+def filter_by_tags(items: list[dict], tags) -> list[dict]:
+    want = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+    return [r for r in items if want & set(r.get("tags") or [])] if want else items
+
+
+def listing(tags=None) -> dict:
+    """Optional ?tag=a&tag=b: only the reports that carry any of them (the tag counts still cover the whole list)."""
+    allr = list_reports()
+    items = filter_by_tags(allr, tags)
+    return {"reports": items, "tag_filter": sorted({str(t).strip().lower() for t in (tags or []) if str(t).strip()}), "trash": list_trash(), "portal_writable": portal_writable(), "tags": all_tags(allr),
+            "batch_max": BATCH_MAX}
 
 
 def _clean_text(v, n) -> str:
@@ -139,7 +306,7 @@ def _store_items() -> list[dict]:
 def list_reports() -> list[dict]:
     items = _portal_items() + _store_items()
     items.sort(key=lambda r: int(r.get("modified") or 0), reverse=True)
-    return items
+    return _with_tags(items)
 
 
 def list_trash() -> list[dict]:
@@ -154,8 +321,10 @@ def list_trash() -> list[dict]:
             meta = json.loads((td / "meta.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        out.append({k: meta.get(k) for k in ("trash_id", "id", "kind", "title", "filename", "content_type", "size",
-                                             "deleted_at", "deleted_by")})
+        row = {k: meta.get(k) for k in ("trash_id", "id", "kind", "title", "filename", "content_type", "size",
+                                        "deleted_at", "deleted_by")}
+        row["user_tags"] = [t for t in (meta.get("user_tags") or []) if isinstance(t, str)]
+        out.append(row)
     out.sort(key=lambda r: int(r.get("deleted_at") or 0), reverse=True)
     return out
 
@@ -211,7 +380,8 @@ def delete(rid: str, confirm_title: str, by: str) -> dict:
         tid = "t" + secrets.token_hex(8)
         td = trash_dir() / tid
         td.mkdir(parents=True, mode=0o700)
-        meta = {**rep, "trash_id": tid, "deleted_at": int(time.time()), "deleted_by": by}
+        meta = {k: v for k, v in rep.items() if k not in ("tags", "auto_tags")}
+        meta.update({"trash_id": tid, "deleted_at": int(time.time()), "deleted_by": by})
         try:
             server._atomic_write_json(td / "meta.json", meta)
             _move(content_path(rep), td / "content")
@@ -221,7 +391,34 @@ def delete(rid: str, confirm_title: str, by: str) -> dict:
             if not (td / "content").exists():
                 shutil.rmtree(td, ignore_errors=True)
             raise ReportError(503, "move_failed")
+        if rep.get("user_tags"):  # the tags travel with the report (in its trash meta) and come back on restore
+            try:
+                m = _load_tags(); m.pop(rid, None); _save_tags(m)
+            except OSError:
+                pass
         return {"ok": True, "trash_id": tid, "id": rid, "title": rep["title"]}
+
+
+def delete_batch(items, by: str) -> dict:
+    """One authorised request, many deletes: each one is the same named delete() as a single delete (to the trash)."""
+    if not isinstance(items, list) or not items:
+        raise ReportError(400, "bad_request")
+    if len(items) > BATCH_MAX:
+        raise ReportError(413, "batch_too_large")
+    results, seen = [], set()
+    for it in items:
+        rid = str(it.get("id") or "") if isinstance(it, dict) else ""
+        title = str(it.get("title") or "") if isinstance(it, dict) else ""
+        if rid in seen:
+            results.append({"id": rid, "ok": False, "error": "duplicate"}); continue
+        seen.add(rid)
+        try:
+            r = delete(rid, title, by)
+            results.append({"id": rid, "ok": True, "trash_id": r["trash_id"], "title": r["title"]})
+        except ReportError as e:
+            results.append({"id": rid, "ok": False, "error": e.error})
+    n_ok = sum(1 for r in results if r["ok"])
+    return {"ok": n_ok == len(results), "deleted": n_ok, "failed": len(results) - n_ok, "results": results}
 
 
 def restore(tid: str, by: str) -> dict:
@@ -249,6 +446,7 @@ def restore(tid: str, by: str) -> dict:
                 os.chmod(dst, 0o644)  # Caddy reads it as "other", as before
             except OSError:
                 pass
+            rid = "portal." + name
         elif meta.get("kind") in ADDABLE and ID_RE.match(str(meta.get("id") or "")):
             items_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
             if (items_dir() / (meta["id"] + ".bin")).exists():
@@ -257,16 +455,27 @@ def restore(tid: str, by: str) -> dict:
                                               "source", "sha256", "added_by")}
             _move(td / "content", items_dir() / (meta["id"] + ".bin"))
             server._atomic_write_json(items_dir() / (meta["id"] + ".json"), keep)
+            rid = meta["id"]
         else:
             raise ReportError(400, "bad_request")
+        try:
+            ut = clean_user_tags([t for t in (meta.get("user_tags") or []) if isinstance(t, str)][:TAG_MAX])
+        except ReportError:
+            ut = []
+        if ut and ID_RE.match(rid):
+            try:
+                m = _load_tags(); m[rid] = ut; _save_tags(m)
+            except OSError:
+                pass
         shutil.rmtree(td, ignore_errors=True)
         return {"ok": True, "id": meta["id"], "title": meta.get("title"), "restored_by": by}
 
 
-def add(kind: str, data: bytes, filename: str, title: str = "", source: str = "", by: str = "cli") -> dict:
+def add(kind: str, data: bytes, filename: str, title: str = "", source: str = "", by: str = "cli", tags=None) -> dict:
     """Sanctioned add path for bot work reports and Page snapshots (never portal: that folder is Caddy's)."""
     if kind not in ADDABLE:
         raise ReportError(400, "bad_kind")
+    user_tags = clean_user_tags(list(tags)) if tags else []
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise ReportError(400, "empty")
     if len(data) > MAX_BYTES:
@@ -291,6 +500,8 @@ def add(kind: str, data: bytes, filename: str, title: str = "", source: str = ""
         tmp.write_bytes(bytes(data))
         os.replace(tmp, items_dir() / (rid + ".bin"))
         server._atomic_write_json(items_dir() / (rid + ".json"), meta)
+        if user_tags:
+            m = _load_tags(); m[rid] = user_tags; _save_tags(m)
     return meta
 
 
@@ -308,13 +519,29 @@ def route(h, method: str, path: str):
         if method != "POST":
             return h._json(405, {"error": "method_not_allowed"})
         return _act(h)
+    if path == "/api/vault/reports/tags":
+        if method != "POST":
+            return h._json(405, {"error": "method_not_allowed"})
+        d = nv._device_from_bearer(h)
+        if not d:
+            return
+        if int(h.headers.get("Content-Length") or 0) > 16384:
+            return h._json(413, {"error": "too_large"})
+        body = h._read_json() or {}
+        try:
+            res = set_user_tags(str(body.get("id") or ""), body.get("tags"))
+        except ReportError as e:
+            return h._json(e.status, {"error": e.error})
+        ip, ua = nv._ctx(h)
+        _audit("report_tags", id=res["id"], n=len(res["user_tags"]), device=d["device_id"], ip=ip, ua=ua)
+        return h._json(200, res)
     if method != "GET":
         return h._json(405, {"error": "method_not_allowed"})
     d = nv._device_from_bearer(h)
     if not d:
         return
     if path == "/api/vault/reports":
-        return h._json(200, {"reports": list_reports(), "trash": list_trash(), "portal_writable": portal_writable()})
+        return h._json(200, listing(urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query).get("tag")))
     if path == "/api/vault/reports/content":
         rid = (urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query).get("id") or [""])[0]
         rep = find(rid)
@@ -341,6 +568,13 @@ def _act(h):
         if op.get("op") == "delete":
             res = delete(str(op.get("id") or ""), str(op.get("title") or ""), by)
             _audit("report_delete", id=res["id"], trash_id=res["trash_id"], device=d["device_id"], ip=ip, ua=ua)
+        elif op.get("op") == "delete_batch":
+            res = delete_batch(op.get("items"), by)
+            for x in res["results"]:
+                if x["ok"]:
+                    _audit("report_delete", id=x["id"], trash_id=x["trash_id"], device=d["device_id"], ip=ip, ua=ua, batch=True)
+            _audit("report_delete_batch", n=len(res["results"]), deleted=res["deleted"], failed=res["failed"],
+                   device=d["device_id"], ip=ip, ua=ua)
         elif op.get("op") == "restore":
             res = restore(str(op.get("trash_id") or ""), by)
             _audit("report_restore", id=res["id"], device=d["device_id"], ip=ip, ua=ua)
@@ -354,7 +588,8 @@ def _act(h):
 # ---------------------------------------------------------------- web routes (owner cookie session)
 
 WEB_PATHS = {"GET": ("/api/reports", "/api/reports/view"),
-             "POST": ("/api/reports/delete", "/api/reports/restore", "/api/reports/upload")}
+             "POST": ("/api/reports/delete", "/api/reports/restore", "/api/reports/upload", "/api/reports/tags",
+                      "/api/reports/delete-batch")}
 
 
 def web_handles(method: str, path: str) -> bool:
@@ -377,7 +612,7 @@ def web_handle(h, method: str, path: str):
         return
     ip = server.client_ip(h) if hasattr(server, "client_ip") else ""
     if path == "/api/reports":
-        return h._json(200, {"reports": list_reports(), "trash": list_trash(), "portal_writable": portal_writable()})
+        return h._json(200, listing(urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query).get("tag")))
     if path == "/api/reports/view":
         rid = (urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query).get("id") or [""])[0]
         rep = find(rid)
@@ -395,6 +630,15 @@ def web_handle(h, method: str, path: str):
         if path == "/api/reports/delete":
             res = delete(str(body.get("id") or ""), str(body.get("title") or ""), "owner")
             _audit("report_delete", id=res["id"], trash_id=res["trash_id"], by="owner", ip=ip)
+        elif path == "/api/reports/delete-batch":
+            res = delete_batch(body.get("items"), "owner")
+            for x in res["results"]:
+                if x["ok"]:
+                    _audit("report_delete", id=x["id"], trash_id=x["trash_id"], by="owner", ip=ip, batch=True)
+            _audit("report_delete_batch", n=len(res["results"]), deleted=res["deleted"], failed=res["failed"], by="owner", ip=ip)
+        elif path == "/api/reports/tags":
+            res = set_user_tags(str(body.get("id") or ""), body.get("tags"))
+            _audit("report_tags", id=res["id"], n=len(res["user_tags"]), by="owner", ip=ip)
         elif path == "/api/reports/restore":
             res = restore(str(body.get("trash_id") or ""), "owner")
             _audit("report_restore", id=res["id"], by="owner", ip=ip)
