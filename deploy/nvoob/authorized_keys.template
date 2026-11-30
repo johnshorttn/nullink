@@ -1,0 +1,10 @@
+# /var/lib/nvoob/.ssh/authorized_keys (root:root 0644). NEVER edited by hand: nulldo oob-key-add builds each line
+# from its fixed OOB_TEMPLATE (deploy/nulldo/nulldo). One line per action and generation; during a rotation an
+# action has two lines (old = STALE 75) until oob-key-retire. Shape (ACTION in low|medium|hard, N = generation):
+#
+# restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="100.64.0.0/10",expiry-time="YYYYMMDD",command="/usr/local/sbin/nvoob-action low N" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<43 chars> nullvault-oob-low-gN
+# restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="100.64.0.0/10",expiry-time="YYYYMMDD",command="/usr/local/sbin/nvoob-action medium N" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<43 chars> nullvault-oob-medium-gN
+# restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="100.64.0.0/10",expiry-time="YYYYMMDD",command="/usr/local/sbin/nvoob-action hard N" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<43 chars> nullvault-oob-hard-gN
+#
+# expiry-time = add date + 120 days (90-day rotation + 30 days grace). from= is the whole tailnet (John 2026-11-30);
+# the ts-input iptables chain drops 100.64.0.0/10 unless it arrives on tailscale0, so it can't be spoofed from the internet.

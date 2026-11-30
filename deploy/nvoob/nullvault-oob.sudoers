@@ -1,0 +1,5 @@
+# /etc/sudoers.d/nullvault-oob  (root:root 0440)  NullVault direct-SSH fallback (docs/OOB-SSH-INSTALL.md).
+# nvoob may run exactly these three nulldo verbs and NO arguments ("" = no args allowed). nulldo re-checks
+# the caller (SUDO_USER=nvoob may only run reboot-*), and the reboot plans live only in nulldo.
+Defaults:nvoob !requiretty, env_reset, !lecture
+nvoob ALL=(root) NOPASSWD: /usr/local/sbin/nulldo reboot-low "", /usr/local/sbin/nulldo reboot-medium "", /usr/local/sbin/nulldo reboot-hard ""

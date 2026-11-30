@@ -128,6 +128,8 @@ STAGE3_ROUTES = {
     # 0.10 Reports: portal + bot work reports + Page snapshots (not secrets; delete = move to a restorable trash)
     "/api/vault/reports": "nullvault_reports", "/api/vault/reports/content": "nullvault_reports",
     "/api/vault/reports/act": "nullvault_reports",
+    # 0.12.0 direct-SSH fallback key enrolment/rotation (NULLVAULT_OOB, default off; public keys only)
+    "/api/vault/oob-keys": "nullvault_oob", "/api/vault/oob-keys/act": "nullvault_oob",
 }
 
 
@@ -923,7 +925,7 @@ def _sync_challenge(h):
         return
     purpose = str((h._read_json() or {}).get("purpose") or "sync")
     if purpose not in ("sync", "write", "files", "status", "chat", "approve", "action", "import_key", "import", "import_ack",
-                       "report"):
+                       "report", "oob"):
         return h._json(400, {"error": "bad_request"})
     n = nonce_issue(purpose, d["device_id"], SYNC_TTL)
     return h._json(200, {"nonce": n, "expires_in": SYNC_TTL, "purpose": purpose})

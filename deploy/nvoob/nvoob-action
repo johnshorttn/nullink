@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+"""nvoob-action ACTION GEN: the forced command for NullVault direct-SSH keys (one key per action; PROPOSAL).
+
+Installed root:root 0755 at /usr/local/sbin/nvoob-action, run by sshd as user nvoob. ACTION and GEN come ONLY from
+the authorized_keys line (command="... low 3"), never from the client. The client command (SSH_ORIGINAL_COMMAND)
+must be exactly one of:
+  probe                              no-op; proves this key works (rotation step 4)
+  run <unix_ts> <nonce>              run ACTION if ts is within +-WINDOW_S of server time and nonce is unused
+  run <unix_ts> <nonce> accept-stale an older generation during a rotation overlap, when no refresh is possible
+The action itself is `sudo -n /usr/local/sbin/nulldo reboot-ACTION` (the ONE implementation, shared with the
+quick actions; nulldo also holds the shared cooldown). Exit codes: EXIT below and docs/OOB-SSH-INSTALL.md.
+Every attempt is one JSON line in STATE/audit.jsonl."""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ACTIONS = {"low": "reboot-low", "medium": "reboot-medium", "hard": "reboot-hard"}
+GEN_FILE = "/etc/nullvault-oob/generations.json"   # root 0644 {"low": N, ...}  (written by nulldo oob-key-*)
+REVOKED = "/etc/nullvault-oob/revoked.json"        # root 0644 {"low": [gens], ...}
+STATE = "/var/lib/nvoob/state"                     # nvoob 0700
+WINDOW_S = 120
+EXIT = {"OK": 0, "PROBE_OK": 10, "BAD_REQUEST": 64, "EXPIRED": 65, "BUSY": 69, "ACTION_FAILED": 70,
+        "STALE_KEY_REFRESHABLE": 75, "REFUSED": 77}
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+RUN_RE = re.compile(r"run ([0-9]{10}) ([A-Za-z0-9_-]{22,43})( accept-stale)?")
+
+
+class Done(Exception):
+    def __init__(self, code, msg):
+        super().__init__(code)
+        self.code, self.msg = code, msg
+
+
+def audit(**kw):
+    kw["ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    kw["peer"] = (os.environ.get("SSH_CONNECTION", "").split() or ["?"])[0]
+    fd = os.open(os.path.join(STATE, "audit.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, (json.dumps(kw, ensure_ascii=True, sort_keys=True) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def jload(p, d):
+    try:
+        with open(p) as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else d
+    except (OSError, ValueError):
+        return d
+
+
+def nulldo(verb):  # tests patch this
+    p = subprocess.run(["/usr/bin/sudo", "-n", "/usr/local/sbin/nulldo", verb], env=ENV, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=600, check=False)
+    return p.returncode, (p.stdout or "").strip()
+
+
+def decide(argv, oc, now):
+    """-> (code, message, audit fields). Raises nothing; every path ends in an EXIT code."""
+    base = {}
+    try:
+        if len(argv) != 2 or argv[0] not in ACTIONS or not re.fullmatch(r"[1-9][0-9]{0,3}", argv[1]):
+            raise Done("REFUSED", "bad forced command")
+        action, gen = argv[0], int(argv[1])
+        base = {"action": action, "gen": gen, "cmd": oc[:80]}
+        if gen in jload(REVOKED, {}).get(action, []):
+            raise Done("REFUSED", "key generation revoked")
+        current = int(jload(GEN_FILE, {}).get(action, 0) or 0)
+        if current == 0 or gen > current:
+            raise Done("REFUSED", "unknown generation")
+        if oc == "probe":
+            raise Done("PROBE_OK", f"action={action} gen={gen} current={current} server_time={now}")
+        m = RUN_RE.fullmatch(oc)
+        if not m:
+            raise Done("BAD_REQUEST", "expected: run <ts> <nonce>")
+        ts, nonce, accept_stale = int(m.group(1)), m.group(2), bool(m.group(3))
+        base["stale"] = accept_stale
+        if abs(now - ts) > WINDOW_S:
+            raise Done("EXPIRED", f"server_time={now} window={WINDOW_S}")
+        with open(os.path.join(STATE, "lock"), "a+") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            npath = os.path.join(STATE, "nonces.json")
+            seen = {k: v for k, v in jload(npath, {}).items() if isinstance(v, int) and now - v < 2 * WINDOW_S}
+            if nonce in seen:
+                raise Done("EXPIRED", f"server_time={now} nonce_reused")
+            seen[nonce] = now                       # replay guard: burned before anything runs, even on refusal below
+            tmp = npath + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(seen, f)
+            os.replace(tmp, npath)
+            if gen < current and not accept_stale:
+                raise Done("STALE_KEY_REFRESHABLE", f"current_gen={current} server_time={now}")
+            rc, out = nulldo(ACTIONS[action])
+        if rc == 4:                                  # nulldo's shared cooldown
+            left = out.rsplit("=", 1)[-1] if "retry_after=" in out else "0"
+            raise Done("BUSY", f"retry_after={left}")
+        if rc != 0:
+            raise Done("ACTION_FAILED", f"nulldo_rc={rc} {out[:120]}")
+        raise Done("OK", out[:200])
+    except Done as d:
+        return d.code, d.msg, base
+
+
+def main():
+    os.umask(0o077)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    code, msg, base = decide(sys.argv[1:], os.environ.get("SSH_ORIGINAL_COMMAND", ""), int(time.time()))
+    try:
+        audit(result=code, msg=msg[:120], **base)
+    except OSError:
+        pass
+    print(f"{code} {msg}".strip(), flush=True)
+    sys.exit(EXIT[code])
+
+
+if __name__ == "__main__":
+    main()
