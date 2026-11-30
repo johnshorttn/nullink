@@ -1,4 +1,4 @@
-# NullVault reboot quick actions: production plan (PROPOSAL, needs John's OK)
+# NullVault reboot quick actions: production plan (APPROVED by John 2026-11-30 11:29 AM ET)
 
 Request: John 2026-11-30 at 10:06 AM ET ("Low reboot, Medium reboot, Hard reboot") and 10:07 AM ET (actions are
 allowlisted on the server, flags come from the server, nothing is hardcoded in the app).
@@ -9,7 +9,7 @@ Code:
 * The direct-SSH fallback (nullink #52 / nullvault #17) reuses the **same** nulldo `reboot-*` verbs; see
   `docs/OOB-SSH-INSTALL.md`.
 
-**Nothing below has been applied.** All commands run as root on the main VPS.
+All commands run as root on the main VPS.
 
 ## What ships switched off
 
