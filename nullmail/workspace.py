@@ -1,5 +1,5 @@
 """Shared server-side accounts, local labels, rules, audit and processing state."""
-import hashlib, json, re, secrets, sqlite3, time
+import email.errors, hashlib, json, re, secrets, sqlite3, time
 from pathlib import Path
 from core import Drafts, FOLDERS
 import rules
@@ -182,10 +182,27 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         return True
     def process_new(self,mail,identities):
         self.initialize_baseline(mail);count=0
-        for row in mail.listing('inbox'):
-            with self.db() as db: seen=db.execute('SELECT 1 FROM seen WHERE id=?',(row['id'],)).fetchone()
-            if seen: continue
-            preview=self.preview(mail,identities,[row['id']])
+        # Select new mail by file name + the seen table and parse only those (was: a full MIME parse of
+        # every inbox message on every 15 s worker pass). Same newest-first order and 50-per-pass cap.
+        with self.db() as db: seen={r[0] for r in db.execute('SELECT id FROM seen')}
+        fresh=[]
+        if hasattr(mail,'local') and hasattr(mail,'gmail'):
+            # CombinedMail: same set as mail.files('inbox'), but the per-file Gmail reference lookup
+            # (one SQLite open each) only runs for files not already seen.
+            candidates=list(mail.local.files('inbox'))+[p for p in mail.gmail.cache.files('inbox')
+                if mail.key(p) not in seen and mail.gmail.reference(mail.key(p))]
+        else:
+            candidates=mail.files('inbox')
+        for p in candidates:
+            key=mail.key(p)
+            if key in seen: continue
+            try: fresh.append((p.stat().st_mtime,key,p))
+            except OSError: continue
+        fresh.sort(key=lambda x:x[0],reverse=True)
+        for _,key,p in fresh:
+            try: mail.metadata(p,mail.read(p))  # same skip rule as listing(): unreadable/oversize/bad MIME
+            except (OSError,ValueError,email.errors.MessageError): continue
+            preview=self.preview(mail,identities,[key])
             self.execute_plan(mail,preview['plans'][0],'server-worker','new');count+=1
             if count>=50: break
         return count

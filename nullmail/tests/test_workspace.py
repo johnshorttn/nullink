@@ -1,5 +1,6 @@
 """Fixture-only regression tests; no SMTP, private messages or external APIs."""
-import copy, hashlib, json, pathlib, sys, unittest
+import copy, hashlib, json, os, pathlib, sys, unittest
+from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 import app, rules, api_v1
@@ -62,6 +63,28 @@ class StateTests(base.CoreTests):
             with self.assertRaises(OSError):self.state.process_new(self.mail,self.ids)
         self.assertEqual(self.state.history()[0]['status'],'interrupted')
         self.assertEqual(self.state.process_new(self.mail,self.ids),0)
+
+    def test_process_new_parses_only_unseen_and_keeps_cap_and_order(self):
+        self.state.save_rule(rule(actions=[{'type':'archive'}]),'local-owner',self.ids)
+        self.state.initialize_baseline(self.mail)
+        src=self.mail.locate('inbox',self.key).read_bytes()
+        for i in range(53):
+            f=self.root/f'mail/new/bulk-{i:02d}';f.write_bytes(src);os.utime(f,(1000+i,1000+i))
+        (self.root/'mail/new/broken').write_bytes(b'x'*(3*1024*1024))  # oversize -> skipped, never parsed into a run
+        reads=[];orig=self.mail.read
+        def counting(p):reads.append(p.name);return orig(p)
+        with patch.object(self.mail,'read',side_effect=counting):
+            self.assertEqual(self.state.process_new(self.mail,self.ids),50)
+        archived={self.mail.key(p) for p in self.mail.files('archive')}
+        self.assertIn(self.mail.key(Path('bulk-52')),archived);self.assertNotIn(self.mail.key(Path('bulk-00')),archived)
+        reads.clear()
+        with patch.object(self.mail,'read',side_effect=counting):
+            self.assertEqual(self.state.process_new(self.mail,self.ids),3)
+        self.assertTrue(all(n.startswith('bulk-') or n=='broken' for n in reads))
+        reads.clear()
+        with patch.object(self.mail,'read',side_effect=counting):
+            self.assertEqual(self.state.process_new(self.mail,self.ids),0)
+        self.assertEqual(reads,['broken'])  # seen messages are never re-parsed; only the unparseable one is retried
 
     def test_labels_cycles_versions_and_migration(self):
         parent=self.state.label_save({'name':'Parent'});child=self.state.label_save({'name':'Child','parent':parent})
