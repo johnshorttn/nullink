@@ -5,7 +5,11 @@ From `PROPOSAL-WATCHDOG-OOB-REBOOT.md` §(c). John's choices (2026-11-30 10:27 A
 * Each private key is wrapped by an Android Keystore AES-256-GCM key that needs a strong fingerprint.
 * `from="100.64.0.0/10"`: the whole tailnet.
 * **No sshd login-setting changes.**
-* The nulldo `reboot-*` verbs are **shared** with the quick actions (`REBOOT-ACTIONS-PROD-PLAN.md`), and so is the Medium list.
+* The nulldo `reboot-*` verbs are **shared** with the quick actions (`REBOOT-ACTIONS-PROD-PLAN.md`), and so are the Medium
+  list and the cooldowns. Medium covers the bot services plus `nullmail.service`, then Redroid and ws-scrcpy with
+  `docker restart`, keeping the 0.8 CPU / 256-share cap, then Nullink last. The DeepSeek bridge is excluded.
+* The new host pieces are not touched. nullink-watchdog keeps calling the unchanged `nulldo restart`. softdog is left
+  to PID 1. Hard is a plain `systemctl reboot`, and sysrq is never used.
 
 Nothing here is installed. No sshd_config, firewall, Caddy, DNS or Nullink-unit changes.
 
@@ -94,7 +98,8 @@ sudo -u nvoob test -w /var/lib/nvoob/.ssh/authorized_keys && echo BAD || echo "o
 sudo sed -i '$a Environment=NULLVAULT_OOB=1' /etc/systemd/system/nullink.service.d/nullvault.conf
 sudo systemctl daemon-reload && sudo -n -u nullink sudo -n /usr/local/sbin/nulldo restart
 ```
-Then on the phone: Settings › SSH fallback › Enroll (three fingerprints, one per key), then Test (probe) each.
+Then, on the phone, open Quick actions › "SSH fallback keys" and tap Enroll for each tier. Each tier asks for four
+fingerprints: wrap, stage, probe and confirm (confirm only on a rotation). Then tap Test (probe) for each tier.
 
 ## Tests on prod (with John)
 
@@ -113,4 +118,4 @@ sudo sed -i '/NULLVAULT_OOB=1/d' /etc/systemd/system/nullink.service.d/nullvault
 sudo systemctl daemon-reload && sudo -n -u nullink sudo -n /usr/local/sbin/nulldo restart
 ```
 To revoke one action instantly, delete its line in `/var/lib/nvoob/.ssh/authorized_keys` (sshd reads it on every login, so no restart is needed).
-On the app side: Settings › SSH fallback › Remove keys (deletes the Keystore aliases and wrapped keys).
+On the app side: Quick actions › "SSH fallback keys" › Remove keys from this phone (deletes the Keystore aliases and wrapped keys).
