@@ -119,3 +119,18 @@ sudo systemctl daemon-reload && sudo -n -u nullink sudo -n /usr/local/sbin/nulld
 ```
 To revoke one action instantly, delete its line in `/var/lib/nvoob/.ssh/authorized_keys` (sshd reads it on every login, so no restart is needed).
 On the app side: Quick actions › "SSH fallback keys" › Remove keys from this phone (deletes the Keystore aliases and wrapped keys).
+
+## 2026-11-30 fix: first-enrolment rollback (PR, not deployed)
+
+Phone test of vc18 (1:27–1:37 PM ET): every probe failed before it reached sshd, and the rollbacks for first enrolments
+returned rc 2 ("no rotation in progress"). nulldo only rolled back when two lines existed, so a failed FIRST enrolment
+left its key on the server while the phone dropped it (prod after the test: low g3, medium g1, hard g1, all with no key
+on the phone).
+
+Fix: `oob-key-add` records the new generation in `/etc/nullvault-oob/staged.json`; `oob-key-rollback` removes only a
+staged generation (current falls back to the previous one, or 0); `oob-key-retire` (confirm) also confirms a first
+enrolment; `oob-key-revoke` clears it. Confirmed keys are never rolled back. Diff against the installed nulldo
+(7e79376d…): `deploy/nulldo/nulldo.oob-staged.diff`.
+
+Deploy (needs approval): back up `/usr/local/sbin/nulldo`, install the new one 0755 root, no restart needed (nulldo is
+run per call). Existing orphan keys are not staged, so clean them with `oob-key-revoke` (see the PR).

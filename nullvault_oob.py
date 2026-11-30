@@ -9,8 +9,10 @@ Nullink itself has NoNewPrivileges). Two-phase rotation, per action:
   1. stage   {action, pubkey}  -> Nullink writes data/nullvault/oob/pending-<action>.pub, bridge `oob-key-add <action>`:
                                   nulldo appends the line (generation current+1) from its own template. Old + new both work.
   2. (phone) ssh with the NEW key, command `probe` -> PROBE_OK gen=N+1
-  3. confirm {action, gen}     -> bridge `oob-key-retire <action>`: older generations removed and marked revoked.
-  (probe failed) rollback {action} -> `oob-key-rollback <action>`: the new line is removed, current back to N.
+  3. confirm {action, gen}     -> bridge `oob-key-retire <action>`: older generations removed and marked revoked; also
+                                  sent for a FIRST enrolment (nothing older) so the key stops being "staged".
+  (probe failed) rollback {action} -> `oob-key-rollback <action>`: the staged line is removed, current back to N (or 0
+                                  for a first enrolment). Confirmed keys are never rolled back; use revoke.
   revoke {action}              -> `oob-key-revoke <action>`: every line of that action removed; the others keep working.
 Rotation only runs while Nullink is reachable and healthy (by construction: it needs these routes); the SSH path itself
 never needs Nullink. Every change is a fingerprint + fresh device signature (sync-challenge purpose "oob"), written to
@@ -84,7 +86,8 @@ def status() -> dict:
     res = rep.get("result") if rep.get("accepted") else None
     if not isinstance(res, dict):
         return {"available": False}
-    return {"available": True, "generations": res.get("generations", {}), "keys": res.get("keys", []), "from": res.get("from", "")}
+    return {"available": True, "generations": res.get("generations", {}), "keys": res.get("keys", []), "from": res.get("from", ""),
+            "staged": res.get("staged", {})}
 
 
 def _act(h):

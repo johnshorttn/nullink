@@ -251,7 +251,7 @@ class NulldoTests(TestCase):
         n.LOG = str(d / "nulldo.log"); n.REBOOT_STATE = str(d / "nulldo" / "reboot.json")
         (d / "ssh").mkdir(); (d / "etc").mkdir(); (d / "oob").mkdir()
         n.OOB_KEYS = str(d / "ssh" / "authorized_keys"); n.GEN_FILE = str(d / "etc" / "generations.json")
-        n.REVOKED = str(d / "etc" / "revoked.json"); n.PENDING = str(d / "oob" / "pending-{action}.pub")
+        n.REVOKED = str(d / "etc" / "revoked.json"); n.STAGED = str(d / "etc" / "staged.json"); n.PENDING = str(d / "oob" / "pending-{action}.pub")
         self.d = d
         self.ran = []
         n.run = lambda argv, timeout=60: (self.ran.append(argv), (0, "", ""))[1]
@@ -402,6 +402,57 @@ class NulldoTests(TestCase):
         self.assertEqual(json.loads(Path(self.n.GEN_FILE).read_text())["medium"], 1)
         self.assertEqual(json.loads(Path(self.n.REVOKED).read_text())["medium"], [2])
         self.assertEqual(self.call("root", "oob-key-rollback", "medium")[0], 2)
+
+    def add(self, action):
+        with mock.patch.object(self.n.pwd, "getpwuid", return_value=mock.Mock(pw_name="nullink")):
+            self.stage(action, ed_pub()); rc, out = self.call("nullink", "oob-key-add", action)
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)["gen"]
+
+    def gens(self):
+        return json.loads(Path(self.n.GEN_FILE).read_text())
+
+    def test_first_enrolment_rollback_leaves_no_key(self):
+        # 2026-11-30 phone test: a failed first-enrolment probe could not be rolled back (rc 2), so the server kept a
+        # key the phone had already dropped (low g3, medium g1, hard g1 on prod).
+        self.assertEqual(self.add("low"), 1)
+        rc, out = self.call("nullink", "oob-key-rollback", "low")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.keys(), [])
+        self.assertEqual(self.gens()["low"], 0)
+        self.assertEqual(json.loads(Path(self.n.REVOKED).read_text())["low"], [1])
+        self.assertEqual(json.loads(Path(self.n.STAGED).read_text())["low"], 0)
+        self.assertEqual(self.add("low"), 2)                       # never reuses the rolled-back generation
+
+    def test_first_enrolment_confirm_then_never_rolled_back(self):
+        self.add("hard")
+        rc, out = self.call("nullink", "oob-key-retire", "hard")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["retired"], [])
+        self.assertEqual(len(self.keys()), 1)
+        self.assertEqual(self.call("nullink", "oob-key-rollback", "hard")[0], 2)   # confirmed: rollback refused
+        self.assertEqual(len(self.keys()), 1)
+        self.assertEqual(self.call("nullink", "oob-key-retire", "hard")[0], 2)     # nothing left to confirm
+
+    def test_rollback_after_confirmed_rotation_keeps_the_old_key(self):
+        self.add("medium"); self.call("nullink", "oob-key-retire", "medium")
+        self.assertEqual(self.add("medium"), 2)
+        self.assertEqual(self.call("nullink", "oob-key-rollback", "medium")[0], 0)
+        [line] = self.keys(); self.assertIn("nvoob-action medium 1", line)
+        self.assertEqual(self.gens()["medium"], 1)
+        self.assertEqual(self.call("nullink", "oob-key-rollback", "medium")[0], 2)  # g1 is confirmed
+
+    def test_legacy_unstaged_key_needs_revoke(self):
+        # prod state written before staged.json existed: rollback refuses, revoke cleans it up
+        self.add("low"); Path(self.n.STAGED).unlink()
+        self.assertEqual(self.call("nullink", "oob-key-rollback", "low")[0], 2)
+        self.assertEqual(self.call("nullink", "oob-key-revoke", "low")[0], 0)
+        self.assertEqual((self.keys(), self.gens()["low"]), ([], 0))
+
+    def test_status_reports_staged(self):
+        self.add("low")
+        js = json.loads(self.call("nullink", "oob-key-status")[1])
+        self.assertEqual(js["staged"], {"low": 1, "medium": 0, "hard": 0})
 
     def test_revoke_one_action_only(self):
         with mock.patch.object(self.n.pwd, "getpwuid", return_value=mock.Mock(pw_name="nullink")):

@@ -1,0 +1,114 @@
+--- nulldo.prod-7e79376d	2026-11-30 13:49:55.546476860 -0500
++++ nulldo
+@@ -30,8 +30,11 @@
+                          Cooldowns are shared by every caller: low 120 s, medium 600 s, hard 1800 s.
+   oob-key-status         generations and key fingerprints of the nvoob authorized_keys (public data)
+   oob-key-add ACTION     append the staged ed25519 pubkey (pending-ACTION.pub) as generation current+1
+-  oob-key-retire ACTION  remove the older generations of ACTION (after the app's probe), mark them revoked
+-  oob-key-rollback ACTION  remove the newest generation of ACTION (probe failed), current back to the previous
++  oob-key-retire ACTION  confirm the staged generation (after the app's probe): remove older generations of ACTION,
++                         mark them revoked. A first enrolment (nothing older) is confirmed too (rc 0, retired []).
++  oob-key-rollback ACTION  remove the STAGED (unconfirmed) newest generation of ACTION (probe failed); current back to
++                         the previous generation, or 0 when it was the first enrolment. A confirmed key is never
++                         rolled back (use revoke).
+   oob-key-revoke ACTION  remove every line of ACTION, mark them revoked, current 0
+                          ACTION in low|medium|hard. Lines are built from OOB_TEMPLATE here, never from caller text.
+   Callers: nvoob may run reboot-* only; oob-key-* is root or nullink only.
+@@ -68,6 +71,7 @@
+ OOB_KEYS = "/var/lib/nvoob/.ssh/authorized_keys"      # root:root 0644
+ GEN_FILE = "/etc/nullvault-oob/generations.json"      # root 0644 {"low": N, ...}
+ REVOKED = "/etc/nullvault-oob/revoked.json"           # root 0644 {"low": [gens], ...}
++STAGED = "/etc/nullvault-oob/staged.json"             # root 0644 {"low": N|0}: added, not yet confirmed (rollback-able)
+ PENDING = "/opt/nullink/data/nullvault/oob/pending-{action}.pub"   # written by Nullink (stage route)
+ OOB_FROM = "100.64.0.0/10"                             # John 2026-11-30: the whole tailnet
+ OOB_EXPIRY_DAYS = 120                                  # 90-day rotation + 30 days grace
+@@ -334,10 +338,16 @@
+     return OOB_TEMPLATE.format(frm=OOB_FROM, exp=exp, action=action, gen=gen, key=key_b64)
+ 
+ 
+-def _save(lines, gens, revoked):
++def _save(lines, gens, revoked, staged=None):
+     _atomic_write(OOB_KEYS, "".join(l + "\n" for l in lines), 0o644)
+     _atomic_write(GEN_FILE, json.dumps(gens, sort_keys=True), 0o644)
+     _atomic_write(REVOKED, json.dumps(revoked, sort_keys=True), 0o644)
++    if staged is not None:
++        _atomic_write(STAGED, json.dumps(staged, sort_keys=True), 0o644)
++
++
++def _staged():
++    return {a: int(_jload(STAGED, {}).get(a, 0) or 0) for a in OOB_ACTIONS}
+ 
+ 
+ def _oob_state():
+@@ -352,7 +362,8 @@
+         raise ValueError("oob-key-status takes no arguments")
+     lines, gens, revoked = _oob_state()
+     keys = [{"action": a, "gen": g, "fingerprint": _fp(k)} for a, g, k in _parsed(lines) if a]
+-    print(json.dumps({"generations": gens, "keys": keys, "revoked": revoked, "from": OOB_FROM}, sort_keys=True))
++    print(json.dumps({"generations": gens, "keys": keys, "revoked": revoked, "staged": _staged(), "from": OOB_FROM},
++                     sort_keys=True))
+     return 0, f"keys_{len(keys)}"
+ 
+ 
+@@ -382,7 +393,8 @@
+     gen = max([gens[action]] + mine + revoked[action]) + 1
+     lines.append(oob_line(action, gen, key))
+     gens[action] = gen
+-    _save(lines, gens, revoked)
++    staged = _staged(); staged[action] = gen
++    _save(lines, gens, revoked, staged)
+     os.unlink(path)
+     print(json.dumps({"action": action, "gen": gen, "fingerprint": _fp(key)}))
+     return 0, f"added_{action}_g{gen}"
+@@ -392,13 +404,17 @@
+     action = _oob_action(args)
+     lines, gens, revoked = _oob_state()
+     cur = gens[action]
++    staged = _staged()
++    if not cur or not any(a == action and g == cur for a, g, _k in _parsed(lines)):
++        raise ValueError("no current key for " + action)
+     keep, gone = [], []
+     for l, (a, g, _k) in zip(lines, _parsed(lines)):
+         (gone if a == action and g < cur else keep).append((l, g))
+-    if not gone:
++    if not gone and staged[action] != cur:
+         raise ValueError("nothing to retire")
+     revoked[action] = sorted(set(revoked[action]) | {g for _l, g in gone})
+-    _save([l for l, _g in keep], gens, revoked)
++    staged[action] = 0
++    _save([l for l, _g in keep], gens, revoked, staged)
+     print(json.dumps({"action": action, "current": cur, "retired": [g for _l, g in gone]}))
+     return 0, f"retired_{action}_{len(gone)}"
+ 
+@@ -407,13 +423,17 @@
+     action = _oob_action(args)
+     lines, gens, revoked = _oob_state()
+     cur = gens[action]
++    staged = _staged()
+     mine = sorted(g for a, g, _k in _parsed(lines) if a == action)
+-    if len(mine) < 2 or mine[-1] != cur:
+-        raise ValueError("no rotation in progress for " + action)
++    # Only the staged (added, never confirmed) newest generation can be rolled back. Before this, a FIRST enrolment
++    # (one line) could not be rolled back at all, so a failed probe left a server key the phone had already dropped.
++    if not mine or mine[-1] != cur or staged[action] != cur:
++        raise ValueError("no staged generation to roll back for " + action)
+     keep = [l for l, (a, g, _k) in zip(lines, _parsed(lines)) if not (a == action and g == cur)]
+-    gens[action] = mine[-2]
++    gens[action] = mine[-2] if len(mine) >= 2 else 0
+     revoked[action] = sorted(set(revoked[action]) | {cur})
+-    _save(keep, gens, revoked)
++    staged[action] = 0
++    _save(keep, gens, revoked, staged)
+     print(json.dumps({"action": action, "current": gens[action], "rolled_back": cur}))
+     return 0, f"rolled_back_{action}_g{cur}"
+ 
+@@ -425,7 +445,8 @@
+     keep = [l for l, (a, _g, _k) in zip(lines, _parsed(lines)) if a != action]
+     revoked[action] = sorted(set(revoked[action]) | set(gone) | ({gens[action]} if gens[action] else set()))
+     gens[action] = 0
+-    _save(keep, gens, revoked)
++    staged = _staged(); staged[action] = 0
++    _save(keep, gens, revoked, staged)
+     print(json.dumps({"action": action, "revoked": gone}))
+     return 0, f"revoked_{action}_{len(gone)}"
+ 
