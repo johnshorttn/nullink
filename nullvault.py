@@ -131,6 +131,9 @@ STAGE3_ROUTES = {
     "/api/vault/reports/tags": "nullvault_reports",  # 0.14: user tags (view/filter only), device token
     # 0.12.0 direct-SSH fallback key enrolment/rotation (NULLVAULT_OOB, default off; public keys only)
     "/api/vault/oob-keys": "nullvault_oob", "/api/vault/oob-keys/act": "nullvault_oob",
+    # DRAFT phone approval for bot/agent vault use (NULLVAULT_PHONE_APPROVAL, default off)
+    "/api/vault/phone-approvals": "nullvault_phone_approval",
+    "/api/vault/phone-approvals/decide": "nullvault_phone_approval",
 }
 
 
@@ -926,7 +929,7 @@ def _sync_challenge(h):
         return
     purpose = str((h._read_json() or {}).get("purpose") or "sync")
     if purpose not in ("sync", "write", "files", "status", "chat", "approve", "action", "import_key", "import", "import_ack",
-                       "report", "oob"):
+                       "report", "oob", "op_approve"):
         return h._json(400, {"error": "bad_request"})
     n = nonce_issue(purpose, d["device_id"], SYNC_TTL)
     return h._json(200, {"nonce": n, "expires_in": SYNC_TTL, "purpose": purpose})

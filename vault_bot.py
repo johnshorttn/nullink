@@ -9,6 +9,10 @@
   consumed (no replay of that code or any earlier time step), so each read needs a fresh code John
   types at that moment. One code = one entry. Valid only for the code's own ~30-90 s TOTP window.
   Five bad codes in 15 min lock bot reads for 15 min.
+* DRAFT phone approval (NULLVAULT_PHONE_APPROVAL=1, default off; nullvault_phone_approval.py): on top of the
+  rules above, every deposit and read first answers 202 phone_approval_required {approval_id}; John approves on
+  his Pixel (fingerprint + device signature); the bot repeats the same call with "phone_approval_id" (and, for a
+  read, a fresh TOTP code as before). Poll POST /api/vault/phone-approvals/status {"id": ...}.
 * Everything is written to vault_audit.jsonl with source=<bot name>; no secret values are logged.
 
 Tokens are stored only as SHA-256 hashes in DATA/vault_bot_tokens.json (mode 600). Manage with:
@@ -31,7 +35,8 @@ server = None  # bound by handle() / main() to the live server module
 TOKEN_PREFIX = "nlvb_"
 DEPOSIT_PATH = "/api/vault/deposit"
 READ_PATH = "/api/vault/bot-read"
-PATHS = (DEPOSIT_PATH, READ_PATH)
+APPROVAL_STATUS_PATH = "/api/vault/phone-approvals/status"
+PATHS = (DEPOSIT_PATH, READ_PATH, APPROVAL_STATUS_PATH)
 DEPOSIT_MAX_PER_HOUR = 30
 READ_FAIL_MAX = 5
 READ_FAIL_WINDOW_SEC = 15 * 60
@@ -115,6 +120,12 @@ def handle(h, path: str) -> None:
         return h._json(401, {"error": "unauthorized"})
     name = bot["name"]
     scopes = bot.get("scopes") or []
+    if path == APPROVAL_STATUS_PATH:
+        pa = _pa()
+        if not pa:
+            return h._json(404, {"error": "not_found"})
+        st, js = pa.status_for(str((h._read_json() or {}).get("id") or ""), "bot:" + name)
+        return h._json(st, js)
     if path == DEPOSIT_PATH:
         if "deposit" not in scopes:
             return h._json(403, {"error": "forbidden"})
@@ -122,6 +133,28 @@ def handle(h, path: str) -> None:
     if "read_with_totp" not in scopes:
         return h._json(403, {"error": "forbidden"})
     return _read(h, name, ip, ua)
+
+
+def _pa():
+    """The phone-approval module when its flag is on, bound to the live server; else None."""
+    import nullvault_phone_approval as pa
+    if not pa.enabled():
+        return None
+    import nullvault
+    nullvault.server = server
+    pa.bind(nullvault, server)
+    return pa
+
+
+def _phone_gate(h, pa, op, body, ip):
+    """-> approval id (approved, matching, not yet used) or None after sending the bot its 202/403/409/429."""
+    try:
+        return pa.check(op, str(body.get("phone_approval_id") or "") or None, body.get("reason") or "", ip)
+    except pa.Pending as e:
+        server.vault_audit("bot_phone_gate", source=op["requester"][4:], action=op["action"], id=op["item_id"],
+                           result=e.payload.get("error"), approval=e.payload.get("approval_id"), ip=ip)
+        h._json(e.status, e.payload)
+        return None
 
 
 def _deposit(h, name, ip, ua):
@@ -144,6 +177,15 @@ def _deposit(h, name, ip, ua):
     tags = [str(t)[:40] for t in (tags if isinstance(tags, list) else [])][:10]
     if f"from-{name}" not in tags:
         tags.append(f"from-{name}")
+    pa = _pa()
+    approval = None
+    if pa:
+        approval = _phone_gate(h, pa, pa.make_op("deposit", "bot:" + name, "new", title, body=text_body,
+                                                 extra={"tags": ",".join(tags)}), body, ip)
+        if not approval:
+            return None
+        if not pa.consume(approval, ip):
+            return h._json(403, {"error": "approval_used"})
     # Never accept a client id: save_vault_snippet() overwrites when an id exists.
     try:
         entry = server.save_vault_snippet({"title": title, "body": text_body, "tags": tags})
@@ -168,10 +210,23 @@ def _read(h, name, ip, ua):
             return h._json(403, {"error": "totp_not_enabled"})
         if not vid:
             return h._json(400, {"error": "id_required"})
+    pa = _pa()
+    approval = None
+    if pa:   # phone first, so a pending request never burns John's TOTP code
+        try:
+            label = (server.load_vault_snippet(vid, decrypt=False) or {}).get("title") or ""
+        except Exception:  # noqa: BLE001
+            label = ""
+        approval = _phone_gate(h, pa, pa.make_op("read", "bot:" + name, vid, label), body, ip)
+        if not approval:
+            return None
+    with _lock:
         if not server.verify_totp(str(body.get("code") or ""), config, now=now, consume=True):
             _rate_add(name, "read_fail", READ_FAIL_WINDOW_SEC, now)
             server.vault_audit("bot_read_denied", reason="bad_or_reused_code", id=vid, source=name, ip=ip, ua=ua)
             return h._json(403, {"error": "code_invalid", "message": "Need a fresh authenticator code from John."})
+    if approval and not pa.consume(approval, ip):
+        return h._json(403, {"error": "approval_used"})
     try:
         item = server.load_vault_snippet(vid, decrypt=True)
     except server.VaultKeyUnavailable:
