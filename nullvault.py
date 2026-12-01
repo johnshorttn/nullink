@@ -134,6 +134,7 @@ STAGE3_ROUTES = {
     # DRAFT phone approval for bot/agent vault use (NULLVAULT_PHONE_APPROVAL, default off)
     "/api/vault/phone-approvals": "nullvault_phone_approval",
     "/api/vault/phone-approvals/decide": "nullvault_phone_approval",
+    "/api/vault/phone-approvals/push-token": "nullvault_phone_approval",  # FCM token, device-signed
 }
 
 
@@ -929,7 +930,7 @@ def _sync_challenge(h):
         return
     purpose = str((h._read_json() or {}).get("purpose") or "sync")
     if purpose not in ("sync", "write", "files", "status", "chat", "approve", "action", "import_key", "import", "import_ack",
-                       "report", "oob", "op_approve"):
+                       "report", "oob", "op_approve", "push_token"):
         return h._json(400, {"error": "bad_request"})
     n = nonce_issue(purpose, d["device_id"], SYNC_TTL)
     return h._json(200, {"nonce": n, "expires_in": SYNC_TTL, "purpose": purpose})
@@ -941,7 +942,7 @@ def _sync_challenge(h):
 # sign later requests of SESSION_PURPOSES (payload "signed_by": "session") until it expires. Sync, status, approve,
 # action and register always need K_dev. Each session-signed request still has its own nonce, timestamp, fresh
 # attestation, tamper and APK pin checks; only the signing key differs. Nothing is written to the device registry.
-SESSION_PURPOSES = ("write", "files", "chat", "import_ack")  # 0.8.0: the import ack (after a fingerprint Approve)
+SESSION_PURPOSES = ("write", "files", "chat", "import_ack", "push_token")  # 0.8.0: the import ack (after a fingerprint Approve)
 SESSION_MIN_TTL = 60
 # Server-side life of a delegation (memory only; also ends on revoke, any refusal/flag, a bad signature or a restart).
 # The phone can only USE K_sess within its hardware AUTH_TIMEOUT after a Class 3 fingerprint (checked below, <= 1 h).

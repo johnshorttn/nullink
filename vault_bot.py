@@ -9,10 +9,11 @@
   consumed (no replay of that code or any earlier time step), so each read needs a fresh code John
   types at that moment. One code = one entry. Valid only for the code's own ~30-90 s TOTP window.
   Five bad codes in 15 min lock bot reads for 15 min.
-* DRAFT phone approval (NULLVAULT_PHONE_APPROVAL=1, default off; nullvault_phone_approval.py): on top of the
-  rules above, every deposit and read first answers 202 phone_approval_required {approval_id}; John approves on
-  his Pixel (fingerprint + device signature); the bot repeats the same call with "phone_approval_id" (and, for a
-  read, a fresh TOTP code as before). Poll POST /api/vault/phone-approvals/status {"id": ...}.
+* DRAFT phone approval (NULLVAULT_PHONE_APPROVAL=1, default off; nullvault_phone_approval.py): every read first
+  answers 202 phone_approval_required {approval_id}; John approves on his Pixel (fingerprint + device signature);
+  the bot repeats the same call with "phone_approval_id". That consumed approval REPLACES the TOTP code for bot
+  reads (John 2026-11-30 9:52 PM ET). Deposits stay add-only and are NOT gated (9:53 PM ET "Bot adds do not need
+  authorization"): audited + Slack FYI only. Poll POST /api/vault/phone-approvals/status {"id": ...}.
 * Everything is written to vault_audit.jsonl with source=<bot name>; no secret values are logged.
 
 Tokens are stored only as SHA-256 hashes in DATA/vault_bot_tokens.json (mode 600). Manage with:
@@ -177,21 +178,18 @@ def _deposit(h, name, ip, ua):
     tags = [str(t)[:40] for t in (tags if isinstance(tags, list) else [])][:10]
     if f"from-{name}" not in tags:
         tags.append(f"from-{name}")
-    pa = _pa()
-    approval = None
-    if pa:
-        approval = _phone_gate(h, pa, pa.make_op("deposit", "bot:" + name, "new", title, body=text_body,
-                                                 extra={"tags": ",".join(tags)}), body, ip)
-        if not approval:
-            return None
-        if not pa.consume(approval, ip):
-            return h._json(403, {"error": "approval_used"})
     # Never accept a client id: save_vault_snippet() overwrites when an id exists.
     try:
         entry = server.save_vault_snippet({"title": title, "body": text_body, "tags": tags})
     except server.VaultKeyUnavailable:
         return h._json(503, {"error": "vault_key_unavailable"})
     server.vault_audit("deposit", id=entry["id"], source=name, ip=ip, ua=ua, title=title, body_len=len(text_body))
+    pa = _pa()
+    if pa:   # bot adds need no authorization (John 9:53 PM ET): FYI only, never blocks
+        try:
+            pa.deposit_fyi(name, entry["id"], title, ip)
+        except Exception:  # noqa: BLE001
+            pass
     return h._json(201, {"ok": True, "id": entry["id"], "title": entry.get("title"),
                          "created_at": entry.get("created_at")})
 
@@ -200,19 +198,12 @@ def _read(h, name, ip, ua):
     now = time.time()
     body = h._read_json() or {}
     vid = urllib.parse.unquote(str(body.get("id") or "")).strip()
-    with _lock:
-        if len(_rate(name, "read_fail", READ_FAIL_WINDOW_SEC, now)) >= READ_FAIL_MAX:
-            server.vault_audit("bot_read_denied", reason="locked", id=vid, source=name, ip=ip, ua=ua)
-            return h._json(429, {"error": "locked", "message": "Too many bad codes; try again later."})
-        config = server.load_totp()
-        if not (config and config.get("enabled") and config.get("secret")):
-            server.vault_audit("bot_read_denied", reason="totp_not_enabled", id=vid, source=name, ip=ip, ua=ua)
-            return h._json(403, {"error": "totp_not_enabled"})
+    pa = _pa()
+    if pa:
+        # Phone-approval mode (John 2026-11-30 9:52 PM ET "drop TOTP when the phone approves"): a consumed,
+        # matching, fingerprint-signed phone approval REPLACES the per-read TOTP code. Nothing else unlocks a read.
         if not vid:
             return h._json(400, {"error": "id_required"})
-    pa = _pa()
-    approval = None
-    if pa:   # phone first, so a pending request never burns John's TOTP code
         try:
             label = (server.load_vault_snippet(vid, decrypt=False) or {}).get("title") or ""
         except Exception:  # noqa: BLE001
@@ -220,13 +211,25 @@ def _read(h, name, ip, ua):
         approval = _phone_gate(h, pa, pa.make_op("read", "bot:" + name, vid, label), body, ip)
         if not approval:
             return None
-    with _lock:
-        if not server.verify_totp(str(body.get("code") or ""), config, now=now, consume=True):
-            _rate_add(name, "read_fail", READ_FAIL_WINDOW_SEC, now)
-            server.vault_audit("bot_read_denied", reason="bad_or_reused_code", id=vid, source=name, ip=ip, ua=ua)
-            return h._json(403, {"error": "code_invalid", "message": "Need a fresh authenticator code from John."})
-    if approval and not pa.consume(approval, ip):
-        return h._json(403, {"error": "approval_used"})
+        if not pa.consume(approval, ip):
+            return h._json(403, {"error": "approval_used"})
+        unlocked_by = "phone_approval"
+    else:
+        with _lock:
+            if len(_rate(name, "read_fail", READ_FAIL_WINDOW_SEC, now)) >= READ_FAIL_MAX:
+                server.vault_audit("bot_read_denied", reason="locked", id=vid, source=name, ip=ip, ua=ua)
+                return h._json(429, {"error": "locked", "message": "Too many bad codes; try again later."})
+            config = server.load_totp()
+            if not (config and config.get("enabled") and config.get("secret")):
+                server.vault_audit("bot_read_denied", reason="totp_not_enabled", id=vid, source=name, ip=ip, ua=ua)
+                return h._json(403, {"error": "totp_not_enabled"})
+            if not vid:
+                return h._json(400, {"error": "id_required"})
+            if not server.verify_totp(str(body.get("code") or ""), config, now=now, consume=True):
+                _rate_add(name, "read_fail", READ_FAIL_WINDOW_SEC, now)
+                server.vault_audit("bot_read_denied", reason="bad_or_reused_code", id=vid, source=name, ip=ip, ua=ua)
+                return h._json(403, {"error": "code_invalid", "message": "Need a fresh authenticator code from John."})
+        unlocked_by = "totp"
     try:
         item = server.load_vault_snippet(vid, decrypt=True)
     except server.VaultKeyUnavailable:
@@ -240,7 +243,7 @@ def _read(h, name, ip, ua):
     if item.get("e2e"):  # 0.6.0: end-to-end encrypted; the server (and so the bot) cannot read it
         server.vault_audit("bot_read_denied", reason="e2e_item", id=vid, source=name, ip=ip, ua=ua)
         return h._json(409, {"error": "e2e_item", "message": server.VAULT_E2E_MESSAGE})
-    server.vault_audit("bot_read", id=vid, source=name, ip=ip, ua=ua)
+    server.vault_audit("bot_read", id=vid, source=name, ip=ip, ua=ua, unlocked_by=unlocked_by)
     return h._json(200, {"item": {k: item.get(k) for k in ("id", "title", "body", "tags", "created_at")},
                          "single_use": True})
 

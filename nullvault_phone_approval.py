@@ -3,8 +3,12 @@
 John 2026-11-30 8:48 PM ET: "Can you set it to ping my pixel for a passkey even if I ask you to edit or use a key".
 Design: /workspace/forge/nullvault/DESIGN-PHONE-APPROVAL.md (docs/PHONE-APPROVAL.md in this repo).
 
-Layers ON TOP of the existing rules (the TOTP code per bot read and the add-only rule are unchanged):
-  1. A bot route (vault_bot deposit / bot-read) calls gate(). With no approval id the server records a request and
+John 2026-11-30 9:52 PM ET: "No, drop TOTP when the phone approves" -> for a BOT read a consumed phone approval
+replaces the per-read TOTP code (John's own web reads keep TOTP). 9:53 PM ET: "Bot adds do not need authorization"
+-> add-only deposits (new entries, server-chosen id, never overwrite) are not gated; they are audited here and get a
+Slack FYI. Gated: bot reads/uses and anything that changes an existing entry (update/delete; no bot route does that
+today, so those stay refused as before). The add-only rule is unchanged.
+  1. A gated bot route (vault_bot bot-read) calls check(). With no approval id the server records a request and
      answers 202 phone_approval_required {approval_id, expires_at}. Nothing is read or written.
   2. The phone lists pending requests (device token) and decides with a fingerprint + hardware device-key signature
      over a fresh sync-challenge of purpose "op_approve" (never a window session): the signed payload names the
@@ -16,6 +20,8 @@ agent's say-so never create an approval; only POST /api/vault/phone-approvals/de
 Fails closed: flag on but NullVault off or no enrolled device -> 503, nothing released.
 Audit: data/nullvault/phone_approvals.jsonl (append-only, hash-chained via nullvault_ext.chained_append).
 Slack: the existing NullVault DM alert on every request and outcome; never a secret value.
+Push: FCM data message with only the request id (nullvault_fcm.py, NULLVAULT_FCM_*); not configured / failed ->
+audited "push_failed", and the Slack DM + in-app polling are the fallback.
 """
 from __future__ import annotations
 
@@ -29,6 +35,7 @@ import threading
 import time
 
 import nullvault_ext as ext
+import nullvault_fcm as fcm
 
 nv = None
 server = None
@@ -53,6 +60,29 @@ def bind(nv_mod, srv):
     global nv, server
     nv, server = nv_mod, srv
     ext.bind(nv_mod, srv)
+    fcm.bind(nv_mod, srv)
+
+
+def spawn(fn, *a):   # tests replace with a direct call
+    threading.Thread(target=fn, args=a, daemon=True).start()
+
+
+def _push(rid: str) -> None:
+    """FCM doorbell (request id only). Every outcome is audited; failures leave Slack + polling as the path."""
+    try:
+        results = fcm.send_approval_ping(rid)
+    except Exception as e:  # noqa: BLE001
+        results = [{"device": None, "ok": False, "reason": "error_" + type(e).__name__}]
+    for r in results:
+        ext.chained_append(LOG, {"event": "push_sent" if r["ok"] else "push_failed", "id": rid,
+                                 "device_id": r.get("device"), "reason": r["reason"], "token_id": r.get("token_id")})
+
+
+def deposit_fyi(name: str, entry_id: str, title: str, ip: str = "") -> None:
+    """9:53 PM ET: bot adds need no authorization. Audit + Slack FYI only; never blocks."""
+    ext.chained_append(LOG, {"event": "deposit_fyi", "requester": "bot:" + name, "item_id": entry_id,
+                             "item_label": str(title)[:120], "ip": ip})
+    nv.alert(f"NullVault FYI: *{name}* added a new entry \u201c{str(title)[:120]}\u201d ({entry_id}). Add-only; no approval needed.")
 
 
 def enabled() -> bool:
@@ -207,6 +237,7 @@ def check(op: dict, approval_id: str | None, reason: str = "", ip: str = "") -> 
     nv.alert(f"NullVault: *{who}* asks to *{op['action']}* \u201c{op['item_label'] or op['item_id']}\u201d. "
              f"Approve or deny on your Pixel within 2 min (request {rid[-6:]})."
              + (f" Reason: {r['reason']}" if r["reason"] else ""))
+    spawn(_push, rid)
     raise Pending(202, {"error": "phone_approval_required", **_bot_view(r)})
 
 
@@ -254,7 +285,8 @@ def _list(h):
         d = _load(); _sweep(d, now); _save(d)
         items = sorted((_public(r) for r in d.values() if r["status"] == "pending"), key=lambda x: x["created_at"])
         recent = [_public(r) for r in sorted(d.values(), key=lambda x: -x["created_at"]) if r["status"] != "pending"][:20]
-    return h._json(200, {"pending": items, "recent": recent, "ttl_s": TTL_S, "log_ok": ext.chain_verify(LOG)[0]})
+    return h._json(200, {"pending": items, "recent": recent, "ttl_s": TTL_S, "log_ok": ext.chain_verify(LOG)[0],
+                         "push": {"fcm_configured": fcm.configured(), "registered": d0["device_id"] in fcm._load()}})
 
 
 def _decide(h):
@@ -296,9 +328,29 @@ def _decide(h):
     return h._json(200, {"ok": True, "decision": dec, "id": rid})
 
 
+def _push_token(h):
+    """Device-signed (purpose push_token; window session allowed): register, refresh or clear this phone's FCM token."""
+    r0 = nv._verify_device_request(h, "push_token")
+    if not r0:
+        return
+    dev, p, _att, _pin = r0
+    tok = p.get("push_token")
+    tok = tok.get("token") if isinstance(tok, dict) else None
+    if tok is not None and not (isinstance(tok, str) and fcm.TOKEN_RE.match(tok)):
+        return h._json(400, {"error": "bad_request"})
+    if not limits.hit("push_token:" + dev["device_id"], 20, 3600):
+        return h._json(429, {"error": "rate_limited"})
+    fcm.set_token(dev["device_id"], tok or None)
+    ext.chained_append(LOG, {"event": "push_token_set" if tok else "push_token_cleared", "device_id": dev["device_id"],
+                             "token_id": fcm.token_id(tok) if tok else None, "ip": nv._ctx(h)[0]})
+    return h._json(200, {"ok": True, "registered": bool(tok), "fcm_configured": fcm.configured()})
+
+
 def route(h, method: str, path: str):
     if not (nv.enabled() and enabled()):
         return h._json(404, {"error": "not_found"})
+    if path == "/api/vault/phone-approvals/push-token" and method == "POST":
+        return _push_token(h)
     if path == "/api/vault/phone-approvals" and method == "GET":
         return _list(h)
     if path == "/api/vault/phone-approvals/decide" and method == "POST":
