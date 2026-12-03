@@ -44,6 +44,7 @@ class S2Base(NullVaultBase):
             self.addCleanup(os.environ.pop, k, None)
         ext.nv, ext.server = nullvault, server
         st.bind(nullvault, server)
+        st.reset_scheduler_state()
         st._cache.update(t=0.0, data=None); st._tls_cache.update(t=0.0, certs=[])
         st._mon["state"].clear(); st._mon["last_alert"].clear(); st._mon["fails"].clear(); st._mon["alerted"].clear()
         ext._disc_cache.update(t=0.0, sites=[], source=None)
@@ -88,6 +89,10 @@ class StatusTests(S2Base):
         self.assertIsNone(toks["bad date"]["expires_at"])
         self.assertEqual(toks["a.example.com"]["kind"], "tls_certificate")
         self.assertTrue(js["omitted"])
+        self.assertEqual(js["checked_at"], js["time"])
+        self.assertIn("age_s", js)
+        self.assertIsInstance(js["age_s"], int)
+        self.assertGreaterEqual(js["age_s"], 0)
 
     def test_status_token_signed_issue_and_revoke(self):
         code, js, _, _ = self.signed_call(self.dev, "/api/vault/status/token", "status")

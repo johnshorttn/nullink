@@ -137,7 +137,7 @@ STAGE3_ROUTES = {
 def handles(method: str, path: str) -> bool:
     if path.startswith("/api/vault/files") and FILES_RE.match(path):
         return method in ("GET", "POST")
-    if path in ("/api/vault/status", "/api/vault/status/token", "/api/vault/status/privileged"):
+    if path in ("/api/vault/status", "/api/vault/status/token", "/api/vault/status/privileged", "/api/vault/status/refresh"):
         return method in ("GET", "POST")
     if path in STAGE3_ROUTES:
         return method in ("GET", "POST")
@@ -687,7 +687,7 @@ def handle(h, method: str, path: str) -> None:
         if not ext.files_enabled():
             return h._json(404, {"error": "not_found"})
         return _files_route(h, method, path, ext)
-    if path in ("/api/vault/status", "/api/vault/status/token", "/api/vault/status/privileged"):
+    if path in ("/api/vault/status", "/api/vault/status/token", "/api/vault/status/privileged", "/api/vault/status/refresh"):
         import nullvault_status as st
         st.bind(sys.modules[__name__], server)
         try:

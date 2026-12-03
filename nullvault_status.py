@@ -22,6 +22,15 @@ status-only token cannot read it) asks the root nulldo-bridge for five fixed, ar
 a sanitized, size-capped JSON summary that nulldo caches root-side; this module caches again (PRIV_TTL) and
 rate-limits per device, so the phone cannot hammer the host. With the flag off, or the bridge op missing, the old
 "omitted" list / a per-section "unavailable" reason is shown instead.
+
+Snapshot scheduler (2026-12-02): the in-process monitor runs the checks on a schedule (basic services/metrics and
+docker every 30 s, journal and users every 60 s, failed logins every 5 min, SMART every 10 min), always one
+bridge call at a time, and writes the latest snapshot plus a short history log under data/nullvault/. GET
+/api/vault/status and GET /api/vault/status/privileged return that snapshot immediately, with checked_at and age_s.
+POST /api/vault/status/refresh (device token, rate-limited) returns the last snapshot first and starts a background
+refresh. A timed-out or failed check keeps the last good result (marked stale) and is retried on the next 30 s tick,
+so a timeout does not stick for the section's full interval. The GET bodies stay backward compatible (new fields
+only); an older app just ignores them.
 """
 from __future__ import annotations
 
@@ -49,6 +58,14 @@ STATUS_TOKEN_TTL = 90 * 86400
 CACHE_TTL = 30
 TLS_CACHE_TTL = 6 * 3600
 ALERT_GAP = 1800
+MONITOR_SLEEP = 30
+# Per-check schedule. basic = unprivileged collect() (systemctl, metrics, TLS, token expiry).
+CHECK_INTERVALS = {"basic": 30, "docker": 30, "journal": 60, "users": 60, "logins": 300, "disks": 600}
+CHECK_ORDER = ("basic", "docker", "journal", "users", "logins", "disks")  # SMART last: it is the slow one
+FAIL_RETRY_S = 30          # after a timeout/failure, try again on the next tick, not after the full interval
+HISTORY_MAX = 200
+REFRESH_LIMIT = (10, 600)  # device-token refresh-now: 10 per 10 min
+SCHEDULER_DEVICE = "scheduler"
 SYSTEMCTL_TIMEOUT = 15
 SYSTEMCTL_RETRY_SLEEP = 1.0
 DOWN_CONFIRM = 2  # consecutive real (not check_failed) failed readings before a DOWN alert
@@ -82,6 +99,10 @@ _lock = threading.RLock()
 _cache: dict = {"t": 0.0, "data": None}
 _tls_cache: dict = {"t": 0.0, "certs": []}
 _mon: dict = {"state": {}, "last_alert": {}, "fails": {}, "alerted": set(), "thread": None}
+_snap: dict = {"basic": None, "privileged": {}}   # latest stored card, also written to status_snapshot.json
+_sched: dict = {"last": {}, "fail": {}, "refreshing": False}
+_sched_lock = threading.Lock()
+_refresh_limits = None
 
 
 def _log(msg: str) -> None:
@@ -277,7 +298,8 @@ def collect(force: bool = False) -> dict:
     tokens = [dict(t, days_left=_days_left(t["expires_at"], now)) for t in tls_certs() + seeded_tokens()]
     import nullvault_ext as ext
     hm = host_metrics()
-    data = {"server_label": ext.server_label(), "time": _now_iso(now),
+    checked = _now_iso(now)
+    data = {"server_label": ext.server_label(), "time": checked, "checked_at": checked,
             "health": {"ok": True, "services_ok": (all(s["ok"] for s in raw) if not failed else None) if raw else None,
                        "down": [s["name"] for s in raw if s["ok"] is False], "check_failed": failed},
             **hm, "services": svcs, "tokens": tokens, "omitted": [] if priv_enabled() else OMITTED,
@@ -389,7 +411,6 @@ def start_monitor() -> bool:
 
     def loop():
         while True:
-            time.sleep(60)
             try:
                 if nv and nv.enabled() and enabled():
                     if nv.server is None:  # alerts need the live server module (Slack); bind once
@@ -402,9 +423,10 @@ def start_monitor() -> bool:
                         import nullvault_ext as ext
                         ext.bind(nv, nv.server)
                         globals()["server"] = nv.server
-                        monitor_tick()
+                        scheduler_tick()
             except Exception as e:  # noqa: BLE001 - never take the server down
                 _log(f"ERROR monitor tick failed ({type(e).__name__}: {str(e)[:200]})")
+            time.sleep(MONITOR_SLEEP)
     t = threading.Thread(target=loop, name="nullvault-status", daemon=True)
     _mon["thread"] = t
     t.start()
@@ -442,13 +464,14 @@ def _priv_call(op: str, device: str, deadline: float) -> dict:
     raise TimeoutError("unreachable")
 
 
-def _priv_one(section: str, device: str, now: float, deadline: float | None = None) -> dict:
+def _priv_one(section: str, device: str, now: float, deadline: float | None = None, force: bool = False) -> dict:
     op = PRIV_SECTIONS[section]
     deadline = time.monotonic() + PRIV_BUDGET_S if deadline is None else deadline
-    with _lock:
-        hit = _priv_cache.get(section)
-        if hit and 0 <= now - hit[0] < (PRIV_TTL if hit[1].get("available") else PRIV_FAIL_TTL):
-            return hit[1]
+    if not force:
+        with _lock:
+            hit = _priv_cache.get(section)
+            if hit and 0 <= now - hit[0] < (PRIV_TTL if hit[1].get("available") else PRIV_FAIL_TTL):
+                return hit[1]
     try:
         rep = _priv_call(op, device, deadline)
     except (FileNotFoundError, ConnectionRefusedError, PermissionError):
@@ -477,6 +500,8 @@ def _priv_one(section: str, device: str, now: float, deadline: float | None = No
             good = _priv_good.get(section)
             if good and 0 <= now - good[0] < PRIV_STALE_MAX:
                 res = {**good[1], "stale": True, "stale_age_s": int(now - good[0]), "stale_reason": res.get("reason")}
+        if "checked_at" not in res:
+            res = {**res, "checked_at": _now_iso(now), "time": res.get("time") or _now_iso(now)}
         _priv_cache[section] = (now, res)
     return res
 
@@ -490,6 +515,241 @@ def privileged(device: str, now: float | None = None) -> dict:
     return {"server_label": ext.server_label(), "time": _now_iso(now), "ttl_s": PRIV_TTL, **sections}
 
 
+# ---------------------------------------------------------------- snapshot + scheduler
+
+def _snap_file() -> Path:
+    return nv.nv_dir() / "status_snapshot.json"
+
+
+def _hist_file() -> Path:
+    return nv.nv_dir() / "status_history.jsonl"
+
+
+def reset_scheduler_state() -> None:
+    """Test helper: drop in-memory snapshot/schedule state. Does not start the monitor."""
+    with _lock:
+        _snap["basic"] = None
+        _snap["privileged"] = {}
+        _sched["last"].clear()
+        _sched["fail"].clear()
+        _sched["refreshing"] = False
+        _cache.update(t=0.0, data=None)
+        _priv_cache.clear()
+        _priv_good.clear()
+    global _refresh_limits
+    _refresh_limits = None
+
+
+def _parse_epoch(iso) -> float | None:
+    if not iso:
+        return None
+    try:
+        s = str(iso).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s if ("T" in s or " " in s) else s + "T00:00:00+00:00")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _with_age(d: dict, now: float) -> dict:
+    out = dict(d)
+    ep = _parse_epoch(out.get("checked_at") or out.get("time"))
+    if ep is not None:
+        out["checked_at"] = _now_iso(ep)
+        out["age_s"] = max(0, int(now - ep))
+    return out
+
+
+def _load_snap_disk() -> None:
+    if _snap["basic"] is not None or _snap["privileged"]:
+        return
+    try:
+        d = json.loads(_snap_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(d, dict):
+        return
+    with _lock:
+        if isinstance(d.get("basic"), dict):
+            _snap["basic"] = d["basic"]
+        priv = d.get("privileged")
+        if isinstance(priv, dict):
+            _snap["privileged"] = {k: priv[k] for k in PRIV_SECTIONS if isinstance(priv.get(k), dict)}
+
+
+def _write_snap() -> None:
+    if nv is None or server is None:
+        return
+    with _lock:
+        body = {"basic": _snap["basic"], "privileged": dict(_snap["privileged"])}
+    try:
+        server._atomic_write_json(_snap_file(), body)
+    except OSError as e:
+        _log(f"WARNING could not write status snapshot ({type(e).__name__}: {str(e)[:200]})")
+
+
+def _append_history(section: str, res: dict, now: float) -> None:
+    """One compact line per check. No section payloads (those can include source IPs)."""
+    if nv is None:
+        return
+    rec = {"ts": _now_iso(now), "section": section,
+           "available": res.get("available") if "available" in res else res.get("health", {}).get("ok"),
+           "ok": (res.get("health") or {}).get("ok") if section == "basic" else res.get("available"),
+           "reason": res.get("reason") or res.get("stale_reason"),
+           "stale": bool(res.get("stale"))}
+    rec = {k: v for k, v in rec.items() if v is not None}
+    path = _hist_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        # cap the file; ignore races with a second writer
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if len(lines) > HISTORY_MAX:
+            path.write_text("\n".join(lines[-HISTORY_MAX:]) + "\n", encoding="utf-8")
+    except OSError as e:
+        _log(f"WARNING could not append status history ({type(e).__name__}: {str(e)[:200]})")
+
+
+def _store_basic(data: dict, now: float) -> None:
+    with _lock:
+        _snap["basic"] = dict(data)
+        _sched["last"]["basic"] = now
+        _sched["fail"]["basic"] = False
+    _write_snap()
+    _append_history("basic", data, now)
+
+
+def _store_priv_section(section: str, res: dict, now: float) -> None:
+    with _lock:
+        _snap["privileged"][section] = dict(res)
+        _sched["last"][section] = now
+        # Retry soon on a hard failure. A stale last-good (timeout/bridge error) must not sit until SMART's 10 min.
+        hard_fail = not res.get("available") and not res.get("stale")
+        _sched["fail"][section] = bool(res.get("stale") or hard_fail)
+    _write_snap()
+    _append_history(section, res, now)
+
+
+def _section_due(section: str, now: float, force: bool) -> bool:
+    if force:
+        return True
+    last = _sched["last"].get(section, 0)
+    if not last:
+        return True
+    if _sched["fail"].get(section) and now - last >= FAIL_RETRY_S:
+        return True
+    return now - last >= CHECK_INTERVALS[section]
+
+
+def _run_due_checks(now: float, force: bool = False) -> None:
+    """Run due checks serially with per-check timeouts. Never overlaps another run."""
+    if not _sched_lock.acquire(blocking=False):
+        return
+    try:
+        due = [s for s in CHECK_ORDER if _section_due(s, now, force)]
+        if not due:
+            return
+        if "basic" in due:
+            try:
+                data = collect(force=True)
+                _store_basic(data, now)
+            except Exception as e:  # noqa: BLE001
+                _log(f"ERROR basic check failed ({type(e).__name__}: {str(e)[:200]})")
+                _sched["fail"]["basic"] = True
+                _sched["last"]["basic"] = now
+        if not priv_enabled():
+            return
+        deadline = time.monotonic() + PRIV_BUDGET_S
+        for section in due:
+            if section == "basic":
+                continue
+            try:
+                res = _priv_one(section, SCHEDULER_DEVICE, now, deadline, force=True)
+                _store_priv_section(section, res, now)
+            except Exception as e:  # noqa: BLE001
+                _log(f"ERROR {section} check failed ({type(e).__name__}: {str(e)[:200]})")
+                _sched["fail"][section] = True
+                _sched["last"][section] = now
+    finally:
+        _sched_lock.release()
+
+
+def scheduler_tick(now: float | None = None, force: bool = False) -> None:
+    """One monitor pass: Slack down-alerts, then any due (or forced) snapshot checks. Isolated from the HTTP path."""
+    now = time.time() if now is None else now
+    try:
+        monitor_tick(now)
+    except Exception as e:  # noqa: BLE001
+        _log(f"ERROR monitor tick failed ({type(e).__name__}: {str(e)[:200]})")
+    try:
+        _run_due_checks(now, force=force)
+    except Exception as e:  # noqa: BLE001
+        _log(f"ERROR scheduled checks failed ({type(e).__name__}: {str(e)[:200]})")
+
+
+def _kick_refresh() -> None:
+    def run():
+        try:
+            scheduler_tick(force=True)
+        finally:
+            _sched["refreshing"] = False
+    t = threading.Thread(target=run, name="nullvault-status-refresh", daemon=True)
+    t.start()
+
+
+def serve_status(now: float | None = None, collect_on_miss: bool = True) -> dict:
+    """The current basic card. Never waits on privileged checks. Age is computed at read time."""
+    now = time.time() if now is None else now
+    _load_snap_disk()
+    with _lock:
+        basic = _snap["basic"]
+    if basic is None and collect_on_miss:
+        basic = collect(force=True)
+        _store_basic(basic, now)
+    if basic is None:
+        return {"server_label": "", "time": _now_iso(now), "checked_at": _now_iso(now), "age_s": 0,
+                "health": {"ok": False, "services_ok": None, "down": [], "check_failed": []},
+                "services": [], "tokens": [], "omitted": [] if priv_enabled() else list(OMITTED),
+                "privileged": priv_enabled()}
+    return _with_age(basic, now)
+
+
+def serve_privileged(now: float | None = None) -> dict:
+    """Privileged sections from the snapshot. Missing sections are pending, not a live bridge call."""
+    now = time.time() if now is None else now
+    _load_snap_disk()
+    with _lock:
+        priv = dict(_snap["privileged"])
+    import nullvault_ext as ext
+    sections, epochs = {}, []
+    for k in PRIV_SECTIONS:
+        sec = priv.get(k)
+        if not isinstance(sec, dict):
+            sections[k] = {"available": False, "reason": "pending"}
+            continue
+        stamped = _with_age(sec, now)
+        sections[k] = stamped
+        ep = _parse_epoch(stamped.get("checked_at"))
+        if ep is not None:
+            epochs.append(ep)
+    latest = max(epochs) if epochs else None
+    checked = _now_iso(latest) if latest is not None else _now_iso(now)
+    age = max(0, int(now - latest)) if latest is not None else 0
+    return {"server_label": ext.server_label(), "time": checked, "checked_at": checked, "age_s": age,
+            "ttl_s": PRIV_TTL, **sections}
+
+
+def refresh_payload(now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    out = {"ok": True, "refreshing": True, "status": serve_status(now, collect_on_miss=False)}
+    if priv_enabled():
+        out["privileged"] = serve_privileged(now)
+    return out
+
+
 # ---------------------------------------------------------------- HTTP
 
 def route(h, method: str, path: str):
@@ -499,21 +759,35 @@ def route(h, method: str, path: str):
         d = device_for_status(h)
         if not d:
             return
-        return h._json(200, collect())
+        return h._json(200, serve_status())
     if path == "/api/vault/status/privileged" and method == "GET":
         if not priv_enabled():
             return h._json(404, {"error": "not_found"})
         d = nv._device_from_bearer(h)  # full device token only: the background status token (nvs_) is refused
         if not d:
             return
-        global _priv_limits
-        if _priv_limits is None:
+        return h._json(200, serve_privileged())
+    if path == "/api/vault/status/refresh" and method == "POST":
+        d = nv._device_from_bearer(h)  # device token only; a status-only nvs_ token cannot force a refresh
+        if not d:
+            return
+        global _refresh_limits
+        if _refresh_limits is None:
             import nullvault_ext as ext
-            _priv_limits = ext.RateLimit()
-        if not _priv_limits.hit("dev:" + d["device_id"], *PRIV_DEVICE_LIMIT):
+            _refresh_limits = ext.RateLimit()
+        if not _refresh_limits.hit("dev:" + d["device_id"], *REFRESH_LIMIT):
             return h._json(429, {"error": "rate_limited"})
-        server.vault_audit("device_status_privileged", device=d["device_id"], ip=nv._ctx(h)[0])
-        return h._json(200, privileged(d["device_id"]))
+        started = False
+        with _lock:
+            if not _sched["refreshing"]:
+                _sched["refreshing"] = True
+                started = True
+        if started:
+            _kick_refresh()
+        server.vault_audit("device_status_refresh", device=d["device_id"], ip=nv._ctx(h)[0])
+        body = refresh_payload()
+        body["refreshing"] = True if started or _sched["refreshing"] else False
+        return h._json(200, body)
     if path == "/api/vault/status/token" and method == "POST":
         r = nv._verify_device_request(h, "status")
         if not r:

@@ -3,10 +3,13 @@
 nulldo health-journal|docker|smart|users|logins: argument-free, root/nullink callers only, sanitized JSON (no env,
 labels, mounts, command lines, attempted usernames, tokens, emails), output cap, root-side cache. nulldo-bridge: five
 fixed ops -> fixed argv, size check, the journal log never carries the data. Nullink: GET /api/vault/status/privileged
-behind NULLVAULT_STATUS_PRIV (default off), full device token only, per-device rate limit, in-process cache."""
+behind NULLVAULT_STATUS_PRIV (default off), full device token only, returns the scheduled snapshot immediately
+(checked_at, age_s). POST /api/vault/status/refresh (device token, rate-limited) returns that snapshot first and
+kicks a background refresh."""
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock, TestCase
@@ -218,7 +221,7 @@ class PrivilegedStatusTests(S2Base):
         super().setUp()
         os.environ["NULLVAULT_STATUS_PRIV"] = "1"
         self.addCleanup(os.environ.pop, "NULLVAULT_STATUS_PRIV", None)
-        st._priv_cache.clear(); st._priv_good.clear(); st._priv_limits = None
+        st.reset_scheduler_state(); st._priv_limits = None
         self.ops = []
 
     def fake(self, reply):
@@ -228,6 +231,9 @@ class PrivilegedStatusTests(S2Base):
                 raise reply
             return reply(op) if callable(reply) else reply
         return mock.patch.object(st, "priv_bridge", side_effect=f)
+
+    def fill(self, now=None, force=True):
+        st.scheduler_tick(now if now is not None else time.time(), force=force)
 
     def test_flag_off_and_auth(self):
         os.environ["NULLVAULT_STATUS_PRIV"] = "0"
@@ -239,31 +245,39 @@ class PrivilegedStatusTests(S2Base):
 
     def test_sections_cached_and_omitted_cleared(self):
         with self.fake(lambda op: {"accepted": True, "rc": 0, "result": {"ok": True, "verb": op}}):
+            self.fill()
+            ops = list(self.ops)
             code, _, js, _ = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))
             self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))
         self.assertEqual(code, 200, js)
         self.assertEqual({k: js[k]["verb"] for k in st.PRIV_SECTIONS}, st.PRIV_SECTIONS)
         self.assertTrue(all(js[k]["available"] for k in st.PRIV_SECTIONS))
-        self.assertEqual(sorted(self.ops), sorted(st.PRIV_SECTIONS.values()))   # second request served from cache
+        self.assertEqual(sorted(ops), sorted(st.PRIV_SECTIONS.values()))
+        self.assertEqual(self.ops, ops)  # GET returns the snapshot and does not call the bridge
+        self.assertIn("checked_at", js)
+        self.assertIn("age_s", js)
+        for k in st.PRIV_SECTIONS:
+            self.assertIn("checked_at", js[k]); self.assertIn("age_s", js[k])
         code, _, card, _ = self.req("/api/vault/status", headers=self.bearer(self.dev))
         self.assertEqual((card["omitted"], card["privileged"]), ([], True))
-        self.assertIn("device_status_privileged", server.VAULT_AUDIT_FILE.read_text())
+        self.assertIn("checked_at", card)
 
     def test_bridge_missing_or_old(self):
         with self.fake(FileNotFoundError()):
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
-        self.assertEqual(js["docker"], {"available": False, "reason": "bridge_not_installed"})
-        st._priv_cache.clear()
+            self.fill(); js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertEqual(js["docker"]["available"], False)
+        self.assertEqual(js["docker"]["reason"], "bridge_not_installed")
+        st.reset_scheduler_state()
         with self.fake({"accepted": False, "error": "unknown_op"}):
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            self.fill(); js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
         self.assertEqual(js["disks"]["reason"], "not_installed")
-        st._priv_cache.clear()
+        st.reset_scheduler_state()
         with self.fake({"accepted": True, "result": {"ok": True, "available": False, "reason": "docker_not_running"}}):
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            self.fill(); js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
         self.assertFalse(js["docker"]["available"]); self.assertEqual(js["docker"]["reason"], "docker_not_running")
-        st._priv_cache.clear()
+        st.reset_scheduler_state()
         with self.fake({"accepted": True, "result": {"ok": False, "error": "journalctl_timeout", "units": []}}):
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            self.fill(); js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
         self.assertEqual((js["journal"]["available"], js["journal"]["reason"]), (False, "journalctl_timeout"))
 
     def test_sections_are_fetched_one_at_a_time(self):
@@ -279,6 +293,7 @@ class PrivilegedStatusTests(S2Base):
                 live[0] -= 1
             return {"accepted": True, "result": {"ok": True, "verb": op}}
         with self.fake(slow):
+            self.fill()
             js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
         self.assertEqual(peak[0], 1)
         self.assertTrue(all(js[k]["available"] for k in st.PRIV_SECTIONS))
@@ -292,20 +307,20 @@ class PrivilegedStatusTests(S2Base):
                 raise ConnectionResetError(104, "Connection reset by peer")
             return {"accepted": True, "result": {"ok": True, "verb": op}}
         with mock.patch.object(st, "PRIV_RETRY_DELAY_S", 0), self.fake(flaky):
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            self.fill(); js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
         self.assertTrue(js["docker"]["available"]); self.assertEqual(self.ops.count("health-docker"), 2)
-        st._priv_cache.clear(); st._priv_good.clear(); self.ops.clear()
+        st.reset_scheduler_state(); self.ops.clear()
         with mock.patch.object(st, "PRIV_RETRY_DELAY_S", 0), self.fake(ConnectionResetError(104, "reset")):
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
-        self.assertEqual(js["docker"], {"available": False, "reason": "bridge_busy"})
+            self.fill(); js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertEqual((js["docker"]["available"], js["docker"]["reason"]), (False, "bridge_busy"))
         self.assertEqual(self.ops.count("health-docker"), 2)          # one retry, no more
 
     def test_failure_shows_last_good_marked_stale_and_is_not_cached_long(self):
         with self.fake(lambda op: {"accepted": True, "result": {"ok": True, "verb": op, "count": 7}}):
-            self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))
-        st._priv_cache.clear()
+            self.fill()
+        st._priv_cache.clear()  # last-good and the snapshot stay
         with mock.patch.object(st, "PRIV_RETRY_DELAY_S", 0), self.fake(ConnectionResetError(104, "reset")):
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            self.fill(); js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
         d = js["docker"]
         self.assertTrue(d["available"]); self.assertTrue(d["stale"]); self.assertEqual(d["stale_reason"], "bridge_busy")
         self.assertEqual(d["count"], 7)
@@ -313,16 +328,106 @@ class PrivilegedStatusTests(S2Base):
     def test_whole_fetch_is_bounded(self):
         with mock.patch.object(st, "PRIV_BUDGET_S", 0.5), self.fake(lambda op: (time.sleep(0.3), {"accepted": True, "result": {"ok": True}})[1]):
             t0 = time.monotonic()
-            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            self.fill()
         self.assertLess(time.monotonic() - t0, 3)
-        self.assertIn("timeout", [js[k].get("reason") for k in st.PRIV_SECTIONS])
+        js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertIn("timeout", [js[k].get("reason") or js[k].get("stale_reason") for k in st.PRIV_SECTIONS])
 
     def test_rate_limit(self):
-        with self.fake({"accepted": True, "result": {"ok": True}}):
-            codes = [self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[0] for _ in range(st.PRIV_DEVICE_LIMIT[0] + 1)]
+        # GET is a cheap snapshot read and is not rate-limited; refresh-now is.
+        with self.fake({"accepted": True, "result": {"ok": True}}), mock.patch.object(st, "_kick_refresh"):
+            self.fill()
+            gets = [self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[0] for _ in range(st.PRIV_DEVICE_LIMIT[0] + 1)]
+            self.assertEqual(set(gets), {200})
+            codes = [self.req("/api/vault/status/refresh", "POST", {}, headers=self.bearer(self.dev))[0]
+                     for _ in range(st.REFRESH_LIMIT[0] + 1)]
         self.assertEqual(codes[-1], 429); self.assertEqual(set(codes[:-1]), {200})
 
     def test_flag_off_keeps_omitted(self):
         os.environ["NULLVAULT_STATUS_PRIV"] = "0"
         card = self.req("/api/vault/status", headers=self.bearer(self.dev))[2]
         self.assertEqual((card["omitted"], card["privileged"]), (st.OMITTED, False))
+
+    def test_get_privileged_is_pending_until_a_tick(self):
+        js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+        self.assertEqual(js["docker"], {"available": False, "reason": "pending"})
+        self.assertTrue(all(js[k]["reason"] == "pending" for k in st.PRIV_SECTIONS))
+
+    def test_get_returns_snapshot_immediately_while_a_check_runs(self):
+        with self.fake(lambda op: {"accepted": True, "result": {"ok": True, "verb": op, "n": 1}}):
+            self.fill()
+        go = threading.Event()
+        def slow(op):
+            go.wait(2)
+            return {"accepted": True, "result": {"ok": True, "verb": op, "n": 2}}
+        th = threading.Thread(target=lambda: st.scheduler_tick(1_700_000_600, force=True))
+        with self.fake(slow):
+            th.start()
+            t0 = time.monotonic()
+            js = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            self.assertLess(time.monotonic() - t0, 0.8)
+            self.assertEqual(js["docker"].get("n"), 1)  # last snapshot, not the in-flight check
+            go.set(); th.join(3)
+        self.assertFalse(th.is_alive())
+
+    def test_refresh_returns_last_snapshot_first(self):
+        with self.fake(lambda op: {"accepted": True, "result": {"ok": True, "verb": op}}):
+            self.fill()
+            before = self.req("/api/vault/status/privileged", headers=self.bearer(self.dev))[2]
+            with mock.patch.object(st, "_kick_refresh") as kick:
+                code, _, body, _ = self.req("/api/vault/status/refresh", "POST", {}, headers=self.bearer(self.dev))
+            kick.assert_called_once()
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["ok"] and body["refreshing"])
+        self.assertEqual(body["privileged"]["docker"]["checked_at"], before["docker"]["checked_at"])
+        self.assertIn("status", body)
+        self.assertIn("checked_at", body["status"])
+        self.assertIn("device_status_refresh", server.VAULT_AUDIT_FILE.read_text())
+
+    def test_status_token_cannot_refresh(self):
+        code, js, _, _ = self.signed_call(self.dev, "/api/vault/status/token", "status")
+        self.assertEqual(code, 200, js)
+        self.assertEqual(self.req("/api/vault/status/refresh", "POST", {},
+                                  headers={"Authorization": "Bearer " + js["status_token"]})[0], 401)
+
+    def test_intervals_and_failed_checks_retry_in_30s(self):
+        t0 = 1_700_000_000
+        with self.fake(lambda op: {"accepted": True, "result": {"ok": True, "verb": op}}):
+            self.fill(now=t0, force=True)
+            self.assertEqual(sorted(self.ops), sorted(st.PRIV_SECTIONS.values()))
+            self.ops.clear()
+            self.fill(now=t0 + 15, force=False)
+            self.assertEqual(self.ops, [])
+            self.fill(now=t0 + 30, force=False)
+            self.assertEqual(self.ops, ["health-docker"])
+            self.ops.clear()
+            self.fill(now=t0 + 60, force=False)
+            self.assertEqual(sorted(self.ops), ["health-docker", "health-journal", "health-users"])
+            self.ops.clear()
+            self.fill(now=t0 + 300, force=False)
+            self.assertIn("health-logins", self.ops)
+            self.assertNotIn("health-smart", self.ops)
+            self.ops.clear()
+            self.fill(now=t0 + 600, force=False)
+            self.assertIn("health-smart", self.ops)
+        st.reset_scheduler_state(); self.ops.clear()
+        with self.fake(TimeoutError("budget")):
+            self.fill(now=t0, force=True)
+            self.assertIn("health-smart", self.ops)
+            self.ops.clear()
+            self.fill(now=t0 + 29, force=False)
+            self.assertNotIn("health-smart", self.ops)
+            self.fill(now=t0 + 30, force=False)
+            self.assertIn("health-smart", self.ops)
+
+    def test_snapshot_and_history_written(self):
+        with self.fake(lambda op: {"accepted": True, "result": {"ok": True, "verb": op}}):
+            self.fill()
+        snap = json.loads((nullvault.nv_dir() / "status_snapshot.json").read_text())
+        self.assertIn("basic", snap)
+        self.assertTrue(all(k in snap["privileged"] for k in st.PRIV_SECTIONS))
+        hist = (nullvault.nv_dir() / "status_history.jsonl").read_text()
+        self.assertIn('"section":"docker"', hist)
+        self.assertIn('"section":"basic"', hist)
+        # compact metadata only: no section payloads
+        self.assertNotIn("health-docker", hist)
