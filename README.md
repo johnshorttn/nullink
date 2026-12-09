@@ -12,6 +12,8 @@ Fluid redesign slices 1–4 are live (responsive shell, Pixel nav, component tok
 - **Jinx** — ChatGPT agent identity (dedicated VPS login `jinx`)
 - **Forge** — builder guild
 
+Council room replies, when enabled, are a separate unprivileged process (`council_relay/`). Setup, provider keys, spend caps, and rollback are in [docs/COUNCIL-RELAY.md](docs/COUNCIL-RELAY.md). The relay ships off and is not started by a deploy.
+
 ## Quick start
 
 See `NULLINK-PLAYBOOK.md` and `HOST.txt` for deploy notes. Runtime secrets stay out of this repo (see `secrets/README.md`).

@@ -53,7 +53,9 @@ LAST_HANDLED = DATA / ".last-handled"
 # Rooms answered by an on-VPS bridge (not Morc): no pending.notify, webhook or /api/ping wake.
 # deepseek -> /opt/nullink/bridges/deepseek (nullink-deepseek-bridge.service)
 # replit -> /opt/nullink-replit/room.py (nullink-replit.service)
-# council -> A2A groundwork (/opt/nullink-a2a): agents post there; nobody is woken, nobody auto-replies.
+# council -> agents post via localhost /api/admin/a2a-post. Slack/Morc are not woken.
+# The optional council relay (council_relay/, unprivileged) may answer seated AIs.
+# It is off until configured. It does not run inside nullink-master-worker.
 BRIDGE_SESSIONS = frozenset({"deepseek", "replit", "council"})
 OWNER_ONLY_SESSIONS = frozenset({"replit"})
 LABELS_FILE = DATA / "labels.json"
