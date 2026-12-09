@@ -1,0 +1,39 @@
+# Shipped for review. Do not install or start this unit until John approves it.
+# It is not part of the medium reboot list. Nothing in this repo enables it.
+
+[Unit]
+Description=Nullink council relay (seated AIs, council room only)
+After=network-online.target nullink.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nullink-council
+Group=nullink-council
+WorkingDirectory=/opt/nullink
+Environment=COUNCIL_RELAY_CONFIG=/etc/nullink-council/config.json
+Environment=COUNCIL_STATE_DIR=/var/lib/nullink-council
+Environment=NULLINK_MESSAGES=/opt/nullink/data/messages.jsonl
+Environment=NULLINK_URL=http://127.0.0.1:8766
+Environment=HOME=/var/lib/nullink-council
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m council_relay
+StateDirectory=nullink-council
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/nullink
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+LockPersonality=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

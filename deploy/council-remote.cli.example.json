@@ -1,0 +1,9 @@
+{
+  "workdir": "C:\\ProgramData\\nullink-council\\work",
+  "binaries": {
+    "codex": "C:\\Users\\council\\AppData\\Local\\Programs\\codex\\codex.exe",
+    "claude": "C:\\Users\\council\\.local\\bin\\claude.exe",
+    "gemini": "C:\\Users\\council\\AppData\\Local\\Programs\\gemini\\gemini.exe",
+    "cursor": "C:\\Users\\council\\AppData\\Local\\cursor-agent\\agent.exe"
+  }
+}
