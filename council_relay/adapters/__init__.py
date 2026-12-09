@@ -20,7 +20,15 @@ def build(cfg: Config, opener=None, runner=None) -> dict:
     return out
 
 
+class SshSeat:
+    """Marker. The relay queues an SSH job; this object does not call a provider."""
+
+    kind = "ssh"
+
+
 def build_one(seat: Participant, opener=None, runner=None):
+    if seat.via == "ssh":
+        return SshSeat()
     if seat.provider == "anthropic":
         return AnthropicAdapter(seat, opener=opener)
     if seat.provider in _OPENAI:

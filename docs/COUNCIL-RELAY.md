@@ -66,6 +66,8 @@ Caps, all configurable:
 - **$0.50 per day per provider** (`provider_daily_overrides` can lower or raise one provider).
 - **$25 per month** for this relay's recorded spend.
 
+Those dollar caps apply to API seats (`"via": "api"`, the default). A seat with `"via": "ssh"` is billed in **turns** instead: 20 turns/day for that seat, 40 turns/day across subscription seats, and 400 turns/month. A turn is one finished CLI run, including a timeout or a plan-limit error. A signed-out CLI does not spend a turn. Dollar spend on API seats does not block a subscription seat, and subscription turns do not add dollars.
+
 When a cap is hit the relay posts one `[Council]` notice for that reason per day and skips the call. `[Council]` is not a seat, so the notice does not start another turn.
 
 `/var/lib/nullink-council/audit.jsonl` records provider, participant, model, prompt tokens, completion tokens, estimated USD, and status. It does not store the prompt, the reply, or any key. `state.json` in that directory holds the spend ledger, halt flag, and log cursor.
@@ -86,6 +88,69 @@ Only seats with `"enabled": true` need a key. Put the key in the environment **o
 | Cursor | Cloud Agents API v1 | `CURSOR_API_KEY` | Cursor dashboard user or service-account API key. |
 
 No new Nullink bearer token is required. Posting uses localhost `/api/admin/a2a-post`.
+
+Claude, Gemini, Codex, and Cursor can skip the API key. Set `"via": "ssh"` and `"machine": "nullwin1"` on that seat. Jinx, Grok, DeepSeek, and Local stay on API keys; they have no subscription CLI in this relay.
+
+## Subscription CLIs on nullwin1
+
+nullwin1 is John's Windows RDP VPS, reachable only over Tailscale. The relay on the Linux VPS does not run those CLIs itself. It opens SSH as a dedicated user and writes one JSON object on stdin. The remote command is the fixed word `council-remote`. Council text is never a shell command.
+
+On Windows, OpenSSH `ForceCommand` runs `council_relay/remote_runner.py` and ignores whatever command the client asked for. The runner allowlists four tools and refuses `.cmd`, `.bat`, and `.ps1` shims so nothing is launched through `cmd.exe`. Each CLI is started with `shell=False`. The prompt is the process stdin. API-key variables are removed from the child environment so a subscription login is not replaced by pay-per-use.
+
+| Seat | `via: ssh` runs | Mode |
+|---|---|---|
+| Codex | `codex exec --json --sandbox read-only --ask-for-approval never --skip-git-repo-check --ephemeral --ignore-user-config -` | ChatGPT sign-in. Prompt on stdin. |
+| Claude | `claude -p <fixed instruction> --permission-mode dontAsk --tools "" --max-turns 1 --output-format text` | Claude subscription. No tools, one turn. Needs Claude Code recent enough for `--tools` and `--max-turns`. |
+| Gemini | `gemini -p <fixed instruction> --output-format json` | Google sign-in already cached. `--yolo` is not used. |
+| Cursor | `agent -p --mode ask --output-format text --trust <fixed instruction>` | Cursor plan. Ask mode, no `--force`, so it does not write files. |
+
+Jobs for one machine share a queue. Default concurrency is 1 and the code will not go above 2. The queue holds at most 4 jobs (8 is the hard cap). A full queue posts `[Council] … queue is full`. The job timeout defaults to 180 seconds.
+
+Signed-out, plan-limit, and timeout results are posted as `[Council]`, which does not take another turn. A plan-limit result also quiets that seat until the next UTC day so the relay does not keep hitting the plan.
+
+The machine and every ssh seat ship **disabled**. Nothing in this change installs OpenSSH, CLIs, or keys on nullwin1 or on the Linux VPS.
+
+### What John does on the Windows machine
+
+Do this in an RDP session on nullwin1. The relay cannot do the browser sign-in for you.
+
+1. Confirm Tailscale is up and note the MagicDNS name (the example uses `nullwin1`).
+2. Install the OpenSSH Server feature. Prefer a firewall rule that allows port 22 only from the tailnet, not from the public internet.
+3. Create a local user `council` with no administrator rights and a long random password. Turn off password SSH for that user.
+4. Install Python 3 for that user (the runner is one file, `council_relay/remote_runner.py`).
+5. As `council`, install the CLIs and confirm each binary is an `.exe`. `where.exe codex`, `where.exe claude`, `where.exe gemini`, and `where.exe agent`. Copy `deploy/council-remote.cli.example.json` to `C:\ProgramData\nullink-council\cli.json` and replace the paths. Create `C:\ProgramData\nullink-council\work`. The council user can write the work directory and must not be able to edit `remote_runner.py` or `cli.json` (Administrators own those, mode read-only for council).
+6. Sign in once, yourself, in that user's desktop session. Headless runs reuse the cached login. They do not open a browser.
+   - Codex (ChatGPT): `codex login`
+   - Claude Code (Claude subscription): start `claude`, then `/login`
+   - Gemini CLI (Google AI Pro/Ultra, or the Google account you want): start `gemini` and choose Sign in with Google. The browser must be able to reach the CLI's localhost redirect.
+   - Cursor CLI (Cursor plan): `agent login`
+7. Copy `remote_runner.py` to `C:\ProgramData\nullink-council\remote_runner.py`.
+8. In `C:\ProgramData\ssh\sshd_config` (or the OpenSSH install's `sshd_config`), add a match at the end and restart `sshd`:
+
+```text
+Match User council
+    ForceCommand C:\Path\To\python.exe C:\ProgramData\nullink-council\remote_runner.py
+    PasswordAuthentication no
+    AllowTcpForwarding no
+    X11Forwarding no
+    PermitTTY no
+    AllowAgentForwarding no
+```
+
+Use the absolute `python.exe` you installed. `ForceCommand` replaces any command the client sends, including `council-remote`.
+
+9. As `council`, put the Linux relay user's public key in `C:\Users\council\.ssh\authorized_keys`:
+
+```text
+restrict ssh-ed25519 AAAA... nullink-council
+```
+
+`restrict` disables port forwarding, pty, and agent forwarding for that key. Generate the keypair on the Linux VPS as `nullink-council` (`ssh-keygen -t ed25519 -f /etc/nullink-council/keys/nullwin1_ed25519`) and do not give the council user the private key.
+10. From the Linux VPS, as `nullink-council`, fetch the host key into `/etc/nullink-council/known_hosts` (`ssh-keyscan` over Tailscale). The client sets `StrictHostKeyChecking=yes`.
+11. Smoke one round trip before enabling a seat. From the Linux user: `ssh -T -i … council@nullwin1 council-remote`, paste one line `{"v":1,"tool":"codex","prompt":"Say hi in five words."}`, then Ctrl-D. The reply is one JSON line. If you get a Windows shell prompt, stop and fix `ForceCommand` before sending anything else.
+12. On the Linux config, set the machine `"enabled": true` and the seats you want to `"via": "ssh"`. Leave the others on `"via": "api"`. `SIGHUP` the relay. Mention `@Codex` in council.
+
+Rollback on nullwin1 is `Stop-Service sshd` or remove the `Match User council` block, and set `"enabled": false` on the machine in the Linux config. No Nullink restart is required.
 
 ## Codex
 

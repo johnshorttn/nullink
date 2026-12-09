@@ -68,6 +68,10 @@ class Spend:
     bootstrapped: bool = False
     offset: int = 0
     lineno: int = 0
+    sub_day_turns: int = 0
+    sub_month_turns: int = 0
+    sub_seat_day: dict = field(default_factory=dict)
+    sub_blocked: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -90,6 +94,10 @@ class Spend:
             "bootstrapped": self.bootstrapped,
             "offset": self.offset,
             "lineno": self.lineno,
+            "sub_day_turns": self.sub_day_turns,
+            "sub_month_turns": self.sub_month_turns,
+            "sub_seat_day": self.sub_seat_day,
+            "sub_blocked": self.sub_blocked,
         }
 
     @classmethod
@@ -117,6 +125,10 @@ class Spend:
         spend.bootstrapped = bool(data.get("bootstrapped"))
         spend.offset = int(data.get("offset") or 0)
         spend.lineno = int(data.get("lineno") or 0)
+        spend.sub_day_turns = int(data.get("sub_day_turns") or 0)
+        spend.sub_month_turns = int(data.get("sub_month_turns") or 0)
+        spend.sub_seat_day = {str(k): int(v) for k, v in (data.get("sub_seat_day") or {}).items()}
+        spend.sub_blocked = {str(k): str(v) for k, v in (data.get("sub_blocked") or {}).items()}
         return spend
 
 
@@ -235,9 +247,30 @@ def rollover(spend: Spend, day: str, month: str) -> None:
         spend.room_day_usd = 0.0
         spend.provider_day_usd = {}
         spend.cap_notices = {}
+        spend.sub_day_turns = 0
+        spend.sub_seat_day = {}
+        spend.sub_blocked = {}
     if spend.month != month:
         spend.month = month
         spend.month_usd = 0.0
+        spend.sub_month_turns = 0
+
+
+def would_exceed_turns(cfg, spend: Spend, seat_id: str) -> str | None:
+    """Subscription seats spend turns, not dollars."""
+    if spend.sub_day_turns + 1 > cfg.subscription_daily_turns:
+        return "cap_sub_daily"
+    if int(spend.sub_seat_day.get(seat_id, 0)) + 1 > cfg.subscription_seat_daily_turns:
+        return "cap_sub_seat_daily"
+    if spend.sub_month_turns + 1 > cfg.subscription_monthly_turns:
+        return "cap_sub_monthly"
+    return None
+
+
+def add_turn(spend: Spend, seat_id: str) -> None:
+    spend.sub_day_turns += 1
+    spend.sub_month_turns += 1
+    spend.sub_seat_day[seat_id] = int(spend.sub_seat_day.get(seat_id, 0)) + 1
 
 
 def allow_rate(spend: Spend, now: float, limit: int, window: float) -> bool:

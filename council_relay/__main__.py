@@ -75,7 +75,8 @@ def check(cfg) -> int:
             missing = True
         else:
             presence = "optional"
-        print(f"{seat.id} provider={seat.provider} enabled={str(seat.enabled).lower()} key={presence}")
+        via = f" via={seat.via}" if seat.via == "ssh" else ""
+        print(f"{seat.id} provider={seat.provider} enabled={str(seat.enabled).lower()} key={presence}{via}")
     if cfg.enabled and missing:
         print("an enabled seat has no key")
         return 2
