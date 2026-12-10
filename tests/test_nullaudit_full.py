@@ -380,3 +380,15 @@ class FullAccessRegistryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SshFingerprintTests(unittest.TestCase):
+    def test_public_key_fingerprint_kept_but_random_secret_redacted(self):
+        from nullaudit.redact import Redactor
+        r = Redactor(hmac_key=b"k")
+        fp = "SHA256:P9id77JWclBk2E1D6SLMSAbBAA2lQDN2IrwND0CjN38"
+        line = f"Accepted publickey for morc from 1.2.3.4 port 5 ssh2: ED25519 {fp}"
+        out, _ = r.clean_text(line)
+        self.assertIn(fp, out)
+        out2, _ = r.clean_text("value P9id77JWclBk2E1D6SLMSAbBAA2lQDN2IrwND0CjN38")
+        self.assertNotIn("P9id77JWclBk2E1D6SLMSAbBAA2lQDN2IrwND0CjN38", out2)

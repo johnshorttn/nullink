@@ -19,7 +19,7 @@
        "known_hosts": "/etc/nullaudit/nullwin1_known_hosts", "enabled": false},
       {"type": "git", "witness_id": "github:johnshorttn/nullaudit-anchors", "workdir": "/var/lib/nullaudit/anchors",
        "remote": "origin", "branch": "main",
-       "ssh_command": "ssh -i /run/credentials/nullaudit-collector.service/anchors-deploy-key -o IdentitiesOnly=yes",
+       "ssh_command": "ssh -i /run/credentials/nullaudit-collector.service/anchors-deploy-key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/nullaudit/github_known_hosts",
        "enabled": false}
     ]
   }
