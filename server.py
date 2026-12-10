@@ -33,6 +33,7 @@ import ai_rooms
 import avatars
 import nullvault
 import nullvault_reports
+import nullaudit_gate  # NullAudit read API gate; 404 unless NULLAUDIT_UPSTREAM is set
 
 from phone_bridge import PhoneBridgeError, get_bridge
 
@@ -4097,6 +4098,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not_found"})
         if self._guest_gate("GET", path):
             return
+        if nullaudit_gate.handles(path):
+            return nullaudit_gate.handle(self, "GET", path)
         if nullvault.handles("GET", path):
             return nullvault.handle(self, "GET", path)  # NullVault device list; 404 unless NULLVAULT_ENABLED=1
         if nullvault_reports.web_handles("GET", path):
@@ -4623,6 +4626,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._guest_gate("POST", path):
             return
+        if nullaudit_gate.handles(path):
+            return nullaudit_gate.handle(self, "POST", path)
         if nullvault.handles("POST", path):
             return nullvault.handle(self, "POST", path)  # NullVault devices; 404 unless NULLVAULT_ENABLED=1
         if nullvault_reports.web_handles("POST", path):
@@ -4899,6 +4904,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if self._guest_gate("DELETE", path):
             return
+        if nullaudit_gate.handles(path):
+            return nullaudit_gate.handle(self, "DELETE", path)
         m = re.match(r"^/api/phone/devices/([a-f0-9]{32})$", path)
         if m:
             if not self._require_auth():

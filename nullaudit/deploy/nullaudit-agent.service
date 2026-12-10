@@ -1,0 +1,26 @@
+# NOT INSTALLED. Template for John's approval. Runs as nullaudit-agent (not root); read-only ACLs
+# on the audit files and membership in systemd-journal are separate permission changes (need OK).
+[Unit]
+Description=NullAudit agent (redact, chain, sign, spool, ship over Tailscale)
+After=network-online.target tailscaled.service
+
+[Service]
+User=nullaudit-agent
+Group=nullaudit-agent
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -m nullaudit.agent --config /etc/nullaudit/agent.json
+LoadCredential=hmac-key:/etc/nullaudit/secrets/agent-hmac.key
+StateDirectory=nullaudit-agent
+RuntimeDirectory=nullaudit
+RuntimeDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/nullaudit-agent
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

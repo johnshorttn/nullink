@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NullAudit — bot access</title><link rel="stylesheet" href="../app.css"></head>
+<body>
+<header><h1>Bot access</h1><a href="../">← audit log</a></header>
+<p class="note">Tick the bots that may <b>read</b> the audit log. Nobody has access until ticked. Bots can never change anything.
+Every change is written to the audit log (who, which bot, before and after, when). Only you (administrator) can see this page.</p>
+<form id="bots" aria-live="polite"><p id="status" class="note">Loading…</p></form>
+<h2>Full-entry requests</h2>
+<p class="note">A bot with read access can ask to see ONE full entry (the intact web query, secrets included). Approving opens that single entry for the bot for the time you pick (default 60 minutes); then it closes by itself. Every request, decision, expiry and view is written to the audit log.</p>
+<div id="reqs" aria-live="polite"><p class="note">Loading…</p></div>
+<p class="note">Not deployed: ships with the audit API and appears only when the audit route is switched on (docs/NULLAUDIT.md).</p>
+<script src="readers.js"></script>
+</body></html>
