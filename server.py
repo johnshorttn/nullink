@@ -4627,7 +4627,7 @@ class Handler(BaseHTTPRequestHandler):
             return nullvault.handle(self, "POST", path)  # NullVault devices; 404 unless NULLVAULT_ENABLED=1
         if nullvault_reports.web_handles("POST", path):
             return nullvault_reports.web_handle(self, "POST", path)  # Reports (owner session)
-        if path in ("/api/vault/deposit", "/api/vault/bot-read"):
+        if path in ("/api/vault/deposit", "/api/vault/bot-read", "/api/vault/phone-approvals/status"):
             import vault_bot  # scoped bot access: add-only + per-read TOTP (2026-11-04)
             return vault_bot.handle(self, path)
         if path.startswith("/api/avatars") and avatars.handle(self, "POST", path):
