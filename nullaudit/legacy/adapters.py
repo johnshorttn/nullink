@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
+
+from nullaudit.redact import sanitize_url
 
 ADAPTER_VERSION = "1"
 
@@ -80,6 +83,7 @@ SPECS: dict[str, dict] = {
     "council.relay":        dict(prefix="relay", category="ai", actor=("participant",), ident="relay_internal", target=("provider", "model"), actor_default="relay", kind="relay", inv="planned"),
     "council.jobs":         dict(prefix="job", category="job", actor=("actor",), ident="a2a_token", target=("target", "job_id"), inv="planned (v4 s.12)"),
     "nullaxis.ledger":      dict(prefix="nullaxis", category="bot", actor=("actor",), ident="unverified", target=("tool", "target"), native=True, inv="1e"),
+    "caddy.access":         dict(prefix="web", category="access", actor=(), ident="unverified", target=(), actor_default="web-client", kind="external", pii=True, inv="22"),
     "win.workspace_launcher": dict(prefix="workspace_launcher", category="bot", actor=("user",), ident="os_user", target=("app", "path"), inv="1d"),
 }
 
@@ -122,6 +126,8 @@ def adapt(spec_name: str, rec: dict, server_id: str | None = None) -> dict:
                                                        ("hash", "hash")) if rec.get(k1) is not None}
     if spec_name == "council.messages":
         ev.update(_council(rec))
+    if spec_name == "caddy.access":
+        ev.update(_caddy(rec))
     if spec_name == "nullvault.approvals" and rec.get("decision"):
         ev["approval_state"] = {"approve": "approved", "approved": "approved", "reject": "rejected",
                                 "rejected": "rejected", "deny": "rejected"}.get(str(rec["decision"]).lower())
@@ -153,6 +159,58 @@ def _council(rec: dict) -> dict:
         out["identity_source"] = "unverified"
     out["details"] = dict(rec)  # includes the full text; the redactor strips secrets only
     return out
+
+
+def _hdr(headers: dict, name: str) -> str | None:
+    for k, v in (headers or {}).items():
+        if str(k).lower() == name:
+            return str(v[0] if isinstance(v, list) and v else v)
+    return None
+
+
+def _caddy(rec: dict) -> dict:
+    """Caddy JSON access log (RA-2 #22). The WHOLE request URI (path + full query string) is kept;
+    tokens and other secrets are replaced (John, 2026-12-09 8:41 PM ET): values of parameters named
+    like token/key/password/secret/code/sig/auth (also URL-encoded names), anything that matches a
+    secret pattern, secret-looking path segments and fragments. Request/response headers are NOT
+    copied except User-Agent, Referer (sanitised the same way), X-Forwarded-For and Content-Type, so
+    Authorization/Cookie never reach the log. Floats (ts, duration) become ISO text / integer ms."""
+    if not isinstance(rec.get("request"), dict):
+        return {"action": "web.unparsed"}  # keeps the (generically redacted) line as-is
+    rq = rec["request"]
+    uri = str(rq.get("uri") or "")
+    clean = sanitize_url(uri)
+    path, _, query = clean.partition("?")
+    ts = rec.get("ts")
+    ts_iso = None
+    if isinstance(ts, (int, float)):
+        ts_iso = datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    hdrs = rq.get("headers") or {}
+    ref = _hdr(hdrs, "referer")
+    d = {"method": rq.get("method"), "host": rq.get("host"), "uri": clean, "path": path,
+         "query": query.split("#", 1)[0] if query else "", "proto": rq.get("proto"),
+         "status": rec.get("status"), "size": rec.get("size"), "bytes_read": rec.get("bytes_read"),
+         "user_agent": _hdr(hdrs, "user-agent"), "referer": sanitize_url(ref) if ref else None,
+         "x_forwarded_for": _hdr(hdrs, "x-forwarded-for"), "content_type": _hdr(hdrs, "content-type"),
+         "logger": rec.get("logger")}
+    if isinstance(rec.get("duration"), (int, float)):
+        d["duration_ms"] = int(round(float(rec["duration"]) * 1000))
+    d = {k: v for k, v in d.items() if v not in (None, "")}
+    if clean != uri:
+        d["query_redacted"] = True
+    out = {"action": "web.request", "details": d, "target": f"{rq.get('method') or '?'} {rq.get('host') or ''}{path}"[:300],
+           "src_ip": rq.get("client_ip") or rq.get("remote_ip")}
+    if ts_iso:
+        out["ts_utc"] = ts_iso
+    if isinstance(rec.get("status"), int):
+        st = rec["status"]
+        out["result"] = "ok" if st < 400 else ("denied" if st in (401, 403) else "failed")
+    if rec.get("user_id"):
+        out["actor_id"] = str(rec["user_id"]).lower()[:63]
+    if clean != uri:
+        # John 8:45 PM ET: keep the exact text for him. Everyone else sees the redacted copy above.
+        out["restricted"] = {"uri": uri}
+    return {k: v for k, v in out.items() if v is not None}
 
 
 _VERBS = {"ok": "", "failed": " (failed)", "denied": " (denied)", "cancelled": " (cancelled)", "pending": " (pending)"}

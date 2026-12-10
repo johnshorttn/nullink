@@ -2,6 +2,8 @@
 section 13). Empty sections are omitted. Times: ET (America/New_York) for display, UTC kept."""
 from __future__ import annotations
 
+import json
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -43,6 +45,47 @@ def et_day_range(day: str) -> tuple[str, str]:
     return f(d), f(nxt)
 
 
+def restricted_of(canonical: str | None) -> dict | None:
+    """The intact-secret block of an entry (Caddy request URI), or None. Never call this for a bot
+    without an approved grant."""
+    if not canonical or '"restricted"' not in canonical:
+        return None
+    try:
+        r = json.loads(canonical).get("restricted")
+    except ValueError:
+        return None
+    return r if isinstance(r, dict) and r else None
+
+
+def public_canonical(canonical: str | None) -> str | None:
+    """Canonical text with the restricted block replaced by a marker. This is the ONLY form that may
+    leave the API toward bots, lists, exports and tags. (It is a display copy, not the hashed text;
+    integrity is checked server-side on the real text.)"""
+    if not canonical or '"restricted"' not in canonical:
+        return canonical
+    try:
+        obj = json.loads(canonical)
+    except ValueError:
+        return "{}"
+    if "restricted" in obj:
+        obj["restricted"] = "withheld (full entry: administrator only, or by approved request)"
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def restricted_section(r: dict) -> dict:
+    out = dict(r)
+    uri = r.get("uri") or ""
+    path, _, rest = uri.partition("?")
+    query, _, frag = rest.partition("#")
+    out["path"], out["query"] = path, query
+    if query:
+        out["query_params"] = [{"name": urllib.parse.unquote_plus(k), "value": urllib.parse.unquote_plus(v)}
+                               for k, _, v in (p.partition("=") for p in query.split("&") if p)]
+    if frag:
+        out["fragment"] = frag
+    return out
+
+
 def plain_action(action: str) -> str:
     return (action or "").replace("_", " ").replace(".", " › ")
 
@@ -63,7 +106,10 @@ def integrity_of(e: dict, prev_entry_hash: bytes | None = None) -> dict:
             "central_seq": e["ingest_seq"], "entry_hash": bytes(e["entry_hash"]).hex()[:16]}
 
 
-def card(e: dict, full: bool = True, integrity: dict | None = None) -> dict:
+def card(e: dict, full: bool = True, integrity: dict | None = None, restricted: dict | None = None,
+         has_restricted: bool = False) -> dict:
+    """`restricted` is passed ONLY when the viewer may see the full entry (admin, or approved bot);
+    then `raw` is the real canonical text. Otherwise the canonical text must already be public."""
     d = e.get("details") or {}
     host = e.get("host") or {}
     sections: dict = {}
@@ -104,13 +150,18 @@ def card(e: dict, full: bool = True, integrity: dict | None = None) -> dict:
             flags.append(t)
     if e.get("redaction"):
         flags.append(f"secrets removed: {e['redaction'].get('count', '?')}")
+    if has_restricted and restricted is None:
+        flags.append("full query restricted (administrator, or ask John)")
     if flags:
         sections["flags"] = flags
     sections["integrity"] = integrity or integrity_of(e)
+    if restricted is not None:
+        sections["restricted"] = restricted_section(restricted)
     if full:
         if d:
             sections["details"] = d
         sections["raw"] = e.get("canonical")
     out = {"event_id": e.get("event_id"), "ingest_seq": e.get("ingest_seq"), "tags": tags,
+           "has_full_entry": bool(has_restricted),
            "sections": {k: v for k, v in sections.items() if v not in (None, "", {}, [])}}
     return out

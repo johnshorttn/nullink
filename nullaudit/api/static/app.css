@@ -17,3 +17,6 @@ button{background:var(--acc);color:#000;border:0;margin:8px 0;width:100%}
 pre{background:#0b0d11;padding:8px;border-radius:8px;font-size:13px;white-space:pre}
 .note{color:var(--mut);font-size:12px}
 @media(min-width:700px){.grid{grid-template-columns:1fr 1fr}}
+.botrow{flex-direction:row;align-items:center;gap:12px;background:var(--card);border-radius:12px;padding:10px 12px;margin:8px 0;color:var(--fg);font-size:16px}
+.botrow input{width:28px;height:28px;min-height:28px;flex:none}
+header a{color:var(--acc);font-size:14px}

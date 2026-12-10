@@ -29,7 +29,7 @@ class FakeApi(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = _reply
 
 
-class NullauditGateTests(AuthBase):
+class _GateFixture(AuthBase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -53,6 +53,8 @@ class NullauditGateTests(AuthBase):
         return patch.dict(os.environ, {"NULLAUDIT_UPSTREAM": f"http://127.0.0.1:{self.up.server_address[1]}",
                                        "NULLAUDIT_GATE_SECRET_FILE": str(self.secret_file)})
 
+
+class NullauditGateTests(_GateFixture):
     def test_off_by_default(self):
         st, _, cookie = self.login(totp_code())
         with patch.dict(os.environ, {}, clear=False):
@@ -99,3 +101,33 @@ class NullauditGateTests(AuthBase):
                               body={"tag": "x"}, cookie=cookie, headers={"Origin": server.SSH_ALLOWED_ORIGINS[1]})
         self.assertEqual(st, 200)
         self.assertEqual(SEEN[-1]["method"], "POST")
+
+
+class NullauditGateFullAccessTests(_GateFixture):
+    """A bot may POST exactly one thing through the gate: a request for one full entry."""
+    EID = "00000000-0000-7000-8000-000000000000"
+
+    def test_bot_can_only_post_a_full_entry_request(self):
+        rec = {"id": "tok9", "name": "Morc", "scopes": ["audit:read"], "sessions": []}
+        h = {"Authorization": "Bearer bot-token"}
+        with self._on(), patch.object(server, "lookup_bearer_token", lambda t: rec if t == "bot-token" else None):
+            st, *_ = self.req(f"/audit/api/v1/events/{self.EID}/full-access", "POST", body={"reason": "SQLi check"}, headers=h)
+            self.assertEqual(st, 200)
+            self.assertEqual((SEEN[-1]["method"], SEEN[-1]["X-Nullaudit-Kind"], SEEN[-1]["X-Nullaudit-User"]),
+                             ("POST", "editor", "morc"))
+            n = len(SEEN)
+            for path in ("/audit/api/v1/admin/full-access/fr-aaaaaaaaaaaa/approve", "/audit/api/v1/admin/readers",
+                         f"/audit/api/v1/events/{self.EID}/tags", f"/audit/api/v1/events/{self.EID}/full-access/x"):
+                self.assertEqual(self.req(path, "POST", body={"allowed": True, "bot": "morc"}, headers=h)[0], 403, path)
+            self.assertEqual(len(SEEN), n)  # none of those reached the audit API
+
+    def test_owner_can_approve_through_the_gate_with_origin(self):
+        st, _, cookie = self.login(totp_code())
+        with self._on():
+            st, *_ = self.req("/audit/api/v1/admin/full-access/fr-aaaaaaaaaaaa/approve", "POST", body={"minutes": 60},
+                              cookie=cookie, headers={"Origin": "https://evil.example"})
+            self.assertEqual(st, 403)
+            st, *_ = self.req("/audit/api/v1/admin/full-access/fr-aaaaaaaaaaaa/approve", "POST", body={"minutes": 60},
+                              cookie=cookie, headers={"Origin": server.SSH_ALLOWED_ORIGINS[1]})
+        self.assertEqual(st, 200)
+        self.assertEqual((SEEN[-1]["X-Nullaudit-User"], SEEN[-1]["X-Nullaudit-Kind"]), ("john", "admin"))

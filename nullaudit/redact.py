@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import math
 import re
+import urllib.parse
 from collections import Counter
 
 # Keys whose VALUES are never stored, whatever the action (matched case-insensitively).
@@ -47,9 +48,7 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     ("stripe", re.compile(r"\b[rs]k_(?:live|test)_[0-9A-Za-z]{16,}")),
     ("bearer", re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{12,}")),
     ("url-userinfo", re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")),
-    ("query-secret", re.compile(
-        r"(?i)([?&;](?:access_token|refresh_token|id_token|token|key|api_key|apikey|sig|signature|"
-        r"password|passwd|secret|code|auth|session|sid|pin|otp)=)[^&#\s]+")),
+    ("query-secret", re.compile(r"([?&;#])([^=&#;\s]+)=([^&#;\s]*)")),  # key NAME decides, see secret_param_name()
     ("kv-secret", re.compile(
         r"(?i)\b([A-Z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|private[_-]?key|"
         r"credential)[A-Z0-9_.-]*\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&\"']+)")),
@@ -61,6 +60,32 @@ _ENTROPY_CANDIDATE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u2028\u2029]")
+
+
+# ---- URL query / path redaction (John, 2026-12-09 8:41 PM ET: "strip the tokens and record the whole query") ----
+# The whole query string is kept. Only (a) values of parameters whose NAME looks secret and (b) values
+# matching a secret pattern are replaced. Names are matched case-insensitively after URL-decoding.
+_QK_SUB = ("token", "key", "passw", "pwd", "secret", "auth", "credential", "bearer", "jwt", "cookie",
+           "signature", "session")
+_QK_SEG = {"code", "sig", "sid", "otp", "pin", "hmac", "pass"}
+_PATH_SECRET_AFTER = {"token", "tokens", "key", "keys", "secret", "secrets", "reset", "redeem", "invite",
+                      "magic", "verify", "activate", "unsubscribe", "apikey", "password", "pass"}
+URL_MARK = "«redacted»"
+
+
+def secret_param_name(name: str) -> bool:
+    """True when a query/matrix/fragment parameter NAME looks like it carries a secret."""
+    n = urllib.parse.unquote_plus(urllib.parse.unquote_plus(name or ""))
+    low = n.lower().replace("author", "")  # "author=" is not "auth"
+    if any(x in low for x in _QK_SUB):
+        return True
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", n).lower()
+    return any(seg in _QK_SEG for seg in re.split(r"[^a-z0-9]+", spaced))
+
+
+def _requote(text: str) -> str:
+    q = urllib.parse.quote(text, safe="/:@,~!$'()*+=-._")
+    return q.replace("%C2%AB", "«").replace("%C2%BB", "»")
 
 MARK = "«redacted:{t}»"
 MARK_H = "«redacted:{t}:{h}»"
@@ -109,7 +134,15 @@ class Redactor:
                 found.append(kind)
                 if kind in ("url-userinfo",):
                     return m.group(1) + self._mark(kind, m.group(0)) + "@"
-                if kind in ("query-secret", "kv-secret", "cli-secret", "cli-p"):
+                if kind == "query-secret":
+                    if not secret_param_name(m.group(2)) or not m.group(3) or m.group(3).startswith("«redacted"):
+                        found.pop()
+                        return m.group(0)
+                    return f"{m.group(1)}{m.group(2)}={self._mark(kind, m.group(3))}"
+                if kind in ("kv-secret", "cli-secret", "cli-p"):
+                    if m.group(m.lastindex).startswith("«redacted"):
+                        found.pop()
+                        return m.group(0)  # already replaced by an earlier rule
                     return m.group(1) + self._mark(kind, m.group(m.lastindex))
                 if kind == "bearer":
                     return m.group(1) + " " + self._mark(kind, m.group(0))
@@ -123,6 +156,81 @@ class Redactor:
             found.append("high-entropy")
             return self._mark("high-entropy", tok)
         out = _ENTROPY_CANDIDATE.sub(ent, out)
+        return out, found
+
+    # ---- URLs ----
+    def _clean_pairs(self, text: str, found: list[str], seps: str = "&") -> str:
+        """Redact one query/fragment/matrix parameter list, keeping every parameter. Queries split on '&' ONLY:
+        a ';' inside a secret value (e.g. `auth=x; DROP TABLE`) belongs to that value and is removed with it,
+        so nothing after a secret key can leak. (Legacy ';'-separated queries are over-redacted, never under.)"""
+        out = []
+        for part in re.split(f"([{re.escape(seps)}])", text):
+            if len(part) == 1 and part in seps:
+                out.append(part)
+                continue
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if v and not v.startswith("«redacted") and secret_param_name(k):
+                    found.append("query-secret")
+                    out.append(f"{k}={URL_MARK}")
+                    continue
+                out.append(f"{self._clean_piece(k, found)}={self._clean_piece(v, found)}")
+            else:
+                out.append(self._clean_piece(part, found))
+        return "".join(out)
+
+    def _clean_piece(self, piece: str, found: list[str]) -> str:
+        """Scan one URL component in raw AND URL-decoded form."""
+        if not piece or piece.startswith("«redacted"):
+            return piece
+        raw, f1 = self.scan_text(piece)
+        if f1:
+            found.extend(f1)
+            return raw
+        dec = urllib.parse.unquote_plus(urllib.parse.unquote(piece))
+        if dec != piece:
+            d2, f2 = self.scan_text(dec)
+            if f2:
+                found.extend(f2)
+                return _requote(d2)
+        return piece
+
+    def clean_url(self, url: str) -> tuple[str, list[str]]:
+        """Keep the whole URL (path + full query string); remove only secrets. Handles
+        user:pass@ userinfo, matrix params, URL-encoded names/values, fragments, and
+        secret-looking path segments (…/token/<value>, JWTs, key shapes, random strings)."""
+        found: list[str] = []
+        if not url:
+            return url, found
+        s = _CTRL_RE.sub(" ", str(url))
+        frag = query = None
+        if "#" in s:
+            s, frag = s.split("#", 1)
+        if "?" in s:
+            s, query = s.split("?", 1)
+        head = ""
+        m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*://[^/]*)(.*)$", s, re.S)
+        if m:
+            head, s = m.group(1), m.group(2)
+            head, f = self.scan_text(head)  # user:password@host
+            found.extend(f)
+        segs, prev = [], ""
+        for seg in s.split("/"):
+            name, _, matrix = seg.partition(";")
+            if prev in _PATH_SECRET_AFTER and len(name) >= 8 and not name.startswith("«redacted"):
+                found.append("path-secret")
+                name = URL_MARK
+            else:
+                name = self._clean_piece(name, found)
+            if matrix:
+                name += ";" + self._clean_pairs(matrix, found, ";")
+            segs.append(name)
+            prev = urllib.parse.unquote(seg).lower()
+        out = head + "/".join(segs)
+        if query is not None:
+            out += "?" + self._clean_pairs(query, found)
+        if frag is not None:
+            out += "#" + (self._clean_pairs(frag, found) if "=" in frag else self._clean_piece(frag, found))
         return out, found
 
     def clean_text(self, text, limit: int | None = None) -> tuple[str, list[str]]:
@@ -215,3 +323,11 @@ def merge_reports(*reports: dict) -> dict | None:
     if not fields:
         return None
     return {"count": len(fields), "fields": sorted(set(fields))[:40], "types": sorted(set(types))}
+
+
+_DEFAULT = Redactor()
+
+
+def sanitize_url(url: str) -> str:
+    """Module-level helper: whole URL kept, tokens and other secrets removed."""
+    return _DEFAULT.clean_url(url)[0]

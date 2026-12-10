@@ -23,6 +23,8 @@ from pathlib import Path
 PREFIX = "/audit"
 SCOPE = "audit:read"
 _SLUG = re.compile(r"[^a-z0-9._:@-]+")
+# The one write a bot may make: ask John for ONE full entry (he alone approves it).
+_BOT_POST = re.compile(r"^/audit/api/v1/events/[0-9a-f-]{36}/full-access$")
 
 
 def upstream() -> str | None:
@@ -57,13 +59,13 @@ def handle(h, method: str, path: str) -> None:
             return h._json(403, {"error": "guest_forbidden"})
         user, kind, ref = "john", "admin", "session"
     elif auth.get("type") == "bearer" and SCOPE in (auth.get("scopes") or []):
-        if method != "GET":
+        if method != "GET" and not (method == "POST" and _BOT_POST.match(path)):
             return h._json(403, {"error": "forbidden", "message": "Bots have read-only access to the audit."})
         user = _SLUG.sub("-", str(auth.get("name") or "").lower()).strip("-")[:63] or f"token-{auth.get('token_id')}"
         kind, ref = "editor", f"token:{auth.get('token_id')}"
     else:
         return h._json(403, {"error": "forbidden", "missing_scopes": [SCOPE]})
-    if method != "GET":
+    if method != "GET" and auth.get("type") == "session":  # browser CSRF check; bots use Bearer tokens
         import server
         if h.headers.get("Origin") not in server.SSH_ALLOWED_ORIGINS:
             return h._json(403, {"error": "bad_origin"})

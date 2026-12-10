@@ -18,6 +18,14 @@ Endpoints (GET unless noted, prefix /api/v1):
   /servers  /tags  /integrity  /export?format=ndjson|csv (+same filters)
   /stream   SSE; id = ingest_seq; resumes with Last-Event-ID or ?since=
   POST /events/{event_id}/tags {"tag": "..."}     DELETE /events/{event_id}/tags/{tag}   (John only)
+  GET  /events/{id}?full=1   the FULL entry (intact Caddy query): John always; a bot only with an approved,
+                             time-limited grant for that one entry. Everyone else gets the redacted copy.
+  POST /events/{id}/full-access {"reason": "..."}   a bot with read access asks for one full entry
+  GET  /full-access          bot: its own requests; John: all requests
+  POST /admin/full-access/{request_id}/approve {"minutes": 60} | /deny          (John only, audited first)
+  GET  /admin/readers      list bots with a read-access checkbox state          (John only)
+  POST /admin/readers {"bot": "forge", "allowed": true}   tick / untick a bot    (John only, audited first)
+Bots get NO read access until John ticks them; the list is enforced on every bot path (docs/NULLAUDIT.md).
 """
 from __future__ import annotations
 
@@ -36,8 +44,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from nullaudit import chain
-from nullaudit.api.cards import card, et_day_range, integrity_of
+from nullaudit.api.cards import card, et_day_range, integrity_of, public_canonical, restricted_of
+from nullaudit.api.fullaccess import DEFAULT_MINUTES, FullAccessRegistry
+from nullaudit.api.readers import NAME_RE as BOT_RE, ReaderRegistry
 from nullaudit.collector.store import TAG_RE
+from nullaudit.redact import Redactor
 
 log = logging.getLogger("nullaudit.api")
 STATIC = Path(__file__).resolve().parent / "static"
@@ -48,8 +59,13 @@ FILTER_KEYS = ("q", "actor", "server", "action", "action_prefix", "result", "job
 class Api:
     def __init__(self, store, gate_secret: str | None = None, reader_tokens: dict | None = None,
                  audit_submit=None, tag_store=None, roles=None, require_read_audit_kinds=("editor",),
-                 stream_max_sec: int = 1800, keepalive_sec: float = 25.0):
+                 stream_max_sec: int = 1800, keepalive_sec: float = 25.0, readers: ReaderRegistry | None = None,
+                 full_access: FullAccessRegistry | None = None):
         self.store = store
+        self.full_access = full_access or FullAccessRegistry(None)
+        self._last_sweep = 0.0
+        self._reason_redactor = Redactor()
+        self.readers = readers or ReaderRegistry(None)  # default: no bot may read
         self.tag_store = tag_store
         self.gate_secret = gate_secret
         self.reader_tokens = {k.lower(): v for k, v in (reader_tokens or {}).items()}  # sha256(token) -> actor
@@ -113,6 +129,162 @@ class Api:
                                  "details": {"tag": tag, "id": seq}})
         return bool(res and res.get("ok"))
 
+    def audit_event(self, actor: str, action: str, summary: str, target_type: str, target: str, details: dict,
+                    *, source: str = "ui_session", ref: str | None = None, result: str = "ok",
+                    tags: list | None = None) -> bool:
+        """Write an audit-meta event through the local agent. Returns True only if it was recorded.
+        NEVER put restricted (intact-secret) text in `details` or `summary`."""
+        if not self.audit_submit:
+            return False
+        res = self.audit_submit({"action": action, "actor_id": actor, "identity_source": source, "identity_ref": ref or source,
+                                 "category": "audit_meta", "result": result, "target_type": target_type,
+                                 "target": target[:120], "summary": summary[:280], "details": details,
+                                 "tags": ["audit-access", "full-entry"] + list(tags or [])})
+        return bool(res and res.get("ok"))
+
+    @staticmethod
+    def _src(who: dict) -> str:
+        return "ui_session" if who["kind"] == "admin" else "a2a_token"
+
+    def sweep(self, force: bool = False) -> None:
+        """Audit expiries of full-entry requests/grants (at most every 15 s; best effort, retried next time)."""
+        now = time.time()
+        if not force and now - self._last_sweep < 15:
+            return
+        self._last_sweep = now
+        for r in self.full_access.due_expiries():
+            if self.audit_event("audit-api", "audit.full.expire",
+                                f"Full-entry {'grant' if r.get('decided_at') else 'request'} {r['id']} for {r['bot']} expired",
+                                "full_access", r["id"], {"request_id": r["id"], "bot": r["bot"], "event_id": r["event_id"],
+                                                         "was": "approved" if r.get("decided_at") else "pending",
+                                                         "expired_at": r["expires_at"]},
+                                source="agent", tags=["expired"]):
+                self.full_access.mark_expiry_logged(r["id"])
+
+    # ---- full entries ----
+    def _card(self, e: dict, *, full: bool = True, integrity: dict | None = None, reveal: bool = False) -> dict:
+        """Build a card. Without `reveal`, the intact block is stripped from every text the card can carry."""
+        canon = e.get("canonical")
+        restricted = restricted_of(canon)
+        integ = integrity or integrity_of(e)  # hashes the REAL text, server-side
+        shown = e if (reveal or restricted is None) else {**e, "canonical": public_canonical(canon)}
+        return card(shown, full=full, integrity=integ, restricted=restricted if reveal else None,
+                    has_restricted=restricted is not None)
+
+    def get_entry(self, who: dict, event_id: str, full_param: str) -> tuple[int, dict]:
+        e = self.store.get_event(event_id=event_id)
+        if not e:
+            return 404, {"error": "not_found"}
+        prev = None
+        if e.get("integrity") == "chained":
+            if e["server_seq"] == 1:
+                prev = chain.server_genesis(e["server_id"])
+            else:
+                prev = self.store.entry_hashes(e["server_id"], e["server_seq"] - 1, e["server_seq"] - 1).get(e["server_seq"] - 1)
+        integ = integrity_of(e, prev)
+        has = restricted_of(e.get("canonical")) is not None
+        admin = who["kind"] == "admin"
+        want_full = (full_param != "0") if admin else (full_param == "1")
+        if not (has and want_full):
+            return 200, self._card(e, integrity=integ)
+        if admin:
+            ok = self.audit_event(who["actor"], "audit.full.view", f"{who['actor']} viewed the full entry {event_id[:8]}",
+                                  "event", event_id, {"event_id": event_id, "ingest_seq": e["ingest_seq"], "by": "administrator"},
+                                  ref=who.get("token_ref"))
+            if not ok:
+                return 503, {"error": "full_view_not_recorded", "message": "Full-entry views must be audited first."}
+            return 200, self._card(e, integrity=integ, reveal=True)
+        grant = self.full_access.valid_grant(who["actor"], event_id)
+        if not grant:
+            st = self.full_access.latest_status(who["actor"], event_id)
+            self.record_denied(who, f"full entry {event_id[:8]} without an approved grant ({st})")
+            return 403, {"error": "full_access_required", "request_status": st,
+                         "message": "The full entry needs John's approval. Ask with POST /api/v1/events/" + event_id + "/full-access."}
+        ok = self.audit_event(who["actor"], "audit.full.view", f"{who['actor']} viewed the full entry {event_id[:8]} (approved request {grant['id']})",
+                              "event", event_id, {"event_id": event_id, "ingest_seq": e["ingest_seq"], "request_id": grant["id"],
+                                                  "approved_by": grant.get("decided_by"), "grant_expires_at": grant["expires_at"]},
+                              source=self._src(who), ref=who.get("token_ref"))
+        if not ok:
+            return 503, {"error": "full_view_not_recorded", "message": "Full-entry views must be audited first."}
+        return 200, self._card(e, integrity=integ, reveal=True)
+
+    def request_full(self, who: dict, event_id: str, reason: str) -> tuple[int, dict]:
+        if who["kind"] == "admin":
+            return 400, {"error": "admin_sees_full", "message": "John already sees full entries."}
+        e = self.store.get_event(event_id=event_id)
+        if not e:
+            return 404, {"error": "not_found"}
+        if restricted_of(e.get("canonical")) is None:
+            return 404, {"error": "nothing_restricted", "message": "This entry has no restricted full copy."}
+        # redact the free-text reason like any other text before it is stored anywhere
+        reason = self._reason_redactor.clean_text(reason or "", 300)[0]
+        try:
+            rec, created = self.full_access.request(who["actor"], event_id, reason)
+        except ValueError:
+            return 429, {"error": "too_many_pending"}
+        if created and not self.audit_event(
+                who["actor"], "audit.full.request", f"{who['actor']} asked for the full entry {event_id[:8]}", "event", event_id,
+                {"request_id": rec["id"], "bot": who["actor"], "event_id": event_id, "reason": reason},
+                source=self._src(who), ref=who.get("token_ref"), result="pending"):
+            self.full_access.decide(rec["id"], False, "audit-unavailable")  # never leave an unaudited request alive
+            return 503, {"error": "audit_unavailable", "message": "Requests must be audited first."}
+        return 200, {"ok": True, "created": created, "request": rec}
+
+    def decide_full(self, who: dict, rid: str, approve: bool, minutes) -> tuple[int, dict]:
+        cur = self.full_access.get(rid)
+        if not cur:
+            return 404, {"error": "unknown_request"}
+        if cur["status"] != "pending":
+            return 409, {"error": "not_pending", "status": cur["status"]}
+        try:
+            mins = int(minutes) if minutes not in (None, "") else DEFAULT_MINUTES
+        except (TypeError, ValueError):
+            return 400, {"error": "bad_minutes"}
+        mins = max(5, min(mins, 1440))
+        if not self.audit_event(
+                who["actor"], "audit.full.approve" if approve else "audit.full.deny",
+                f"{who['actor']} {'approved' if approve else 'denied'} {cur['bot']}'s request for full entry {cur['event_id'][:8]}",
+                "full_access", rid, {"request_id": rid, "bot": cur["bot"], "event_id": cur["event_id"], "decided_by": who["actor"],
+                                     **({"minutes": mins, "scope": "this one entry"} if approve else {})},
+                ref=who.get("token_ref")):
+            return 503, {"error": "audit_unavailable", "message": "Decisions must be audited first."}
+        rec = self.full_access.decide(rid, approve, who["actor"], mins)
+        if not rec:
+            return 409, {"error": "not_pending"}
+        return 200, {"ok": True, "request": rec}
+
+    def record_denied(self, who: dict, what: str) -> None:
+        """A refused bot (or a bot hitting an admin-only screen) is itself an audit event. Best effort,
+        throttled to once a minute per bot and target."""
+        key = (who["actor"], "denied", what)
+        now = time.time()
+        with self._rlock:
+            if now - self._recent.get(key, 0) < 60:
+                return
+            self._recent[key] = now
+        if self.audit_submit:
+            self.audit_submit({"action": "audit.access.denied", "actor_id": who["actor"],
+                               "identity_source": "a2a_token" if who["via"] == "reader-token" or who["kind"] != "admin" else "ui_session",
+                               "identity_ref": who.get("token_ref") or who["via"], "category": "audit_meta",
+                               "result": "denied", "target_type": "audit", "target": what[:120],
+                               "summary": f"{who['actor']} was refused audit access ({what[:60]})",
+                               "details": {"reason": what[:120], "via": who["via"]}, "tags": ["audit-access"]})
+
+    def record_reader_change(self, who: dict, bot: str, old: bool, new: bool) -> bool:
+        """User-management change: who, which bot, old and new state, when. Written BEFORE it is applied."""
+        if not self.audit_submit:
+            return False
+        state = lambda v: "allowed" if v else "no access"
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        res = self.audit_submit({
+            "action": "audit.readers.grant" if new else "audit.readers.revoke", "actor_id": who["actor"],
+            "identity_source": "ui_session", "identity_ref": who.get("token_ref") or who["via"],
+            "category": "audit_meta", "result": "ok", "target_type": "bot", "target": bot,
+            "summary": f"{who['actor']} changed audit read access for {bot}: {state(old)} -> {state(new)}",
+            "details": {"bot": bot, "old": state(old), "new": state(new), "changed_by": who["actor"], "changed_at": when},
+            "tags": ["audit-access", "user-management"]})
+        return bool(res and res.get("ok"))
+
     # ---- queries ----
     @staticmethod
     def filters(qs: dict) -> dict:
@@ -148,8 +320,8 @@ class Api:
         if view == "rows":
             items = [{k: v for k, v in r.items() if k not in ("canonical", "central_meta") and not isinstance(v, bytes)}
                      for r in res["items"]]
-        else:
-            items = [card(r, full=(qs.get("full") or ["1"])[0] == "1") for r in res["items"]]
+        else:  # lists never reveal the intact block, not even to John (he opens one entry to see it)
+            items = [self._card(r, full=(qs.get("full") or ["1"])[0] == "1") for r in res["items"]]
         return {"items": items, "next_cursor": res["next_cursor"], "head": res["head"]}
 
     def one_event(self, event_id: str) -> dict | None:
@@ -162,8 +334,7 @@ class Api:
                 prev = chain.server_genesis(e["server_id"])
             else:
                 prev = self.store.entry_hashes(e["server_id"], e["server_seq"] - 1, e["server_seq"] - 1).get(e["server_seq"] - 1)
-        c = card(e, full=True, integrity=integrity_of(e, prev))
-        return c
+        return self._card(e, full=True, integrity=integrity_of(e, prev))
 
     def integrity(self, recent: int = 2000) -> dict:
         head, h = self.store.central_head()
@@ -177,7 +348,7 @@ class Api:
         return {"central_seq": head, "central_head": h.hex(), "recent_check": res, "latest_checkpoint": cp,
                 "servers": self.store.servers_overview()}
 
-    def export(self, f: dict, fmt: str) -> tuple[bytes, str]:
+    def export(self, f: dict, fmt: str, full: bool = False) -> tuple[bytes, str]:
         rows, cur = [], None
         while len(rows) < 20000:
             res = self.store.query(f, limit=200, cursor=cur, direction="asc")
@@ -197,7 +368,7 @@ class Api:
                 w.writerow([r.get(c) for c in cols])
             w.writerow([f"# {verify}"])
             return buf.getvalue().encode(), "text/csv; charset=utf-8"
-        lines = [r["canonical"] for r in rows] + [json.dumps({"verification": verify, "count": len(rows)})]
+        lines = [(r["canonical"] if full else public_canonical(r["canonical"])) for r in rows] + [json.dumps({"verification": verify, "count": len(rows)})]
         return ("\n".join(lines) + "\n").encode(), "application/x-ndjson"
 
 
@@ -227,11 +398,40 @@ def make_handler(api: Api):
             who = api.identify(self.headers)
             if not who:
                 self._json(401, {"error": "unauthorized"})
+                return None
+            # Bot allowlist: enforced here, which every read path (API, stream, export, viewer files) goes through.
+            if who["kind"] != "admin" and not api.readers.is_allowed(who["actor"]):
+                api.readers.note_denied(who["actor"])
+                api.record_denied(who, "bot not on the audit read list")
+                self._json(403, {"error": "bot_not_allowed",
+                                 "message": "This bot has no audit read access. John can tick it on the Bot access screen."})
+                return None
+            api.sweep()
             return who
+
+        def _admin(self):
+            """John's administrator session only; any bot/other credential is refused (and audited)."""
+            who = self._who()
+            if not who:
+                return None
+            if who["kind"] != "admin" or who["via"] != "nullink-gate":
+                api.record_denied(who, "admin-only screen")
+                self._json(403, {"error": "admin_only", "message": "Only John (administrator) can manage bot access."})
+                return None
+            return who
+
+        def _readers_view(self):
+            return {"bots": api.readers.listing(), "default": "no access until ticked"}
 
         def do_GET(self):
             u = urllib.parse.urlsplit(self.path)
             path, qs = u.path, urllib.parse.parse_qs(u.query)
+            if path in ("/admin/readers", "/admin/readers.js"):
+                if not self._admin():
+                    return
+                name = "readers.html" if path == "/admin/readers" else "readers.js"
+                ctype = "text/html; charset=utf-8" if name.endswith("html") else "application/javascript; charset=utf-8"
+                return self._send(200, (STATIC / name).read_bytes(), ctype)
             if path in ("/", "/index.html", "/app.js", "/app.css"):
                 if not self._who():
                     return
@@ -247,6 +447,11 @@ def make_handler(api: Api):
             if not who:
                 return
             route = path[len("/api/v1"):]
+            if route == "/admin/readers":
+                if not self._admin():
+                    return
+                api.record_read(who, "admin", {"path": route})
+                return self._json(200, self._readers_view())
             f = api.filters(qs)
             what, params = route.strip("/").split("/")[0] or "root", {k: v for k, v in f.items()}
             if route != "/stream" and not api.record_read(who, what, {**params, "path": route[:120]}):
@@ -257,8 +462,12 @@ def make_handler(api: Api):
                     return self._json(200, api.list_events(f, qs))
                 m = re.match(r"^/events/([0-9a-f-]{36})$", route)
                 if m:
-                    c = api.one_event(m.group(1))
-                    return self._json(200, c) if c else self._json(404, {"error": "not_found"})
+                    st, body = api.get_entry(who, m.group(1), (qs.get("full") or [""])[0])
+                    return self._json(st, body)
+                if route == "/full-access":
+                    api.sweep(force=True)
+                    mine = None if who["kind"] == "admin" else who["actor"]
+                    return self._json(200, {"requests": api.full_access.listing(mine)})
                 m = re.match(r"^/jobs/([^/]{1,80})/timeline$", route)
                 if m:
                     return self._json(200, api.list_events({**f, "job_id": [urllib.parse.unquote(m.group(1))]},
@@ -278,7 +487,15 @@ def make_handler(api: Api):
                     return self._json(200, api.integrity())
                 if route == "/export":
                     fmt = (qs.get("format") or ["ndjson"])[0]
-                    body, ctype = api.export(f, "csv" if fmt == "csv" else "ndjson")
+                    want_full = (qs.get("full") or ["0"])[0] == "1"
+                    if want_full:
+                        if who["kind"] != "admin":
+                            return self._json(403, {"error": "admin_only", "message": "Only John can export full entries."})
+                        if not api.audit_event(who["actor"], "audit.full.export", f"{who['actor']} exported entries with full copies",
+                                               "export", fmt, {"format": fmt, "filter": {k: v for k, v in f.items()}},
+                                               ref=who.get("token_ref")):
+                            return self._json(503, {"error": "full_view_not_recorded"})
+                    body, ctype = api.export(f, "csv" if fmt == "csv" else "ndjson", full=want_full)
                     return self._send(200, body, ctype, [("Content-Disposition",
                                                           f'attachment; filename="nullaudit-export.{"csv" if fmt == "csv" else "ndjson"}"')])
                 if route == "/stream":
@@ -341,7 +558,68 @@ def make_handler(api: Api):
                 return None
             return who
 
+        def _post_readers(self):
+            who = self._admin()
+            if not who:
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
+                bot = str(body.get("bot") or "").strip().lower()
+                allowed = body.get("allowed")
+            except (ValueError, AttributeError):
+                return self._json(400, {"error": "bad_json"})
+            if not BOT_RE.match(bot) or not isinstance(allowed, bool):
+                return self._json(400, {"error": "bad_request", "message": 'Send {"bot": "name", "allowed": true|false}.'})
+            if bot == who["actor"] or bot == "john":
+                return self._json(400, {"error": "not_a_bot"})
+            if not api.readers.is_known(bot):
+                return self._json(404, {"error": "unknown_bot"})
+            old = api.readers.is_allowed(bot)
+            if old == allowed:
+                return self._json(200, {"ok": True, "changed": False, **self._readers_view()})
+            if not api.record_reader_change(who, bot, old, allowed):
+                return self._json(503, {"error": "audit_unavailable", "message": "Access changes must be audited first."})
+            try:
+                res = api.readers.set_allowed(bot, allowed, who["actor"])
+            except OSError as exc:
+                return self._json(500, {"error": "save_failed", "message": str(exc)[:80]})
+            return self._json(200, {"ok": True, "changed": res["changed"], **self._readers_view()})
+
+        def _body(self) -> dict | None:
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                b = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
+                return b if isinstance(b, dict) else None
+            except ValueError:
+                return None
+
         def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/v1/admin/readers":
+                return self._post_readers()
+            m = re.match(r"^/api/v1/events/([0-9a-f-]{36})/full-access$", path)
+            if m:  # a bot with read access asks for ONE full entry
+                who = self._who()
+                if not who:
+                    return
+                body = self._body()
+                if body is None:
+                    return self._json(400, {"error": "bad_json"})
+                st, out = api.request_full(who, m.group(1), str(body.get("reason") or ""))
+                return self._json(st, out)
+            m = re.match(r"^/api/v1/admin/full-access/(fr-[0-9a-f]{12})/(approve|deny)$", path)
+            if m:  # only John decides
+                who = self._admin()
+                if not who:
+                    return
+                body = self._body()
+                if body is None:
+                    return self._json(400, {"error": "bad_json"})
+                st, out = api.decide_full(who, m.group(1), m.group(2) == "approve", body.get("minutes"))
+                if st == 200:
+                    out["requests"] = api.full_access.listing()
+                return self._json(st, out)
             m = re.match(r"^/api/v1/events/([0-9a-f-]{36})/tags$", urllib.parse.urlsplit(self.path).path)
             if not m:
                 return self._json(404, {"error": "not_found"})
@@ -411,7 +689,13 @@ def main(argv=None) -> None:  # pragma: no cover - process wiring
         tag_store = PostgresStore(Path(st["viewer_dsn_file"]).read_text().strip())
     gate = Path(cfg["gate_secret_file"]).read_text().strip() if cfg.get("gate_secret_file") else None
     tokens = json.loads(Path(cfg["reader_tokens_file"]).read_text()) if cfg.get("reader_tokens_file") else {}
-    api = Api(store, gate, tokens, audit_submit=lambda ev: submit(ev, cfg.get("agent_socket")), tag_store=tag_store)
+    from nullaudit.event import Roles
+    roles = Roles(json.loads(Path(cfg["roles_file"]).read_text())) if cfg.get("roles_file") else Roles()
+    known = {a for a, r in roles.actors.items() if r.get("kind") == "editor"} | set(cfg.get("known_bots") or []) | set(tokens.values())
+    readers = ReaderRegistry(cfg.get("readers_file", "/var/lib/nullaudit/api/bot-readers.json"), known)
+    api = Api(store, gate, tokens, audit_submit=lambda ev: submit(ev, cfg.get("agent_socket")), tag_store=tag_store,
+              roles=roles, readers=readers,
+              full_access=FullAccessRegistry(cfg.get("full_access_file", "/var/lib/nullaudit/api/full-access.json")))
     host, port = cfg.get("listen", "127.0.0.1:8791").rsplit(":", 1)
     if host not in ("127.0.0.1", "::1", "localhost"):
         raise SystemExit("the audit API listens on loopback only; expose it through the Nullink gate")

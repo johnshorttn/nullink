@@ -9,6 +9,19 @@ Built from: RA-1 design (`athenaeum/audit-system-brief/RA1-audit-system-design.m
 (7:05 PM and 7:06 PM ET): full messages and details, bots may read, phone/web viewer later, checkpoints to
 nullwin1 + a private GitHub repo.
 
+## Decisions recorded (John)
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Separate Postgres database (`nullaudit` on the existing Postgres 18)? | **Yes.** Created only at deploy, after his OK on that step. |
+| 2 | Install `python3-psycopg` on the main VPS? | **Yes, at deploy.** Nothing installed before then. |
+| 3 | Turn on the nullwin1 and private-GitHub checkpoint copies? | **Yes, at deploy.** The GitHub repo is **not** created and nothing is set up on nullwin1 until deploy. |
+| 4 | Which bots may read? | **Only bots John ticks** ("B, with user management in the audit system. Bots can be simple check boxes"). Built: a Bot access screen, default no access (see "Read access"). |
+| 5 | How the phone reaches it | **Decide later.** Nothing about Nullink's host list, Caddy or Tailscale is changed. |
+| 6 | NullAxis VPS on Tailscale? | **Yes.** Nothing is installed there until John OKs that step. |
+| 7 | Each bot its own SSH key? | **Yes.** It is a server change and waits for John's OK. |
+| 8 | Caddy access log | **Stored whole and intact; only John sees the full text.** Everyone else, bots included, gets a redacted copy. A bot may ask for one full entry and John approves or denies it (see "Caddy access log: full query"). |
+
 ## John's requirements → what was built
 
 | Requirement | Where |
@@ -59,16 +72,27 @@ The package has no imports from Nullink and runs as separate processes and OS us
 - The collector scans again on arrival; a hit is tagged `secret-suspected` (never rewritten, which would break the chain).
 - Redaction failure fails closed (details dropped, `redaction-failed` tag).
 - Guest names/IPs are kept and tagged `pii`.
+- **One exception, by John's decision (8:45 PM ET):** the Caddy access-log request URI is also kept **intact** in a separate restricted block, so the exact text of an attack (SQL injection …) can be read. See "Caddy access log: full query" below.
 
 ## Read access
 
 | Who | How | Can |
 |---|---|---|
-| John (administrator) | Nullink owner session → `/audit/api/v1/...` | read, search, export, add/remove manual tags (each tag change is audited first) |
-| Bots (editors) | Nullink Bearer token with scope `audit:read` through the gate, or a per-bot reader token (SHA-256 listed in `reader-tokens.json`) | read-only; POST/PUT/DELETE refused; **every read is recorded as `audit.read.*`, and a bot read that cannot be recorded is refused (503)** |
+| John (administrator) | Nullink owner session → `/audit/api/v1/...` | read, search, export, add/remove manual tags, manage bot access, approve/deny full-entry requests, see full entries |
+| Bots (editors) **that John has ticked** | Nullink Bearer token with scope `audit:read` through the gate, or a per-bot reader token (SHA-256 listed in `reader-tokens.json`) | read-only (redacted copies); may ask for one full entry; **every read is recorded as `audit.read.*`, and a bot read that cannot be recorded is refused (503)** |
+| Bots **not ticked** | same credentials | refused with 403 `bot_not_allowed` on every path (events, one entry, timelines, export, SSE stream, viewer files). The refusal is itself an `audit.access.denied` event |
 | Anyone else | — | 401/403/404 |
 
 `audit.read` rows are hidden from normal listings and from the live stream (avoids read→event→read loops); add `include_reads=1` to see them.
+
+### Bot access screen (user management)
+
+`/audit/admin/readers` (served by the audit package, behind the same route flag as the viewer; reachable only through John's admin Nullink session).
+One checkbox per bot, **default: nobody**. Bots known from the role registry, `known_bots` in the API config and reader tokens are listed; a bot that gets refused also appears (unticked, with "tried to read at …") so John can tick it.
+- Ticking/unticking `POST /api/v1/admin/readers {"bot": "forge", "allowed": true}` is **admin only**; bots and every other credential get 403 `admin_only` (and an audit event).
+- Every change is written to the audit log **first** (`audit.readers.grant` / `audit.readers.revoke`: who, which bot, old state, new state, when) and applied only if that write succeeded. A no-op click writes nothing.
+- The allowlist is a small 0600 JSON file (`readers_file`) used only as the live cache of the latest decision; the full history is in the hash-chained log. A missing or unreadable file means nobody has access.
+- The check sits in the one place every request passes through, so no read path can skip it.
 
 ## API (`/api/v1`, GET unless noted)
 
@@ -78,6 +102,34 @@ The package has no imports from Nullink and runs as separate processes and OS us
 `/servers`, `/tags`, `/integrity`, `/export?format=ndjson|csv` (with "chain ok"/"chain broken at seq N"),
 `/stream` (SSE, `id:` = ingest_seq, resume with `Last-Event-ID`; Postgres LISTEN/NOTIFY server-side, no polling),
 POST `/events/{id}/tags`, DELETE `/events/{id}/tags/{tag}` (John only).
+Bot access: `GET/POST /admin/readers` (John only). Full entries: `GET /events/{id}?full=1`, `POST /events/{id}/full-access`, `GET /full-access`, `POST /admin/full-access/{request_id}/approve|deny`, `GET /export?full=1` (John only).
+
+## Caddy access log: full query (John, 8:45 PM ET)
+
+**What is stored.** Every web request from Caddy's JSON access log becomes a `web.request` entry. Headers are never copied except User-Agent, Referer (cleaned like the URL), X-Forwarded-For and Content-Type, so Authorization and Cookie never reach the log.
+The request URI is stored **twice** when it contains something that looks secret:
+
+| Copy | Where | Who sees it |
+|---|---|---|
+| **Redacted copy** — `details.uri`, `details.path`, `details.query`, `target`, summary | normal entry fields; searched, tagged, streamed, exported | everyone with read access, bots included |
+| **Intact copy** — `restricted.uri` (exact text, byte for byte, up to 8,192 characters) | a separate `restricted` block inside the signed entry | John's administrator session; a bot only through an approved grant for that one entry |
+
+If nothing in the URI needed redacting there is only one copy. Entries with an intact copy carry the tag `restricted-full` and the flag "full query restricted".
+
+**Redacted copy rules.** The whole query string is kept. Only these are replaced: the values of parameters whose **name** looks like token, key, password (`passw…`/`pwd`), secret, auth, credential, bearer, jwt, cookie, signature or session, or is the word code, sig, sid, otp, pin or hmac (case-insensitive, URL-decoded, so `access_token`, `api_key`, `apikey`, `API-KEY`, `%74oken` all match; `author` does not); and any value, path segment, matrix parameter, fragment, `user:password@` or nested URL that matches the secret patterns (GitHub/AWS/Slack/AI keys, JWTs, bearer strings, high-entropy tokens …) or follows `/token/`, `/reset/`, `/invite/` … in the path. Example: `/audit/api/v1/events?q=donna&tag=login&token=«redacted»`. Queries split on `&` only, so a `;` inside a secret value cannot let the rest of that value through; the cost is that old-style `;`-separated queries are over-redacted, never under-redacted. Names containing "key" also hide harmless values (`keyword=…`); that is deliberate.
+
+**Where the intact copy can and cannot go.**
+- *Never* in: lists, search results, the SSE stream, tags, exports (unless John adds `full=1`), cards other than a single full view, audit events about requests/approvals/views (they carry entry ids, never the text), logs (the services log exception type names only), checkpoints (they sign hashes and heads, not entries), or any message the audit sends.
+- Bot **search cannot see inside redacted values**: the search index is built from the redacted fields only, so searching for a token's value, or for attack text that sat inside a redacted value, returns nothing for bots and for John's list search. (John reads the intact text by opening the entry.)
+- *Does* exist in: the signed entry itself, i.e. the server's local spool (0600), the Tailscale link to the collector (WireGuard-encrypted), the Postgres `canonical` column, and backups of it. Anyone holding the audit database credentials, or `root` on the VPS, can read it. That is the price of keeping the exact attack text.
+- Tradeoff, plainly: secrets that appear in URLs now sit in plaintext inside the audit database. The old rule ("secrets never reach the database") still holds for everything else. If John would rather not keep them, delete the `restricted` handling (`nullaudit/event.py`, `RESTRICTED_STREAMS`) and the redacted copy is all that remains.
+- Do **not** add the Caddy log, the `canonical` column or full-entry views to Slack alerts, dashboards or exports.
+
+**Asking for a full entry.** A bot with read access sees `has_full_entry: true` on such an entry and can `POST /api/v1/events/{id}/full-access {"reason": "..."}` (the one write a bot may make through the gate). The request is `pending` and reveals nothing. John sees it at the bottom of the Bot access screen and approves or denies it; **only John's admin session can decide**. A bot, another bot, an unticked bot or any other credential gets 403.
+
+What I chose for scope and time: **an approved grant opens exactly one entry for exactly that bot, for 60 minutes** (John can pick 5 minutes to 24 hours when he approves); then it closes by itself. A pending request nobody answers expires after 7 days. Pending, denied and expired requests never reveal anything; a denied or expired request can be asked again. A bot may hold at most 20 pending requests.
+
+**Everything is audited, and fails closed.** `audit.full.request`, `audit.full.approve`, `audit.full.deny`, `audit.full.expire` (written once when a grant or request lapses), `audit.full.view` (John's view or an approved bot's view, each time, naming the entry and, for bots, the request and who approved it) and `audit.full.export`. Requests, decisions and every full view are written to the audit log **before** anything is changed or shown; if the audit agent is down they are refused (503), including John's own full view. John's list views and exports never show the intact text; opening one entry (or `export?full=1`) does, and is logged.
 
 ## Viewer
 
@@ -116,21 +168,27 @@ Each successful copy is recorded in `audit.checkpoint_witnesses`; a failed copy 
 | nullwin1 | Security/System/RDP/OpenSSH/Defender (4624/4625/4672/4688/4720…/1102/7045/1149/21–25…) | `wevtutil` source; WorkspaceLauncher adapter |
 | planned | Council relay `audit.jsonl`, Council jobs audit (v4 §12), NullAxis ledger | adapters ready; jobs/relay/hook producers submit via `nullaudit.client.submit()` |
 | audit of the audit | reads, tag changes, verify, checkpoints, witness failures, forks, gaps, rollback, silence, spool overflow, roles loaded | collector's own chain (`server_id=collector`) |
+| 22 | Caddy access log | `caddy.access` adapter: whole query kept, tokens redacted, exact text restricted (John's decision 8). High volume: needs an agent read ACL on the log file; if Caddy is not already writing a JSON access log to a file, turning that on is a Caddy change that waits for John's OK |
 
-**Not covered yet:** #15 ContextForge native tables (schema not inspected), #22 Caddy access log (high volume; needs a query-string-stripping summariser — open decision), #23 ufw/mail/xrdp, #25 git hooks/GitHub webhooks (client exists; hooks not written), auditd/LAUREL file-change auditing, Docker lifecycle events, nullwin1 audit policy/Sysmon (OS config changes), NullAxis VPS transport (not on the tailnet). Native-chain **re-verification** of approval.db / NullVault / NullAxis hashes is stored but not recomputed (their formulas were not inspected).
+**Not covered yet:** #15 ContextForge native tables (schema not inspected), #23 ufw/mail/xrdp, #25 git hooks/GitHub webhooks (client exists; hooks not written), auditd/LAUREL file-change auditing, Docker lifecycle events, nullwin1 audit policy/Sysmon (OS config changes), NullAxis VPS transport (not on the tailnet). Native-chain **re-verification** of approval.db / NullVault / NullAxis hashes is stored but not recomputed (their formulas were not inspected).
 
-## Deploy steps — every one needs John's OK first
+## Deploy steps — each still needs John's OK at the time (decisions above say yes in principle)
 
-1. Install the Postgres driver: `apt install python3-psycopg` (main VPS).
-2. Create DB + roles: `sudo -u postgres psql -f nullaudit/sql/000_create_database_and_roles.sql`, then set passwords with `\password` into root-owned 0600 files under `/etc/nullaudit/secrets/`.
+Nothing below has been done. John said yes to steps 1, 2 and 9 in principle (decisions 1–3); he still gets to OK the actual moment.
+
+1. Install the Postgres driver: `apt install python3-psycopg` (main VPS). *(decision 2: yes, at deploy)*
+2. Create DB + roles: `sudo -u postgres psql -f nullaudit/sql/000_create_database_and_roles.sql`, then set passwords with `\password` into root-owned 0600 files under `/etc/nullaudit/secrets/`. *(decision 1: separate database, yes)*
 3. Apply schema: `sudo -u postgres psql -d nullaudit -f nullaudit/sql/001_nullaudit_schema.sql`.
-4. Create OS users `nullaudit-agent`, `nullaudit-collector`, `nullaudit-ro`; grant read-only ACLs on the audit files/DBs listed in `deploy/agent.main-vps.example.json` and `systemd-journal` membership for the agent (permission changes).
+4. Create OS users `nullaudit-agent`, `nullaudit-collector`, `nullaudit-ro`; grant read-only ACLs on the audit files/DBs listed in `deploy/agent.main-vps.example.json` (including the Caddy access log) and `systemd-journal` membership for the agent (permission changes).
 5. Keys: `python3 -m nullaudit.cli keygen --out …` for each agent, the collector chain and the checkpoint key; run `enroll-sql` output for each server (main-vps, collector, nullwin1).
-6. Install and start `nullaudit-collector.service` (listens on 100.93.224.4:8790 only), `nullaudit-agent.service`, `nullaudit-api.service` (127.0.0.1:8791).
+6. Install and start `nullaudit-collector.service` (listens on 100.93.224.4:8790 only), `nullaudit-agent.service`, `nullaudit-api.service` (127.0.0.1:8791). Create `/var/lib/nullaudit/api/` (0700, owned by the API user) for `bot-readers.json` and `full-access.json`.
 7. One-time legacy import: `python3 -m nullaudit.legacy.importer --config /etc/nullaudit/legacy.json`.
 8. nullwin1: create local service account in Event Log Readers, install Python + agent as a service, enrol.
-9. Checkpoint copies: (a) nullwin1 — create `nullaudit-witness` account with an SSH key restricted to SFTP/scp into `C:\ProgramData\nullaudit-witness`, pin its host key, set `enabled:true`; (b) GitHub — create private repo `johnshorttn/nullaudit-anchors`, add a write deploy key held only on the VPS, protect `main` against force-push, clone to `/var/lib/nullaudit/anchors`, set `enabled:true`.
-10. Later, when John wants phone/web access: set `NULLAUDIT_UPSTREAM=http://127.0.0.1:8791` and the gate secret file for Nullink (restart Nullink), issue bots Bearer tokens with `audit:read`. Tailscale access to the Nullink host name may need a host-allowlist or Caddy change (separate OK).
+9. Checkpoint copies *(decision 3: both on, at deploy)*: (a) nullwin1 — create `nullaudit-witness` account with an SSH key restricted to SFTP/scp into `C:\ProgramData\nullaudit-witness`, pin its host key, set `enabled:true`; (b) GitHub — create private repo `johnshorttn/nullaudit-anchors`, add a write deploy key held only on the VPS, protect `main` against force-push, clone to `/var/lib/nullaudit/anchors`, set `enabled:true`.
+10. Per-bot SSH identities *(decision 7: yes, server change)*: one key per bot in `authorized_keys` so server logins show who did what. Needs John's OK; touches the SSH account setup.
+11. NullAxis VPS *(decision 6: yes)*: join it to Tailscale and install an agent there. Nothing is installed until John OKs that step.
+12. Caddy access log: if Caddy is not already writing JSON access logs to `/var/log/caddy/access.log`, add that `log` block (Caddy change, separate OK); then the agent tails it.
+13. Phone/web access *(decision 5: decide later)*: set `NULLAUDIT_UPSTREAM=http://127.0.0.1:8791` and the gate secret file for Nullink (restart Nullink), issue each bot a Bearer token with `audit:read`, then John ticks the bots he wants on the Bot access screen (nobody has access until ticked). Tailscale access to the Nullink host name may need a host-allowlist or Caddy change (separate OK).
 
 ## Rollback
 
@@ -140,7 +198,7 @@ Each successful copy is recorded in `audit.checkpoint_witnesses`; a failed copy 
 
 ## Tests
 
-`python3 -m unittest tests.test_nullaudit tests.test_nullaudit_api tests.test_nullaudit_gate tests.test_nullaudit_pg`
+`python3 -m unittest tests.test_nullaudit tests.test_nullaudit_api tests.test_nullaudit_full tests.test_nullaudit_gate tests.test_nullaudit_pg`
 (runs with the stdlib + `cryptography`; the live Postgres role test runs only with `NULLAUDIT_TEST_PG_DSN_{OWNER,INGEST,READER}` pointing at a throwaway database).
 
 ## Honest limits
@@ -148,3 +206,5 @@ Each successful copy is recorded in `audit.checkpoint_witnesses`; a failed copy 
 - Root on a source server can alter entries before they ship or forge that server's future entries; root on the VPS can rewrite the DB, which the off-server checkpoint copies make detectable (only up to the last copy).
 - Bots sharing the `morc` SSH login cannot be told apart in OS logs; per-bot A2A tokens / SSH keys fix that (see RA-2 §4).
 - The Postgres path was not run against a live database in this build (no throwaway Postgres on the build box and no installs allowed); the SQLite path exercises the same Python code and the migration is checked statically.
+- Secrets can sit intact in stored Caddy URIs (decision 8). Whoever can read the audit database or `root` on the VPS can read them; the API only hides them from bots, lists and search.
+- Free text a bot types as a request reason is scanned like any other text, but a secret with no recognisable shape can still slip through; the reason field is not a place for secrets.

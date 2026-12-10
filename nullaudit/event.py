@@ -26,6 +26,14 @@ CATEGORIES = ("login", "ssh", "rdp", "sudo", "service", "file", "git", "bot", "a
               "health", "audit_meta", "vault", "job", "council", "approval", "config", "access",
               "share", "guest", "mail", "other")
 
+# Restricted block (John, 2026-12-09 8:45 PM ET): the Caddy access-log request URI is stored INTACT so the exact
+# text of an attack (SQL injection ...) can be read. It is NOT redacted, NOT indexed/searchable, never shown in
+# lists, tags, streams, exports or to bots; only John's admin session (or a bot with an approved, time-limited
+# grant for that one entry) can read it. Only these streams may carry it, and only these keys.
+RESTRICTED_STREAMS = ("caddy.access",)
+RESTRICTED_KEYS = ("uri",)
+RESTRICTED_MAX = 8192
+
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._:@-]{0,62}$")
 ACTION_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,95}$")
 
@@ -240,6 +248,19 @@ def normalize(ev: dict, redactor: Redactor, roles: Roles | None = None,
         if isinstance(native, dict):
             core["native"] = {k: (str(v)[:128] if not isinstance(v, int) else v)
                               for k, v in native.items() if k in ("seq", "prev", "hash", "rowid", "offset")}
+        rs = ev.get("restricted")
+        if isinstance(rs, dict) and str(ev.get("stream") or "") in RESTRICTED_STREAMS:
+            blk = {}
+            for k in RESTRICTED_KEYS:
+                v = rs.get(k)
+                if isinstance(v, str) and v:
+                    v = v.encode("utf-8", "replace").decode("utf-8")
+                    if len(v) > RESTRICTED_MAX:
+                        v, blk["truncated"] = v[:RESTRICTED_MAX], True
+                    blk[k] = v
+            if blk:
+                core["restricted"] = blk
+                tags.append("restricted-full")
         ts = to_utc_string(ev.get("ts_utc") or ev.get("ts")) or now_utc()
         core["ts_utc"] = ts
     except Exception as exc:  # fail closed: never pass the raw payload through

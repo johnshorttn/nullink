@@ -5,6 +5,10 @@
             "reader_dsn_file": "/run/credentials/nullaudit-api.service/reader-dsn",
             "viewer_dsn_file": "/run/credentials/nullaudit-api.service/viewer-dsn"},
   "gate_secret_file": "/run/credentials/nullaudit-api.service/gate-secret",
+  "roles_file": "/etc/nullaudit/roles.json",
+  "readers_file": "/var/lib/nullaudit/api/bot-readers.json",
+  "full_access_file": "/var/lib/nullaudit/api/full-access.json",
+  "known_bots": [],
   "reader_tokens_file": "/etc/nullaudit/reader-tokens.json",
   "agent_socket": "/run/nullaudit/agent.sock"
 }

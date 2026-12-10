@@ -33,6 +33,7 @@
     {"type": "sqlite", "name": "recovery.broker", "path": "/var/lib/nullink-recovery/state.sqlite3", "table": "audit", "adapter": "recovery.broker"},
     {"type": "jsonl", "name": "nvoob", "path": "/var/lib/nvoob/state/audit.jsonl", "adapter": "nvoob"},
     {"type": "jsonl", "name": "nulldo", "path": "/var/log/nulldo.log", "adapter": "nulldo"},
+    {"type": "jsonl", "name": "caddy.access", "path": "/var/log/caddy/access.log", "adapter": "caddy.access"},
     {"type": "jsonl", "name": "council.relay", "path": "/var/lib/nullink-council/audit.jsonl", "adapter": "council.relay"}
   ]
 }

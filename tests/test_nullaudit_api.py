@@ -9,6 +9,7 @@ import time
 import unittest
 import urllib.parse
 
+from nullaudit.api.readers import ReaderRegistry
 from nullaudit.api.server import Api, serve
 from tests.nullaudit_helpers import Env
 
@@ -16,7 +17,7 @@ GATE = "test-gate-secret-not-real"
 BOT_TOKEN = "bot-reader-token-for-tests"
 
 
-class ApiTests(unittest.TestCase):
+class ApiBase(unittest.TestCase):
     def setUp(self):
         self.env = Env()
         self.a = self.env.agent("main-vps")
@@ -29,8 +30,10 @@ class ApiTests(unittest.TestCase):
             r = self.a.submit(ev)
             self.a.ship_once()
             return {"ok": True, **r}
+        self.readers = ReaderRegistry(None, known_bots=["morc", "forge", "jinx"])  # nobody ticked
         self.api = Api(self.env.store, GATE, {hashlib.sha256(BOT_TOKEN.encode()).hexdigest(): "morc"},
-                       audit_submit=submit, tag_store=self.env.store, keepalive_sec=0.5, stream_max_sec=10)
+                       audit_submit=submit, tag_store=self.env.store, keepalive_sec=0.5, stream_max_sec=10,
+                       readers=self.readers)
         self.srv = serve(self.api, "127.0.0.1", 0)
         self.port = self.srv.server_address[1]
         msg = "Morc: the Firebase steps are ready. Full text is kept. key ghp_" + "Z" * 4 + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
@@ -50,6 +53,9 @@ class ApiTests(unittest.TestCase):
         self.a.ship_once()
 
     def tearDown(self):
+        self.api.stream_max_sec = 0  # let any SSE handler thread finish before the DB is closed
+        if getattr(self, "_streamed", False):
+            time.sleep(0.7)
         self.srv.shutdown()
         self.srv.server_close()
         self.env.close()
@@ -75,6 +81,29 @@ class ApiTests(unittest.TestCase):
         except ValueError:
             return r.status, data
 
+
+    def _sse(self, path, headers=None, want=1, timeout=6):
+        self._streamed = True
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
+        h = {"X-Nullaudit-Gate": GATE, "X-Nullaudit-User": "john", "X-Nullaudit-Kind": "admin", **(headers or {})}
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n").encode())
+        return s
+
+    def _read_ids(self, s, want, timeout=6):
+        buf, ids, end = b"", [], time.time() + timeout
+        while len(ids) < want and time.time() < end:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            ids = [int(x) for x in __import__("re").findall(rb"\nid: (\d+)\n", buf)]
+        return ids, buf
+
+
+class ApiTests(ApiBase):
     def test_auth_required(self):
         self.assertEqual(self.req("/api/v1/events", who=None)[0], 401)
         self.assertEqual(self.req("/api/v1/events", who="badgate")[0], 401)
@@ -134,6 +163,7 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(integ["recent_check"]["ok"])
 
     def test_bot_reads_are_read_only_and_audited(self):
+        self.readers.set_allowed("morc", True, "john")
         st, js = self.req("/api/v1/events?q=handoff", who="bot")
         self.assertEqual(st, 200)
         self.assertTrue(js["items"])
@@ -177,26 +207,8 @@ class ApiTests(unittest.TestCase):
         st, js = self.req("/api/v1/integrity")
         self.assertTrue(js["recent_check"]["ok"])
 
-    def _sse(self, path, headers=None, want=1, timeout=6):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        h = {"X-Nullaudit-Gate": GATE, "X-Nullaudit-User": "john", "X-Nullaudit-Kind": "admin", **(headers or {})}
-        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n").encode())
-        return s
-
-    def _read_ids(self, s, want, timeout=6):
-        buf, ids, end = b"", [], time.time() + timeout
-        while len(ids) < want and time.time() < end:
-            try:
-                chunk = s.recv(65536)
-            except socket.timeout:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            ids = [int(x) for x in __import__("re").findall(rb"\nid: (\d+)\n", buf)]
-        return ids, buf
-
     def test_sse_stream_pushes_new_entries_and_resumes(self):
+        self.readers.set_allowed("morc", True, "john")
         head = self.env.store.central_head()[0]
         s = self._sse(f"/api/v1/stream?since={head}")
         time.sleep(0.3)
@@ -226,6 +238,115 @@ class ApiTests(unittest.TestCase):
         st, css = self.req("/app.css")
         self.assertIn(b"::-webkit-scrollbar", css)
         self.assertIn(b"overflow-x:scroll", css)
+
+
+class BotAccessTests(ApiBase):
+    """Bot read allowlist + the administrator-only 'Bot access' screen (John, 8:41 PM ET)."""
+
+    def grants(self, action):
+        return self.env.store.query({"action_prefix": action, "include_reads": True})["items"]
+
+    def test_default_is_no_bot_access_on_every_read_path(self):
+        eid = self.req("/api/v1/events?q=handoff")[1]["items"][0]["event_id"]
+        for path in ("/api/v1/events", f"/api/v1/events/{eid}", "/api/v1/jobs/J12/timeline", "/api/v1/actors/cursor/events",
+                     "/api/v1/days/2026-12-09", "/api/v1/servers", "/api/v1/tags", "/api/v1/integrity",
+                     "/api/v1/export", "/api/v1/stream", "/", "/app.js", "/app.css"):
+            st, body = self.req(path, who="bot")
+            self.assertEqual(st, 403, path)
+            self.assertEqual(body["error"], "bot_not_allowed", path)
+        # the refusal is itself audited and the bot shows up on the screen, unticked
+        denied = self.grants("audit.access.denied")
+        self.assertTrue(denied and denied[0]["actor_id"] == "morc" and denied[0]["result"] == "denied")
+        listing = {b["bot"]: b for b in self.req("/api/v1/admin/readers")[1]["bots"]}
+        self.assertFalse(listing["morc"]["allowed"])
+        self.assertTrue(listing["morc"]["last_denied_at"])
+        # John (administrator) is never subject to the list
+        self.assertEqual(self.req("/api/v1/events")[0], 200)
+
+    def test_admin_ticks_and_unticks_a_bot(self):
+        st, js = self.req("/api/v1/admin/readers", "POST", body={"bot": "morc", "allowed": True})
+        self.assertEqual((st, js["ok"], js["changed"]), (200, True, True))
+        self.assertTrue({b["bot"]: b for b in js["bots"]}["morc"]["allowed"])
+        self.assertFalse({b["bot"]: b for b in js["bots"]}["forge"]["allowed"])  # other bots stay unticked
+        self.assertEqual(self.req("/api/v1/events?q=handoff", who="bot")[0], 200)  # checked bot allowed
+        st, js = self.req("/api/v1/admin/readers", "POST", body={"bot": "morc", "allowed": False})
+        self.assertTrue(js["changed"])
+        self.assertEqual(self.req("/api/v1/events?q=handoff", who="bot")[0], 403)  # unchecked again: denied
+
+    def test_change_is_audited_who_which_bot_old_new_when(self):
+        self.req("/api/v1/admin/readers", "POST", body={"bot": "morc", "allowed": True})
+        self.req("/api/v1/admin/readers", "POST", body={"bot": "morc", "allowed": True})  # no-op: no new event
+        self.req("/api/v1/admin/readers", "POST", body={"bot": "morc", "allowed": False})
+        g, r = self.grants("audit.readers.grant"), self.grants("audit.readers.revoke")
+        self.assertEqual((len(g), len(r)), (1, 1))
+        ev = self.req(f"/api/v1/events/{g[0]['event_id']}")[1]
+        self.assertEqual(ev["sections"]["who"]["actor"], "john")
+        d = ev["sections"]["details"]
+        self.assertEqual((d["bot"], d["old"], d["new"], d["changed_by"]), ("morc", "no access", "allowed", "john"))
+        self.assertRegex(d["changed_at"], r"^\d{4}-\d\d-\d\dT")
+        self.assertTrue(ev["sections"]["when"])
+        d2 = self.req(f"/api/v1/events/{r[0]['event_id']}")[1]["sections"]["details"]
+        self.assertEqual((d2["old"], d2["new"]), ("allowed", "no access"))
+        self.assertIn("user-management", ev["tags"])
+
+    def test_change_refused_when_it_cannot_be_audited(self):
+        self.audit_ok = False
+        st, js = self.req("/api/v1/admin/readers", "POST", body={"bot": "morc", "allowed": True})
+        self.assertEqual((st, js["error"]), (503, "audit_unavailable"))
+        self.assertFalse(self.readers.is_allowed("morc"))
+
+    def test_only_john_can_view_or_change(self):
+        self.readers.set_allowed("morc", True, "john")  # an allowed bot is still not an administrator
+        flags = lambda: [(b["bot"], b["allowed"]) for b in self.readers.listing()]
+        before = flags()
+        for who in ("bot",):
+            self.assertEqual(self.req("/api/v1/admin/readers", who=who)[1]["error"], "admin_only")
+            self.assertEqual(self.req("/admin/readers", who=who)[0], 403)
+            self.assertEqual(self.req("/admin/readers.js", who=who)[0], 403)
+            st, js = self.req("/api/v1/admin/readers", "POST", who=who, body={"bot": "forge", "allowed": True})
+            self.assertEqual((st, js["error"]), (403, "admin_only"))
+        # gate says "editor" for a Nullink bearer; a forged admin header without the gate secret is 401
+        ed = {"X-Nullaudit-Gate": GATE, "X-Nullaudit-User": "forge", "X-Nullaudit-Kind": "editor"}
+        self.assertEqual(self.req("/api/v1/admin/readers", "POST", who=None, headers=ed,
+                                  body={"bot": "forge", "allowed": True})[0], 403)
+        self.assertEqual(self.req("/api/v1/admin/readers", "POST", who="badgate", body={"bot": "forge", "allowed": True})[0], 401)
+        self.assertEqual(self.req("/api/v1/admin/readers", who=None)[0], 401)
+        self.assertEqual(flags(), before)
+        self.assertTrue(self.grants("audit.access.denied"))
+
+    def test_unticked_bot_cannot_use_the_admin_screen_or_anything(self):
+        st, js = self.req("/api/v1/admin/readers", "POST", who="bot", body={"bot": "morc", "allowed": True})
+        self.assertEqual((st, js["error"]), (403, "bot_not_allowed"))
+        self.assertFalse(self.readers.is_allowed("morc"))
+
+    def test_validation_and_unknown_bot(self):
+        post = lambda b: self.req("/api/v1/admin/readers", "POST", body=b)
+        self.assertEqual(post({"bot": "nobody-here", "allowed": True})[0], 404)
+        self.assertEqual(post({"bot": "morc", "allowed": "yes"})[0], 400)
+        self.assertEqual(post({"bot": "../x", "allowed": True})[0], 400)
+        self.assertEqual(post({"bot": "john", "allowed": True})[0], 400)
+
+    def test_screen_is_served_to_john_with_one_checkbox_per_bot(self):
+        st, html = self.req("/admin/readers")
+        self.assertEqual(st, 200)
+        self.assertIn(b"Bot access", html)
+        self.assertIn(b"Not deployed", html)
+        st, js = self.req("/admin/readers.js")
+        self.assertIn(b'type="checkbox"', js)
+        self.assertIn(b"/admin/readers", js.replace(b"api/v1", b""))
+
+    def test_state_persists_in_a_private_file_and_fails_closed(self):
+        import os, tempfile
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "r", "bot-readers.json")
+        r1 = ReaderRegistry(p, ["morc"])
+        r1.set_allowed("morc", True, "john")
+        self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+        self.assertTrue(ReaderRegistry(p, ["morc"]).is_allowed("morc"))
+        open(p, "w").write("{not json")
+        self.assertFalse(ReaderRegistry(p, ["morc"]).is_allowed("morc"))
+        self.assertFalse(ReaderRegistry(os.path.join(d, "missing.json"), ["morc"]).is_allowed("morc"))
+        self.assertFalse(Api(self.env.store).readers.is_allowed("morc"))  # default Api: nobody
 
 
 if __name__ == "__main__":

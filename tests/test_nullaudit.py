@@ -416,6 +416,8 @@ class LegacyTests(unittest.TestCase):
             "council.jobs": {"event": "handoff", "actor": "relay", "job_id": "J12", "reason": "plan limit"},
             "nullaxis.ledger": {"seq": 3, "hash": "cc", "prev": "bb", "event": "tool_call", "tool": "op.read"},
             "win.workspace_launcher": {"action": "launch", "user": "council", "app": "notepad"},
+            "caddy.access": {"ts": 1765324800.5, "request": {"client_ip": "203.0.113.7", "method": "GET", "host": "x.test",
+                                                             "uri": "/a?q=1&token=abc123"}, "status": 200, "duration": 0.01},
         }
         self.assertEqual(set(samples), set(SPECS))
         r = Redactor()
