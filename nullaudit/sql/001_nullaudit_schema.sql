@@ -274,8 +274,8 @@ GRANT SELECT, INSERT ON viewer.event_tags, viewer.saved_views TO audit_viewer;
 GRANT UPDATE (removed_by, removed_at) ON viewer.event_tags TO audit_viewer;
 -- No login role has UPDATE/DELETE/TRUNCATE on audit.events or any other evidence table.
 
+RESET ROLE;
+-- Role settings need superuser/CREATEROLE, so they run after RESET ROLE (as the installing superuser).
 ALTER ROLE audit_reader SET default_transaction_read_only = on;
 ALTER ROLE audit_reader SET statement_timeout = '5s';
-
-RESET ROLE;
 COMMIT;

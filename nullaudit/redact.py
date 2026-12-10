@@ -108,6 +108,16 @@ def _looks_random(tok: str) -> bool:
     return _entropy(tok) >= 4.0
 
 
+_SSH_FP_PREFIX = re.compile(r"(?:RSA|ECDSA|ED25519|DSA|ECDSA-SK|ED25519-SK)(?:-CERT)? SHA256:$")
+_SSH_FP_BODY = re.compile(r"[A-Za-z0-9+/]{43}")
+
+
+def _is_ssh_fingerprint(text: str, start: int, tok: str) -> bool:
+    """True for the 43-char base64 body of an OpenSSH public-key fingerprint, e.g. 'ED25519 SHA256:<43>'.
+    Fingerprints identify a public key (used to tell bot logins apart) and are safe to keep."""
+    return bool(_SSH_FP_BODY.fullmatch(tok)) and bool(_SSH_FP_PREFIX.search(text[max(0, start - 24):start]))
+
+
 class Redactor:
     def __init__(self, hmac_key: bytes | None = None, extra_secrets: list[str] | None = None,
                  max_str: int = 65536):
@@ -153,6 +163,8 @@ class Redactor:
             tok = m.group(0)
             if "«redacted" in tok or not _looks_random(tok):
                 return tok
+            if _is_ssh_fingerprint(out, m.start(), tok):
+                return tok  # public key fingerprint (sshd "Accepted publickey ... ED25519 SHA256:..."), not a secret
             found.append("high-entropy")
             return self._mark("high-entropy", tok)
         out = _ENTROPY_CANDIDATE.sub(ent, out)
