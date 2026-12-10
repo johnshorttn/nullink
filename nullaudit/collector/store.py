@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +18,7 @@ from pathlib import Path
 from nullaudit import chain
 
 SQL_DIR = Path(__file__).resolve().parent.parent / "sql"
+log = logging.getLogger("nullaudit.store")
 
 EVENT_COLS = ["ingest_seq", "event_id", "server_id", "stream", "integrity", "server_seq", "ts_utc",
               "ts_received", "clock_skew_ms", "actor_id", "actor_kind", "actor_role", "identity_source",
@@ -199,6 +202,9 @@ class BaseStore:
                             f" VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING"), (seq, tag, source, 1, by, _now()))
 
     def update_status(self, server_id: str, **f) -> None:
+        # Returning to ok clears a stale note (for example "missed heartbeats").
+        if f.get("state") == "ok" and "note" not in f:
+            f["note"] = None
         cols = [k for k in ("last_seen", "last_server_seq", "last_entry_hash", "last_heartbeat", "state", "note") if k in f]
         if not cols:
             return
@@ -475,41 +481,201 @@ class SQLiteStore(BaseStore):
         return self.central_head()[0] > after_seq
 
 
-class PostgresStore(BaseStore):  # pragma: no cover - needs a live Postgres; see tests/test_nullaudit_pg.py
+class StoreUnavailable(Exception):
+    """Postgres is unreachable. retry_after is how long to wait before another attempt."""
+
+    def __init__(self, retry_after: float = 0.0):
+        super().__init__("store_unavailable")
+        self.retry_after = float(retry_after)
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """True for a closed or broken psycopg session (not sqlite3.OperationalError)."""
+    for cls in type(exc).__mro__:
+        mod = getattr(cls, "__module__", "") or ""
+        if cls.__name__ in ("OperationalError", "InterfaceError") and (mod == "psycopg" or mod.startswith("psycopg.")):
+            return True
+    return False
+
+
+def backoff_delay(failures: int, base: float, cap: float) -> float:
+    """Bounded exponential delay: base, 2*base, 4*base, ... capped."""
+    exp = min(max(int(failures), 1) - 1, 16)
+    return min(cap, base * (2 ** exp))
+
+
+def _conn_unusable(conn) -> bool:
+    """True when the driver reports the session closed or broken, or there is no session."""
+    if conn is None:
+        return True
+    try:
+        for name in ("closed", "broken"):
+            value = getattr(conn, name, None)
+            if value is True:
+                return True
+    except Exception:
+        return True
+    return False
+
+
+class PostgresStore(BaseStore):
     ph = "%s"
     s = "audit."
     vs = "viewer."
     lock_sql = "SELECT pg_advisory_xact_lock(7361021)"
     ipcast = "::inet[]"
+    # First retry is soon (a blip); a long outage backs off so we do not hammer Postgres.
+    RECONNECT_BASE_SEC = 1.0
+    RECONNECT_MAX_SEC = 60.0
 
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, connect=None, monotonic=None):
         import psycopg  # python3-psycopg; deploy step installs it only with John's OK
         self._psycopg = psycopg
         self.dsn = dsn
-        self.conn = psycopg.connect(dsn, autocommit=False)
+        self._connector = connect
+        self._mono = monotonic or time.monotonic
         self._lock = threading.RLock()
         self._cond = threading.Condition()
         self._last_notified = 0
+        self._down = False
+        self._logged = False
+        self._failures = 0
+        self._next_try = 0.0
+        self.conn = None
+        self._open()  # a bad DSN at startup still crashes; systemd restarts the process
+
+    def _open(self) -> None:
+        old = self.conn
+        self.conn = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if self._connector is not None:
+            self.conn = self._connector()
+        else:
+            self.conn = self._psycopg.connect(self.dsn, autocommit=False)
+
+    def _close(self) -> None:
+        conn = self.conn
+        self.conn = None
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _log_lost(self, exc: BaseException) -> None:
+        if self._logged:
+            return
+        self._logged = True
+        # Type name only: driver text can include host details from the DSN.
+        log.error("postgres connection lost (%s); reconnecting", type(exc).__name__)
+
+    def _mark_down(self, exc: BaseException) -> None:
+        self._close()
+        self._log_lost(exc)
+        # A second report of the same outage (query + handler) must not step the delay twice.
+        if self._down and self._mono() < self._next_try:
+            return
+        self._failures += 1
+        self._down = True
+        self._next_try = self._mono() + backoff_delay(self._failures, self.RECONNECT_BASE_SEC, self.RECONNECT_MAX_SEC)
+
+    def _mark_up(self) -> None:
+        if self._logged:
+            log.info("postgres connection restored")
+        self._logged = False
+        self._down = False
+        self._failures = 0
+        self._next_try = 0.0
+
+    def retry_after(self) -> float:
+        with self._lock:
+            if not self._down:
+                return 0.0
+            return max(0.0, self._next_try - self._mono())
+
+    def _reconnect_locked(self, exc: BaseException | None) -> float:
+        """Caller holds self._lock. Returns seconds until the next attempt (0 if connected)."""
+        if exc is not None:
+            self._mark_down(exc)
+        if not _conn_unusable(self.conn):
+            return 0.0
+        if self._down and self._mono() < self._next_try:
+            return max(0.0, self._next_try - self._mono())
+        try:
+            self._open()
+        except Exception as err:
+            self._mark_down(err)
+            return max(0.0, self._next_try - self._mono())
+        self._mark_up()
+        return 0.0
+
+    def reconnect(self, exc: BaseException | None = None) -> float:
+        """Close a dead session and open a new one, with bounded exponential backoff.
+
+        Safe to call from a request handler. A failed attempt is not retried inside the
+        same call: the agent keeps the batch in its spool and PUTs it again. Ingest treats
+        an exact resend as a duplicate, so a commit that landed before the socket died is
+        not stored twice.
+        """
+        with self._lock:
+            return self._reconnect_locked(exc)
+
+    def _ensure(self) -> None:
+        if not _conn_unusable(self.conn):
+            return
+        delay = self._reconnect_locked(None)
+        if _conn_unusable(self.conn):
+            raise StoreUnavailable(delay if delay > 0 else self.retry_after())
+
+    def _rollback_quiet(self) -> None:
+        conn = self.conn
+        if _conn_unusable(conn):
+            return
+        try:
+            conn.rollback()
+        except Exception:
+            return
+
+    def _fail_if_disconnected(self, exc: Exception) -> None:
+        if is_connection_error(exc):
+            raise StoreUnavailable(self._reconnect_locked(exc)) from exc
 
     @contextmanager
     def read(self):
         with self._lock:
-            with self.conn.cursor() as cur:
-                try:
-                    yield cur
-                finally:
-                    self.conn.rollback()
+            self._ensure()
+            try:
+                with self.conn.cursor() as cur:
+                    try:
+                        yield cur
+                    finally:
+                        self._rollback_quiet()
+            except Exception as exc:
+                self._fail_if_disconnected(exc)
+                raise
 
     @contextmanager
     def write(self):
         with self._lock:
-            with self.conn.cursor() as cur:
-                try:
-                    yield cur
-                    self.conn.commit()
-                except BaseException:
-                    self.conn.rollback()
-                    raise
+            self._ensure()
+            try:
+                with self.conn.cursor() as cur:
+                    try:
+                        yield cur
+                        self.conn.commit()
+                    except BaseException:
+                        self._rollback_quiet()
+                        raise
+            except Exception as exc:
+                # Do not retry the statement. The commit may have landed; the caller resends
+                # and ingest drops exact duplicates.
+                self._fail_if_disconnected(exc)
+                raise
 
     def _ips(self, ips):
         return list(ips or [])
@@ -527,12 +693,21 @@ class PostgresStore(BaseStore):  # pragma: no cover - needs a live Postgres; see
         pass  # AFTER INSERT trigger issues pg_notify('audit_new', ingest_seq)
 
     def _listener(self) -> None:
-        """One LISTEN connection per process; fans out to every waiting SSE stream."""
-        import time as _t
+        """One LISTEN connection per process; fans out to every waiting SSE stream.
+
+        Separate from the query connection, so a drop here does not step the ingest backoff.
+        Loss and recovery are each logged once per outage.
+        """
+        failures = 0
+        logged = False
         while True:
             try:
                 conn = self._psycopg.connect(self.dsn, autocommit=True)
                 conn.execute("LISTEN audit_new")
+                if logged:
+                    log.info("postgres listen connection restored")
+                    logged = False
+                failures = 0
                 for n in conn.notifies():
                     try:
                         seq = int(n.payload)
@@ -541,8 +716,12 @@ class PostgresStore(BaseStore):  # pragma: no cover - needs a live Postgres; see
                     with self._cond:
                         self._last_notified = max(self._last_notified, seq)
                         self._cond.notify_all()
-            except Exception:
-                _t.sleep(5)
+            except Exception as exc:
+                failures += 1
+                if not logged:
+                    log.error("postgres listen connection lost (%s); reconnecting", type(exc).__name__)
+                    logged = True
+                time.sleep(backoff_delay(failures, self.RECONNECT_BASE_SEC, self.RECONNECT_MAX_SEC))
 
     def wait_for_new(self, after_seq: int, timeout: float) -> bool:
         with self._cond:

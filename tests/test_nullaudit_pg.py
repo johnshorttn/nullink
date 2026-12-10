@@ -89,5 +89,260 @@ class LivePostgresRoleTests(unittest.TestCase):  # pragma: no cover - needs a th
                 c.execute("DELETE FROM audit.events")
 
 
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+class _Cursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self.description = [("server_id",), ("display_name",), ("os_family",), ("agent_pubkey",),
+                            ("allowed_ips",), ("machine_id",)]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        self.conn.executes += 1
+        if self.conn.execute_error is not None:
+            raise self.conn.execute_error
+
+    def fetchall(self):
+        return list(self.conn.rows)
+
+    def fetchone(self):
+        rows = self.fetchall()
+        return rows[0] if rows else None
+
+
+class _Conn:
+    def __init__(self):
+        self.closed = False
+        self.broken = False
+        self.execute_error = None
+        self.commits = 0
+        self.executes = 0
+        self.rows = [("main-vps", "main-vps", "linux", b"\x11" * 32, ["127.0.0.1"], "mid")]
+
+    def cursor(self):
+        if self.closed:
+            import psycopg
+            raise psycopg.OperationalError("the connection is closed")
+        return _Cursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+
+class _Harness:
+    def __init__(self):
+        self.clock = _Clock()
+        self.conns = []
+        self.fail_remaining = 0
+
+    def connect(self):
+        if self.fail_remaining:
+            self.fail_remaining -= 1
+            import psycopg
+            raise psycopg.OperationalError("connection refused")
+        conn = _Conn()
+        self.conns.append(conn)
+        return conn
+
+    def store(self):
+        from nullaudit.collector.store import PostgresStore
+        return PostgresStore("postgresql://unused", connect=self.connect, monotonic=self.clock)
+
+
+try:
+    import psycopg as _psycopg
+except ImportError:
+    _psycopg = None
+
+
+@unittest.skipUnless(_psycopg, "psycopg not installed")
+class PostgresReconnectTests(unittest.TestCase):
+    def test_driver_errors_are_connection_failures_and_sqlite_is_not(self):
+        import sqlite3
+
+        import psycopg
+
+        from nullaudit.collector.store import backoff_delay, is_connection_error
+
+        self.assertTrue(is_connection_error(psycopg.OperationalError("the connection is closed")))
+        self.assertTrue(is_connection_error(psycopg.InterfaceError("the connection is closed")))
+        self.assertTrue(is_connection_error(psycopg.errors.AdminShutdown("terminating connection")))
+        self.assertFalse(is_connection_error(sqlite3.OperationalError("database is locked")))
+        self.assertEqual([backoff_delay(i, 1.0, 60.0) for i in range(1, 8)], [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0])
+
+    def test_closed_connection_reconnects_and_reads_again(self):
+        h = _Harness()
+        store = h.store()
+        store.conn.close()
+        self.assertEqual(store.get_server("main-vps")["server_id"], "main-vps")
+        self.assertEqual(len(h.conns), 2)
+        self.assertFalse(store.conn.closed)
+        store.conn.closed = False
+        store.conn.broken = True
+        self.assertEqual(store.get_server("main-vps")["server_id"], "main-vps")
+        self.assertEqual(len(h.conns), 3)
+
+    def test_backoff_logs_loss_once_and_recovery_once(self):
+        import psycopg
+
+        from nullaudit.collector.store import StoreUnavailable
+
+        h = _Harness()
+        store = h.store()
+        h.fail_remaining = 2
+        store.conn.close()
+        with self.assertLogs("nullaudit.store", level="INFO") as cm:
+            with self.assertRaises(StoreUnavailable) as first:
+                store.get_server("main-vps")
+            self.assertAlmostEqual(first.exception.retry_after, 1.0)
+            h.clock.now = 0.4
+            with self.assertRaises(StoreUnavailable):
+                store.get_server("main-vps")
+            self.assertEqual(h.fail_remaining, 1)
+            self.assertEqual(len(h.conns), 1)
+            h.clock.now = 1.0
+            with self.assertRaises(StoreUnavailable) as second:
+                store.get_server("main-vps")
+            self.assertAlmostEqual(second.exception.retry_after, 2.0)
+            self.assertEqual(h.fail_remaining, 0)
+            h.clock.now = 2.5
+            with self.assertRaises(StoreUnavailable):
+                store.get_server("main-vps")
+            self.assertEqual(len(h.conns), 1)
+            h.clock.now = 3.0
+            self.assertEqual(store.get_server("main-vps")["server_id"], "main-vps")
+        self.assertEqual(len(h.conns), 2)
+        lost = [m for m in cm.output if "connection lost" in m]
+        restored = [m for m in cm.output if "connection restored" in m]
+        self.assertEqual(lost, ["ERROR:nullaudit.store:postgres connection lost (OperationalError); reconnecting"])
+        self.assertEqual(restored, ["INFO:nullaudit.store:postgres connection restored"])
+        # A repeat report during the wait must not step the backoff again.
+        h2 = _Harness()
+        store2 = h2.store()
+        store2.conn.close()
+        h2.fail_remaining = 5
+        store2.reconnect(psycopg.OperationalError("the connection is closed"))
+        failures, nxt = store2._failures, store2._next_try
+        for _ in range(10):
+            store2.reconnect(psycopg.OperationalError("the connection is closed"))
+        self.assertEqual(store2._failures, failures)
+        self.assertEqual(store2._next_try, nxt)
+        self.assertEqual(h2.fail_remaining, 5)
+
+    def test_failed_write_is_not_retried_or_committed(self):
+        import psycopg
+
+        from nullaudit.collector.store import StoreUnavailable
+
+        h = _Harness()
+        store = h.store()
+        store.conn.execute_error = psycopg.OperationalError("the connection is closed")
+        with self.assertRaises(StoreUnavailable):
+            with store.write() as cur:
+                cur.execute("INSERT INTO audit.events VALUES (1)")
+        self.assertEqual(h.conns[0].commits, 0)
+        self.assertEqual(h.conns[0].executes, 1)
+        h.clock.now = 1.0
+        with store.write() as cur:
+            cur.execute("INSERT INTO audit.events VALUES (1)")
+        self.assertEqual(h.conns[1].commits, 1)
+        self.assertEqual(h.conns[1].executes, 1)
+
+    def test_startup_failure_still_raises(self):
+        import psycopg
+
+        from nullaudit.collector.store import PostgresStore
+
+        def connect():
+            raise psycopg.OperationalError("connection refused")
+
+        with self.assertRaises(psycopg.OperationalError):
+            PostgresStore("postgresql://unused", connect=connect)
+
+    def test_interface_error_on_read_is_unavailable(self):
+        import psycopg
+
+        from nullaudit.collector.store import StoreUnavailable
+
+        h = _Harness()
+        store = h.store()
+        store.conn.execute_error = psycopg.InterfaceError("the connection is closed")
+        with self.assertRaises(StoreUnavailable):
+            store.get_server("main-vps")
+        self.assertIsNone(store.conn)
+
+
+@unittest.skipUnless(_dsns(), "no throwaway Postgres configured (NULLAUDIT_TEST_PG_DSN_*) or psycopg missing")
+class LivePostgresReconnectTests(unittest.TestCase):
+    def test_closed_and_terminated_connection_resumes_without_duplicating(self):
+        import time
+
+        import psycopg
+
+        from nullaudit.agent.core import Agent
+        from nullaudit.agent.spool import Spool
+        from nullaudit.collector.ingest import Collector, LocalTransport
+        from nullaudit.collector.store import PostgresStore, StoreUnavailable
+        from nullaudit.keys import SigningKey
+
+        d = _dsns()
+        owner = PostgresStore(d["OWNER"])
+        ingest = None
+        agent = None
+        try:
+            key = SigningKey.generate()
+            sid = "pgtest-" + os.urandom(3).hex()
+            owner.register_server(sid, sid, "linux", key.public_bytes, [])
+            ingest = PostgresStore(d["INGEST"])
+            col = Collector(ingest)
+            agent = Agent({"server_id": sid}, key, spool=Spool(":memory:", sid, key), transport=LocalTransport(col, sid))
+            agent.submit({"action": "job.started", "actor_id": "forge"})
+            self.assertEqual(agent.ship_once()["shipped"], 1)
+            ingest.conn.close()
+            agent.submit({"action": "job.finished", "actor_id": "forge"})
+            self.assertEqual(agent.ship_once()["shipped"], 1)
+            with ingest.conn.cursor() as cur:
+                cur.execute("SELECT pg_backend_pid()")
+                pid = cur.fetchone()[0]
+            ingest.conn.rollback()
+            with psycopg.connect(d["INGEST"]) as c:
+                c.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            agent.submit({"action": "job.cancelled", "actor_id": "forge"})
+            with self.assertRaises(StoreUnavailable):
+                agent.ship_once()
+            self.assertEqual(agent.spool.depth(), 1)
+            time.sleep(ingest.retry_after() + 0.1)
+            self.assertEqual(agent.ship_once()["shipped"], 1)
+            self.assertEqual(agent.ship_once()["shipped"], 0)
+            with psycopg.connect(d["READER"]) as c:
+                n = c.execute("SELECT count(*) FROM audit.events WHERE server_id = %s", (sid,)).fetchone()[0]
+            self.assertEqual(n, 3)
+        finally:
+            if ingest is not None and ingest.conn is not None:
+                ingest.conn.close()
+            if owner.conn is not None:
+                owner.conn.close()
+            if agent is not None:
+                agent.spool.db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

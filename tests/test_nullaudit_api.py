@@ -348,6 +348,30 @@ class BotAccessTests(ApiBase):
         self.assertFalse(ReaderRegistry(os.path.join(d, "missing.json"), ["morc"]).is_allowed("morc"))
         self.assertFalse(Api(self.env.store).readers.is_allowed("morc"))  # default Api: nobody
 
+    def test_postgres_disconnect_returns_503(self):
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest("psycopg not installed")
+        from nullaudit.collector.store import StoreUnavailable
+
+        orig = self.api.store.servers_overview
+
+        def driver_down():
+            raise psycopg.OperationalError("the connection is closed")
+
+        def unavailable():
+            raise StoreUnavailable(2)
+
+        try:
+            self.api.store.servers_overview = driver_down
+            self.assertEqual(self.req("/api/v1/servers"), (503, {"error": "store_unavailable"}))
+            self.api.store.servers_overview = unavailable
+            self.assertEqual(self.req("/api/v1/servers"), (503, {"error": "store_unavailable"}))
+        finally:
+            self.api.store.servers_overview = orig
+        self.assertEqual(self.req("/api/v1/servers")[0], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

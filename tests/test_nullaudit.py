@@ -575,5 +575,272 @@ class CheckpointSinkTests(unittest.TestCase):
         self.assertIn("local", sinks)
 
 
+class CollectorReconnectTests(unittest.TestCase):
+    def test_silence_note_cleared_when_heartbeat_returns_server_to_ok(self):
+        env = Env()
+        try:
+            agent = env.agent("main-vps")
+            env.store.update_status("main-vps", last_heartbeat="2020-01-01T00:00:00.000000Z", state="ok")
+            self.assertEqual(env.collector.check_silence(900), ["main-vps"])
+            ov = {s["server_id"]: s for s in env.store.servers_overview()}
+            self.assertEqual(ov["main-vps"]["state"], "silent")
+            self.assertEqual(ov["main-vps"]["note"], "missed heartbeats")
+            agent.heartbeat()
+            agent.ship_once()
+            ov = {s["server_id"]: s for s in env.store.servers_overview()}
+            self.assertEqual(ov["main-vps"]["state"], "ok")
+            self.assertIsNone(ov["main-vps"]["note"])
+        finally:
+            env.close()
+
+    def test_loop_backs_off_and_does_not_log_every_pass(self):
+        import logging
+
+        from nullaudit.collector.service import LOOP_INTERVAL, run_collector_loop
+        from nullaudit.collector.store import StoreUnavailable
+
+        sleeps = []
+
+        class Agent:
+            def __init__(self):
+                self.n = 0
+
+            def ship_once(self):
+                self.n += 1
+                if self.n <= 3:
+                    raise StoreUnavailable(float(2 ** (self.n - 1)))
+                return {"shipped": 0}
+
+            def heartbeat(self):
+                raise AssertionError("heartbeat")
+
+        class Col:
+            def check_silence(self, sec):
+                return []
+
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        lg = logging.getLogger("nullaudit.collector")
+        lg.addHandler(handler)
+        try:
+            run_collector_loop(object(), Col(), Agent(), {}, None, [], sleep=sleeps.append,
+                               now=lambda: 0.0, iterations=4)
+        finally:
+            lg.removeHandler(handler)
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0, LOOP_INTERVAL])
+        self.assertFalse(any("collector loop" in r.getMessage() for r in records))
+
+    def test_loop_uses_reconnect_delay_for_a_driver_error(self):
+        import logging
+
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest("psycopg not installed")
+
+        from nullaudit.collector.service import run_collector_loop
+
+        calls = []
+
+        class Store:
+            def reconnect(self, exc=None):
+                calls.append(type(exc).__name__)
+                return 5.0
+
+        class Agent:
+            def ship_once(self):
+                raise psycopg.OperationalError("the connection is closed")
+
+            def heartbeat(self):
+                pass
+
+        class Col:
+            def check_silence(self, sec):
+                return []
+
+        sleeps = []
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        lg = logging.getLogger("nullaudit.collector")
+        lg.addHandler(handler)
+        try:
+            run_collector_loop(Store(), Col(), Agent(), {}, None, [], sleep=sleeps.append,
+                               now=lambda: 0.0, iterations=5)
+        finally:
+            lg.removeHandler(handler)
+        self.assertEqual(sleeps, [5.0, 5.0, 5.0, 5.0, 5.0])
+        self.assertEqual(calls, ["OperationalError"] * 5)
+        self.assertFalse(any("collector loop" in r.getMessage() for r in records))
+
+    def test_http_503_then_retry_stores_once(self):
+        import http.client
+
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest("psycopg not installed")
+
+        from nullaudit.agent.core import HttpTransport
+        from nullaudit.collector.service import serve
+
+        env = Env()
+        srv = None
+        try:
+            agent = env.agent("main-vps")
+            agent.submit({"action": "job.started", "actor_id": "forge", "job_id": "J1", "result": "ok"})
+            agent.submit({"action": "job.finished", "actor_id": "forge", "job_id": "J1", "result": "ok"})
+            orig_get = env.store.get_server
+            orig_append = env.store.append
+            mode = {"get": "fail", "append": "fail"}
+            reconnects = []
+
+            def get_server(sid):
+                if mode["get"] == "fail":
+                    raise psycopg.OperationalError("the connection is closed")
+                return orig_get(sid)
+
+            def append(*args, **kwargs):
+                if mode["append"] == "fail":
+                    mode["append"] = "ok"
+                    raise psycopg.OperationalError("the connection is closed")
+                return orig_append(*args, **kwargs)
+
+            def reconnect(exc=None):
+                reconnects.append(None if exc is None else type(exc).__name__)
+                return 1.0
+
+            env.store.get_server = get_server
+            env.store.append = append
+            env.store.reconnect = reconnect
+            srv = serve(env.collector, "127.0.0.1", 0)
+            port = srv.server_address[1]
+
+            def once(method, path, body=None):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request(method, path, body=body)
+                r = c.getresponse()
+                data = json.loads(r.read())
+                c.close()
+                return r.status, data
+
+            self.assertEqual(once("GET", "/v1/servers/main-vps/state"), (503, {"error": "store_unavailable"}))
+            self.assertEqual(once("PUT", "/v1/servers/main-vps/batches/1", b"{}"), (503, {"error": "store_unavailable"}))
+            self.assertEqual(reconnects, ["OperationalError", "OperationalError"])
+            self.assertEqual(agent.spool.depth(), 2)
+            mode["get"] = "ok"
+            agent.transport = HttpTransport(f"http://127.0.0.1:{port}", "main-vps", agent.key)
+            with self.assertRaises(TransportError) as cm:
+                agent.ship_once()
+            self.assertEqual(cm.exception.status, 503)
+            self.assertEqual(cm.exception.body, {"error": "store_unavailable"})
+            self.assertEqual(agent.spool.depth(), 2)
+            self.assertEqual(env.store.central_head()[0], 0)
+            self.assertEqual(agent.ship_once()["shipped"], 2)
+            self.assertEqual(agent.ship_once()["shipped"], 0)
+            self.assertEqual(env.store.central_head()[0], 2)
+            self.assertTrue(verify_store(env.store)["ok"])
+        finally:
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+            env.close()
+
+    def test_sqlite_locked_is_not_reported_as_store_unavailable(self):
+        import http.client
+
+        from nullaudit.collector.service import serve
+
+        env = Env()
+        srv = None
+        try:
+            env.agent("main-vps")
+
+            def get_server(sid):
+                raise sqlite3.OperationalError("database is locked")
+
+            env.store.get_server = get_server
+            srv = serve(env.collector, "127.0.0.1", 0)
+            c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+            try:
+                c.request("GET", "/v1/servers/main-vps/state")
+                r = c.getresponse()
+                self.assertNotEqual(r.status, 503)
+                r.read()
+            except (http.client.RemoteDisconnected, ConnectionResetError, ConnectionAbortedError):
+                pass
+            finally:
+                c.close()
+        finally:
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+            env.close()
+
+
+class AgentJournalTests(unittest.TestCase):
+    def test_ship_and_source_failures_are_rate_limited(self):
+        env = Env()
+        try:
+            agent = env.agent("main-vps")
+
+            class Flaky:
+                def __init__(self):
+                    self.n = 0
+
+                def state(self):
+                    self.n += 1
+                    if self.n in (1, 3):
+                        raise TransportError(503, {"error": "store_unavailable"})
+                    return {"expected_next_seq": 1}
+
+                def put_batch(self, first_seq, entries):
+                    raise AssertionError("nothing is pending")
+
+            class Broken:
+                name = "interserver.broker"
+
+                def poll(self):
+                    raise PermissionError(13, "Permission denied")
+
+            class Other:
+                name = "journald"
+
+                def __init__(self):
+                    self.n = 0
+
+                def poll(self):
+                    self.n += 1
+                    return []
+
+            other = Other()
+            agent.transport = Flaky()
+            waits = []
+
+            def wait(timeout=None):
+                waits.append(timeout)
+                if len(waits) >= 4:
+                    agent._stop.set()
+
+            agent._stop.wait = wait
+            with self.assertLogs("nullaudit.agent", level="INFO") as cm:
+                agent.run_forever([Broken(), other], ship_interval=2.0, heartbeat_sec=10 ** 12)
+            ship = [m for m in cm.output if "ship failed:" in m]
+            src = [m for m in cm.output if "interserver.broker" in m]
+            recovered = [m for m in cm.output if "ship recovered" in m]
+            self.assertEqual(ship, [
+                "WARNING:nullaudit.agent:ship failed: HTTP 503",
+                "WARNING:nullaudit.agent:ship failed: HTTP 503",
+            ])
+            self.assertEqual(src, ["WARNING:nullaudit.agent:source interserver.broker failed: PermissionError"])
+            self.assertEqual(recovered, ["INFO:nullaudit.agent:ship recovered", "INFO:nullaudit.agent:ship recovered"])
+            self.assertEqual(other.n, 4)
+            self.assertEqual(agent.last_error, None)
+            self.assertGreaterEqual(waits[0], 4.0)
+        finally:
+            env.close()
+
+
 if __name__ == "__main__":
     unittest.main()

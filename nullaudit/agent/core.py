@@ -19,6 +19,10 @@ from nullaudit.keys import SigningKey
 from nullaudit.redact import Redactor
 
 log = logging.getLogger("nullaudit.agent")
+# A failed ship used to set last_error and stay silent. Warn, but not on every retry.
+_SHIP_WARN_SEC = 60.0
+# A broken source (for example a directory the agent cannot traverse) is polled every cycle.
+_SOURCE_WARN_SEC = 600.0
 
 
 class TransportError(Exception):
@@ -90,6 +94,22 @@ class Agent:
         self._stop = threading.Event()
         self.state = "ok"
         self.last_error: str | None = None
+        self._now = time.monotonic
+        self._warn_at: dict[str, float] = {}
+        self._ship_down = False
+
+    def _warn_limited(self, key: str, interval: float, message: str, *args) -> None:
+        now = self._now()
+        prev = self._warn_at.get(key)
+        if prev is not None and now - prev < interval:
+            return
+        self._warn_at[key] = now
+        log.warning(message, *args)
+
+    def _ship_error(self, exc: BaseException) -> str:
+        if isinstance(exc, TransportError):
+            return f"HTTP {exc.status}"
+        return type(exc).__name__
 
     def host(self) -> dict:
         return host_envelope(self.cfg)
@@ -170,19 +190,29 @@ class Agent:
         backoff = ship_interval
         while not self._stop.is_set():
             for src in sources:
+                name = getattr(src, "name", src)
                 try:
                     for ev in src.poll():
                         self.submit(ev)
                 except Exception as exc:  # a broken source must never stop the others
-                    log.warning("source %s failed: %s", getattr(src, "name", src), type(exc).__name__)
+                    self._warn_limited(f"source:{name}", _SOURCE_WARN_SEC,
+                                       "source %s failed: %s", name, type(exc).__name__)
             if time.time() - last_hb >= heartbeat_sec:
                 self.heartbeat()
                 last_hb = time.time()
             try:
                 self.ship_once()
+                if self._ship_down:
+                    log.info("ship recovered")
+                    self._ship_down = False
+                    self.last_error = None
+                    self._warn_at.pop("ship", None)
                 backoff = ship_interval
             except Exception as exc:
-                self.last_error = type(exc).__name__
+                detail = self._ship_error(exc)
+                self.last_error = detail
+                self._ship_down = True
+                self._warn_limited("ship", _SHIP_WARN_SEC, "ship failed: %s", detail)
                 backoff = min(backoff * 2, 300.0)
             self.spool.prune_acked()
             self._stop.wait(backoff + random.uniform(0, 0.5))
