@@ -15,10 +15,14 @@ import json
 import logging
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from nullaudit.collector.ingest import Collector, IngestError
+from nullaudit.collector.store import StoreUnavailable, is_connection_error
+
+LOOP_INTERVAL = 2.0
 
 MAX_BODY = 8 * 1024 * 1024
 log = logging.getLogger("nullaudit.collector")
@@ -53,6 +57,10 @@ def make_handler(collector: Collector):
                 return self._json(200, collector.state(m.group(1)))
             except IngestError as e:
                 return self._json(e.status, e.body)
+            except Exception as exc:
+                if _db_down(exc):
+                    return self._unavailable(exc)
+                raise
 
         def do_PUT(self):
             m = _BATCH.match(self.path)
@@ -78,9 +86,26 @@ def make_handler(collector: Collector):
             except (ValueError, OSError):
                 return self._json(400, {"error": "bad_body"})
             except Exception as exc:  # never leak internals
+                if _db_down(exc):
+                    return self._unavailable(exc)
                 log.error("ingest failed: %s", type(exc).__name__)
                 return self._json(500, {"error": "internal"})
+
+        def _unavailable(self, exc: BaseException):
+            """Reconnect with backoff (no-op while waiting) and answer 503 instead of dropping the socket."""
+            reconnect = getattr(collector.store, "reconnect", None)
+            if reconnect is not None:
+                try:
+                    # StoreUnavailable means read()/write() already recorded this outage.
+                    reconnect(None if isinstance(exc, StoreUnavailable) else exc)
+                except Exception:
+                    pass
+            return self._json(503, {"error": "store_unavailable"})
     return H
+
+
+def _db_down(exc: BaseException) -> bool:
+    return isinstance(exc, StoreUnavailable) or is_connection_error(exc)
 
 
 def serve(collector: Collector, host: str, port: int) -> ThreadingHTTPServer:
@@ -115,9 +140,61 @@ def build_from_config(cfg: dict):
     return store, collector, agent
 
 
+def run_collector_loop(store, collector, agent, cfg, cp_key, sinks, *, sleep=None, now=None, iterations=None) -> None:
+    """One ship / silence / heartbeat / checkpoint pass, repeated.
+
+    A dead Postgres connection is logged once by the store. This loop sleeps the backoff
+    instead of writing the same error every two seconds, then resumes when the session is back.
+    """
+    from nullaudit.collector import checkpoint as cpm
+
+    sleep = sleep or time.sleep
+    now = now or time.time
+    last_cp = last_hb = 0.0
+    done = 0
+    cp_cfg = cfg.get("checkpoint") or {}
+    while iterations is None or done < iterations:
+        done += 1
+        delay = LOOP_INTERVAL
+        try:
+            agent.ship_once()
+            collector.check_silence(int(cfg.get("silence_sec", 900)))
+            if now() - last_hb > 300:
+                agent.heartbeat()
+                last_hb = now()
+            if cp_key and now() - last_cp > int(cp_cfg.get("interval_sec", 900)):
+                last_cp = now()
+                cp = cpm.make_checkpoint(store, cp_key, cp_cfg.get("key_id", "checkpoint-1"))
+                if cp:
+                    res = cpm.publish(store, cp, sinks, on_error=lambda w, err: agent.submit({
+                        "action": "integrity.witness_failed", "actor_id": "system:collector",
+                        "actor_kind": "system", "identity_source": "agent", "result": "failed",
+                        "category": "audit_meta", "target": w, "summary": f"Checkpoint copy to {w} failed.",
+                        "details": {"err": err}}))
+                    agent.submit({"action": "integrity.checkpoint", "actor_id": "system:collector",
+                                  "actor_kind": "system", "identity_source": "agent", "result": "ok",
+                                  "category": "audit_meta",
+                                  "summary": f"Signed checkpoint at central seq {cp['central_seq']}.",
+                                  "details": {"checkpoint": cp["central_hash"], "witness": res,
+                                              "server_heads": cp["server_heads"]}})
+        except StoreUnavailable as exc:
+            delay = max(float(exc.retry_after), 1.0)
+        except Exception as exc:
+            if _db_down(exc):
+                delay = 1.0
+                reconnect = getattr(store, "reconnect", None)
+                if reconnect is not None:
+                    try:
+                        delay = max(float(reconnect(exc)), 1.0)
+                    except Exception:
+                        delay = 1.0
+            else:
+                log.error("collector loop: %s", type(exc).__name__)
+        sleep(delay)
+
+
 def main(argv=None) -> None:  # pragma: no cover - process wiring
     import hashlib
-    import time
 
     from nullaudit.collector import checkpoint as cpm
     from nullaudit.keys import SigningKey
@@ -139,32 +216,7 @@ def main(argv=None) -> None:  # pragma: no cover - process wiring
     cp_cfg = cfg.get("checkpoint") or {}
     cp_key = SigningKey.load(cp_cfg["key_file"]) if cp_cfg.get("key_file") else None
     sinks = cpm.build_sinks(cp_cfg.get("sinks") or [{"type": "local", "path": "/var/lib/nullaudit/checkpoints"}])
-    last_cp = last_hb = 0.0
-    while True:
-        try:
-            agent.ship_once()
-            collector.check_silence(int(cfg.get("silence_sec", 900)))
-            if time.time() - last_hb > 300:
-                agent.heartbeat()
-                last_hb = time.time()
-            if cp_key and time.time() - last_cp > int(cp_cfg.get("interval_sec", 900)):
-                last_cp = time.time()
-                cp = cpm.make_checkpoint(store, cp_key, cp_cfg.get("key_id", "checkpoint-1"))
-                if cp:
-                    res = cpm.publish(store, cp, sinks, on_error=lambda w, err: agent.submit({
-                        "action": "integrity.witness_failed", "actor_id": "system:collector",
-                        "actor_kind": "system", "identity_source": "agent", "result": "failed",
-                        "category": "audit_meta", "target": w, "summary": f"Checkpoint copy to {w} failed.",
-                        "details": {"err": err}}))
-                    agent.submit({"action": "integrity.checkpoint", "actor_id": "system:collector",
-                                  "actor_kind": "system", "identity_source": "agent", "result": "ok",
-                                  "category": "audit_meta",
-                                  "summary": f"Signed checkpoint at central seq {cp['central_seq']}.",
-                                  "details": {"checkpoint": cp["central_hash"], "witness": res,
-                                              "server_heads": cp["server_heads"]}})
-        except Exception as exc:
-            log.error("collector loop: %s", type(exc).__name__)
-        time.sleep(2)
+    run_collector_loop(store, collector, agent, cfg, cp_key, sinks)
 
 
 if __name__ == "__main__":  # pragma: no cover

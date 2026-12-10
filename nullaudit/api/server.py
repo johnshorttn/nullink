@@ -47,7 +47,7 @@ from nullaudit import chain
 from nullaudit.api.cards import card, et_day_range, integrity_of, public_canonical, restricted_of
 from nullaudit.api.fullaccess import DEFAULT_MINUTES, FullAccessRegistry
 from nullaudit.api.readers import NAME_RE as BOT_RE, ReaderRegistry
-from nullaudit.collector.store import TAG_RE
+from nullaudit.collector.store import TAG_RE, StoreUnavailable, is_connection_error
 from nullaudit.redact import Redactor
 
 log = logging.getLogger("nullaudit.api")
@@ -380,6 +380,18 @@ def make_handler(api: Api):
         def log_message(self, fmt, *args):
             pass
 
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except Exception as exc:
+                # read()/write() reconnect. This only keeps the HTTP socket open with a 503.
+                if not (isinstance(exc, StoreUnavailable) or is_connection_error(exc)):
+                    raise
+                try:
+                    self._json(503, {"error": "store_unavailable"})
+                except Exception:
+                    self.close_connection = True
+
         def _send(self, status: int, body: bytes, ctype: str, extra=()):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
@@ -545,6 +557,10 @@ def make_handler(api: Api):
                     api.store.wait_for_new(last, min(api.keepalive_sec, 5.0))
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+            except Exception as exc:
+                if isinstance(exc, StoreUnavailable) or is_connection_error(exc):
+                    return
+                raise
 
         def _tag_common(self):
             who = self._who()
