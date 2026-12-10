@@ -1,0 +1,26 @@
+{
+  "_comment": "Example only. Nothing reads this until John approves the deploy. Secrets live in separate 0600 files loaded via systemd LoadCredential=, never here.",
+  "listen": "100.93.224.4:8790",
+  "store": {"type": "postgres", "dsn_file": "/run/credentials/nullaudit-collector.service/ingest-dsn"},
+  "roles_file": "/etc/nullaudit/roles.json",
+  "internal": {"server_id": "collector", "key_file": "/var/lib/nullaudit/collector.key",
+               "spool_path": "/var/lib/nullaudit/collector-spool.sqlite3"},
+  "host": {"hostname": "vps3612500.trouble-free.net", "tailscale_ip": "100.93.224.4", "public_ip": "216.158.238.236",
+           "provider": "InterServer", "provider_vm_id": "vps3612500", "role_tags": ["collector", "main-vps"]},
+  "silence_sec": 900,
+  "checkpoint": {
+    "key_file": "/run/credentials/nullaudit-collector.service/checkpoint-key",
+    "key_id": "nullaudit-checkpoint-1",
+    "interval_sec": 900,
+    "sinks": [
+      {"type": "local", "path": "/var/lib/nullaudit/checkpoints"},
+      {"type": "ssh", "witness_id": "nullwin1", "host": "100.113.198.24", "port": 22, "user": "nullaudit-witness",
+       "remote_dir": "C:/ProgramData/nullaudit-witness", "identity_file": "/run/credentials/nullaudit-collector.service/witness-ssh-key",
+       "known_hosts": "/etc/nullaudit/nullwin1_known_hosts", "enabled": false},
+      {"type": "git", "witness_id": "github:johnshorttn/nullaudit-anchors", "workdir": "/var/lib/nullaudit/anchors",
+       "remote": "origin", "branch": "main",
+       "ssh_command": "ssh -i /run/credentials/nullaudit-collector.service/anchors-deploy-key -o IdentitiesOnly=yes",
+       "enabled": false}
+    ]
+  }
+}

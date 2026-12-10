@@ -1,0 +1,19 @@
+:root{--bg:#0f1115;--card:#171a21;--fg:#e8e8ea;--mut:#9aa0aa;--acc:#7aa2ff;--bad:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;padding:12px;max-width:900px;margin:auto}
+header{display:flex;align-items:center;gap:10px}h1{font-size:20px;margin:6px 0}
+.pill{font-size:12px;border:1px solid var(--mut);border-radius:99px;padding:2px 8px;color:var(--mut)}.pill.on{color:#5fd38d;border-color:#5fd38d}
+input,select,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #333;background:#0b0d11;color:var(--fg);min-height:44px}
+#q{width:100%}.grid{display:grid;grid-template-columns:1fr;gap:8px;margin:8px 0}label{display:flex;flex-direction:column;font-size:14px;color:var(--mut)}
+button{background:var(--acc);color:#000;border:0;margin:8px 0;width:100%}
+.card{background:var(--card);border-radius:12px;padding:12px;margin:10px 0}
+.sum{font-weight:600}.sec{margin-top:6px}.sec b{color:var(--mut);font-weight:500;display:inline-block;min-width:80px}
+.tags{display:flex;gap:6px;margin:6px 0}.tag{background:#222836;border-radius:99px;padding:4px 10px;font-size:13px;white-space:nowrap;cursor:pointer;min-height:32px;border:0;color:var(--fg)}
+.flag{color:var(--bad)}
+/* John's preference: anything that scrolls sideways has a visible, grabbable horizontal scrollbar */
+.hscroll,pre{overflow-x:scroll;scrollbar-width:auto;scrollbar-color:#7aa2ff #222}
+.hscroll::-webkit-scrollbar,pre::-webkit-scrollbar{height:14px;display:block}
+.hscroll::-webkit-scrollbar-thumb,pre::-webkit-scrollbar-thumb{background:#7aa2ff;border-radius:7px}
+.hscroll::-webkit-scrollbar-track,pre::-webkit-scrollbar-track{background:#222}
+pre{background:#0b0d11;padding:8px;border-radius:8px;font-size:13px;white-space:pre}
+.note{color:var(--mut);font-size:12px}
+@media(min-width:700px){.grid{grid-template-columns:1fr 1fr}}

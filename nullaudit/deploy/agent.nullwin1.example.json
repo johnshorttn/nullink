@@ -1,0 +1,15 @@
+{
+  "_comment": "Example only. Agent on nullwin1 (Windows Server 2025), runs as a dedicated local service account in Event Log Readers (not Administrator).",
+  "server_id": "nullwin1",
+  "key_file": "C:/ProgramData/nullaudit-agent/agent.key",
+  "spool_path": "C:/ProgramData/nullaudit-agent/spool.sqlite3",
+  "collector_url": "http://100.93.224.4:8790",
+  "roles_file": "C:/ProgramData/nullaudit-agent/roles.json",
+  "hostname": "WIN-VI96OVQI4I6", "tailscale_ip": "100.113.198.24", "public_ip": "162.35.98.107",
+  "provider": "InterServer", "provider_vm_id": "vps3886768", "os": "Windows Server 2025 Standard", "os_version": "10.0.26100",
+  "role_tags": ["nullwin1", "council-runner"],
+  "sources": [
+    {"type": "winevt"},
+    {"type": "jsonl", "name": "win.workspace_launcher", "path": "C:/WorkspaceLauncher/audit-log.jsonl", "adapter": "win.workspace_launcher", "enabled": false}
+  ]
+}

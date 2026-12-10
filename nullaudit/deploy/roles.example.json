@@ -1,0 +1,18 @@
+{
+  "_comment": "John is the administrator; every bot is an editor. token ids are A2A token ids (never the token itself); uids are OS uids.",
+  "actors": {
+    "john":  {"kind": "admin",  "role": "administrator"},
+    "morc":  {"kind": "editor", "role": "editor"},
+    "jinx":  {"kind": "editor", "role": "editor"},
+    "forge": {"kind": "editor", "role": "editor"},
+    "anvil": {"kind": "editor", "role": "editor"},
+    "spark": {"kind": "editor", "role": "editor"},
+    "codex": {"kind": "editor", "role": "editor"},
+    "claude": {"kind": "editor", "role": "editor"},
+    "gemini": {"kind": "editor", "role": "editor"},
+    "cursor": {"kind": "editor", "role": "editor"},
+    "relay": {"kind": "relay",  "role": "relay"}
+  },
+  "tokens": {},
+  "uids": {}
+}

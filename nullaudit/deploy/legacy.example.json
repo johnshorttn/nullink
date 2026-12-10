@@ -1,0 +1,28 @@
+{
+  "_comment": "Example only. One-time read-only import of today's trails (RA-2 inventory). Runs as nullaudit-collector after read-only ACLs are granted (needs John's OK).",
+  "server_id": "main-vps",
+  "store": {"type": "postgres", "dsn_file": "/run/credentials/nullaudit-legacy.service/ingest-dsn"},
+  "host": {"server_id": "main-vps", "hostname": "vps3612500.trouble-free.net", "tailscale_ip": "100.93.224.4", "public_ip": "216.158.238.236"},
+  "sources": [
+    {"id": "main-vps:a2a_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/a2a_audit.jsonl", "adapter": "nullink.a2a"},
+    {"id": "main-vps:ai_rooms_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/ai_rooms_audit.jsonl", "adapter": "nullink.ai_rooms"},
+    {"id": "main-vps:github_drive_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/github_drive_audit.jsonl", "adapter": "nullink.github_drive"},
+    {"id": "main-vps:guest_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/guest_audit.jsonl", "adapter": "nullink.guest"},
+    {"id": "main-vps:server_drive_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/server_drive_audit.jsonl", "adapter": "nullink.server_drive"},
+    {"id": "main-vps:share_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/share_audit.jsonl", "adapter": "nullink.share"},
+    {"id": "main-vps:ssh_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/ssh_audit.jsonl", "adapter": "nullink.ssh"},
+    {"id": "main-vps:vault_audit.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/vault_audit.jsonl", "adapter": "nullink.vault"},
+    {"id": "main-vps:nullvault/actions.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/nullvault/actions.jsonl", "adapter": "nullvault.actions"},
+    {"id": "main-vps:nullvault/approvals.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/nullvault/approvals.jsonl", "adapter": "nullvault.approvals"},
+    {"id": "main-vps:messages.jsonl", "kind": "jsonl", "path": "/opt/nullink/data/messages.jsonl", "adapter": "council.messages"},
+    {"id": "main-vps:master/jobs.sqlite3#audit", "kind": "sqlite", "path": "/var/lib/nullink-master/jobs.sqlite3", "table": "audit", "adapter": "master.jobs"},
+    {"id": "main-vps:mcpgw/approval.db#audit", "kind": "sqlite", "path": "/var/lib/mcp-gateway/approval/approval.db", "table": "audit", "id_col": "seq", "adapter": "mcpgw.approvals"},
+    {"id": "main-vps:mcpgw/upstreams-audit.jsonl", "kind": "jsonl", "path": "/var/lib/mcp-gateway/upstreams-audit.jsonl", "adapter": "mcpgw.upstreams"},
+    {"id": "main-vps:mcpgw/upstreams/audit.jsonl", "kind": "jsonl", "path": "/var/lib/mcp-gateway/upstreams/audit.jsonl", "adapter": "mcpgw.upstreams"},
+    {"id": "main-vps:interserver/audit.jsonl", "kind": "jsonl", "path": "/var/lib/nullink-interserver/audit.jsonl", "adapter": "interserver.broker"},
+    {"id": "main-vps:recovery/state.sqlite3#audit", "kind": "sqlite", "path": "/var/lib/nullink-recovery/state.sqlite3", "table": "audit", "adapter": "recovery.broker"},
+    {"id": "main-vps:nvoob/audit.jsonl", "kind": "jsonl", "path": "/var/lib/nvoob/state/audit.jsonl", "adapter": "nvoob"},
+    {"id": "main-vps:nulldo.log", "kind": "jsonl", "path": "/var/log/nulldo.log", "adapter": "nulldo"},
+    {"id": "main-vps:council/audit.jsonl", "kind": "jsonl", "path": "/var/lib/nullink-council/audit.jsonl", "adapter": "council.relay"}
+  ]
+}

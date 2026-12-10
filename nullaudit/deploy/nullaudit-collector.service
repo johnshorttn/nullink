@@ -1,0 +1,24 @@
+# NOT INSTALLED. Template for John's approval (docs/NULLAUDIT.md, deploy step 5).
+[Unit]
+Description=NullAudit collector (verifies and writes audit entries; INSERT-only DB role)
+After=network-online.target postgresql.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=nullaudit-collector
+Group=nullaudit-collector
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -m nullaudit.collector.service --config /etc/nullaudit/collector.json
+LoadCredential=ingest-dsn:/etc/nullaudit/secrets/ingest-dsn
+LoadCredential=checkpoint-key:/etc/nullaudit/secrets/checkpoint.key
+StateDirectory=nullaudit
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/nullaudit
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

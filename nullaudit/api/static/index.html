@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NullAudit</title><link rel="stylesheet" href="app.css"></head>
+<body>
+<header><h1>NullAudit</h1><span id="live" class="pill">offline</span></header>
+<form id="f">
+  <input id="q" type="search" placeholder="Search everything (words, job ids, paths)" aria-label="Search">
+  <details><summary>Filters</summary>
+    <div class="grid">
+      <label>Who <input name="actor" placeholder="jinx, morc, john"></label>
+      <label>Server <input name="server" placeholder="main-vps, nullwin1"></label>
+      <label>Action starts with <input name="action_prefix" placeholder="job., vault., ssh."></label>
+      <label>Result <select name="result"><option value="">any</option><option>ok</option><option>failed</option><option>denied</option><option>pending</option></select></label>
+      <label>Job <input name="job_id"></label>
+      <label>Day (ET) <input name="day" type="date"></label>
+      <label><input name="destructive" type="checkbox" value="1"> Destructive only</label>
+    </div>
+  </details>
+  <div id="chips" class="hscroll" aria-label="Active tags"></div>
+  <button type="submit">Search</button>
+</form>
+<main id="list"></main>
+<button id="more" hidden>Load more</button>
+<p class="note">Read-only. Not deployed: optional viewer shipped with the audit API (docs/NULLAUDIT.md).</p>
+<script src="app.js"></script>
+</body></html>

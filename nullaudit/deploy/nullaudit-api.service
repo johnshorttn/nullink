@@ -1,0 +1,22 @@
+# NOT INSTALLED. Template for John's approval. Read-only API on 127.0.0.1:8791.
+[Unit]
+Description=NullAudit read API (SELECT-only DB role)
+After=postgresql.service
+
+[Service]
+User=nullaudit-ro
+Group=nullaudit-ro
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -m nullaudit.api.server --config /etc/nullaudit/api.json
+LoadCredential=reader-dsn:/etc/nullaudit/secrets/reader-dsn
+LoadCredential=viewer-dsn:/etc/nullaudit/secrets/viewer-dsn
+LoadCredential=gate-secret:/etc/nullaudit/secrets/gate-secret
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
