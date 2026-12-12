@@ -143,6 +143,8 @@ def make_handler(hub: Hub):
 
         def do_POST(self) -> None:
             path, _query = _split(self.path)
+            if path == "/api/v1/slack/reply":
+                return self._slack_reply()
             if not self._who():
                 return
             who = hub.identify(_header_map(self.headers))
@@ -178,6 +180,45 @@ def make_handler(hub: Hub):
                     self._json(200, result)
                 return
             self._json(404, {"error": "not_found"})
+
+        def _slack_reply(self) -> None:
+            """Loopback hook for the Slack events router. Signed; not the Nullink gate."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._json(400, {"error": "bad_request"})
+                return
+            if length < 0 or length > _MAX_BODY:
+                self._json(413, {"error": "too_large"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            from nullchat_hub.slack_api import read_hook_secret, verify_hook
+            secret = read_hook_secret(hub.settings.slack_hook_secret_file)
+            if not verify_hook(
+                secret,
+                self.headers.get("X-Nullchat-Slack-Timestamp") or "",
+                raw,
+                self.headers.get("X-Nullchat-Slack-Signature") or "",
+            ):
+                self._json(401, {"error": "bad_signature"})
+                return
+            try:
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._json(400, {"error": "bad_json"})
+                return
+            if not isinstance(data, dict):
+                self._json(400, {"error": "bad_json"})
+                return
+            result = self._guard(lambda: hub.ingest_slack_reply(
+                bot_id=str(data.get("bot_id") or ""),
+                channel=str(data.get("channel") or ""),
+                thread_ts=str(data.get("thread_ts") or ""),
+                ts=str(data.get("ts") or ""),
+                text=str(data.get("text") or ""),
+            ))
+            if result is not None:
+                self._json(200, result)
 
         def do_PATCH(self) -> None:
             path, _query = _split(self.path)

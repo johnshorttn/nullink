@@ -1,29 +1,17 @@
-"""Slack-agent adapter. Milestone 1 is the interface only.
+"""Slack-agent adapter.
 
-Milestone 2 will post the triggering @mention into a per-room Slack thread
-through the existing Nullink Slack router. The agent's reply comes back later
-as a signed Slack event, and the hub inserts it as that bot's message under
-the same turn guards and the same budget ledger.
-
-`send` does not open a socket and does not spend money. The turn runner treats
-`SlackNotReady` as a skip, not as a provider call.
+Grok Bot agents have no model API. The hub posts an @mention as that agent's
+Slack bot (chat.postMessage) into one thread per room. The agent's reply
+comes back later as a signed Slack event, forwarded by the existing events
+router to POST /api/v1/slack/reply. The post does not reserve budget.
 """
 from __future__ import annotations
 
-from nullchat_hub.adapters.base import SlackNotReady
 from nullchat_hub.context import TurnContext
 
 
 class SlackAgentAdapter:
-    """Slack-agent stub for milestone 1.
-
-    Milestone 2 will post the triggering @mention into a per-room Slack thread
-    through the existing Nullink Slack router. The agent's reply comes back
-    later as a signed Slack event, and the hub inserts it as that bot's
-    message under the same turn guards and the same budget ledger.
-
-    send() does not open a socket and does not spend money.
-    """
+    """Per-room Slack thread. The reply arrives later as a signed Slack event, not from send()."""
 
     kind = "slack"
 
@@ -31,15 +19,13 @@ class SlackAgentAdapter:
         self.bot_id = bot_id
 
     def payload(self, ctx: TurnContext) -> dict:
-        """The M2 handoff, documented here so the interface is stable. Not sent anywhere."""
         return {
             "adapter": "slack",
-            "milestone": 2,
             "bot_id": self.bot_id,
-            "delivery": "post @mention into the per-room Slack thread via the existing router",
-            "reply": "arrives later as a signed Slack event",
+            "delivery": "chat.postMessage into the per-room Slack thread",
+            "reply": "signed Slack event forwarded by the events router",
             "note": ctx.transcript[:200],
         }
 
     def send(self, ctx: TurnContext):
-        raise SlackNotReady(self.bot_id)
+        raise RuntimeError("slack replies arrive on /api/v1/slack/reply, not from send()")

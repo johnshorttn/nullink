@@ -23,13 +23,27 @@ roster, or the path named by `key_file_env` when that variable is set. The
 variable does not hold the key. Keys are never logged (`str` of a loaded key
 is `SecretValue(redacted)`).
 
-### Slack agents (milestone 2)
+### Slack agents (morc, opie, forge)
 
-`SlackAgentAdapter.send` raises `SlackNotReady`. Milestone 2 will post the
-triggering `@mention` into a per-room Slack thread through the existing
-Nullink Slack router. The reply arrives later as a signed Slack event and is
-inserted as that bot's message, under the same guards and the same ledger.
-Milestone 1 does not call Slack.
+These bots have no model API. The hub posts `chat.postMessage` as that agent's
+Slack bot into **one thread per room** (the first post opens the thread; later
+posts use its `thread_ts`). The text is `nullchat:v1` plus an `@mention` of
+that bot and **only the room lines since that agent last spoke**. The post
+does not reserve budget.
+
+The reply is a message in that same thread. John's Slack events router (not
+in this repo) already verifies Slack's signature, dedups, and enforces its
+2-hop guard. A small patch,
+[`deploy/slack-events-nullchat.patch`](deploy/slack-events-nullchat.patch),
+is the router change for a later approved deploy: it forwards the reply as a
+signed local `POST /api/v1/slack/reply`. The hub matches the thread to the
+room and the awaiting turn to the chain. A reply after the 30-minute chain
+limit is stored and does not start another chain. Each Slack agent is still
+capped at 3 turns per hour.
+
+Bot tokens are files named in config (`slack.tokens.*.token_file`). They are
+never logged. Draft app manifests for Opie and Forge are under
+`deploy/slack-manifests/`. They are not installed.
 
 ## Rooms and messages
 
@@ -134,6 +148,7 @@ without the secret are `401`. `GET /health` is the exception and returns only
 | GET | `/api/v1/rooms/{id}/cost` | Live room day + global month |
 | GET | `/api/v1/cost` | Global month |
 | POST | `/api/v1/reservations/{id}/reconcile` | Settle a hold after a crash |
+| POST | `/api/v1/slack/reply` | Signed router hook (not the Nullink gate). Loopback only |
 
 Message JSON: `id`, `room_id`, `speaker` (`john`, a bot id, or `system`),
 `speaker_kind` (`human`, `bot`, `system`), `text`, `created` (UTC),

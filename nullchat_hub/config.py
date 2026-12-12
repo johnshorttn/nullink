@@ -94,6 +94,14 @@ class Settings:
     human_name: str = "John"
     human_id: str = "john"
     timezone: str = "America/New_York"
+    slack_channel: str = ""
+    slack_api_base: str = "https://slack.com/api"
+    slack_hook_secret_file: str = ""
+    slack_tokens: dict = field(default_factory=dict)
+
+    def slack_user_id(self, bot_id: str) -> str:
+        item = self.slack_tokens.get(bot_id) or {}
+        return str(item.get("user_id") or "")
 
     def bot(self, bot_id: str) -> Bot | None:
         for item in self.bots:
@@ -221,6 +229,38 @@ def _prices(raw) -> dict[str, Price]:
     return prices
 
 
+def _slack_settings(data: dict) -> dict:
+    raw = data.get("slack") or {}
+    if not isinstance(raw, dict):
+        raise ValueError("slack must be an object")
+    _reject_secret_fields(raw, "slack")
+    tokens = {}
+    for bot_id, item in (raw.get("tokens") or {}).items():
+        bot_id = str(bot_id).strip()
+        if not NAME_RE.match(bot_id):
+            raise ValueError(f"bad slack bot id {bot_id!r}")
+        if not isinstance(item, dict):
+            raise ValueError(f"slack.tokens.{bot_id} must be an object")
+        _reject_secret_fields(item, f"slack.tokens.{bot_id}")
+        user_id = str(item.get("user_id") or "").strip()
+        if user_id and not re.fullmatch(r"[A-Z0-9]{1,32}", user_id):
+            raise ValueError(f"slack.tokens.{bot_id}.user_id must be a Slack user id")
+        tokens[bot_id] = {
+            "token_file": str(item.get("token_file") or "").strip(),
+            "token_file_env": str(item.get("token_file_env") or "").strip(),
+            "user_id": user_id,
+        }
+    api_base = str(raw.get("api_base") or "https://slack.com/api").strip().rstrip("/")
+    if api_base and not api_base.startswith("https://") and not api_base.startswith("http://127.0.0.1"):
+        raise ValueError("slack.api_base must be https or a loopback test server")
+    return {
+        "slack_channel": str(raw.get("channel") or "").strip(),
+        "slack_api_base": api_base or "https://slack.com/api",
+        "slack_hook_secret_file": str(raw.get("hook_secret_file") or "").strip(),
+        "slack_tokens": tokens,
+    }
+
+
 def from_dict(data: dict, *, base_dir: Path | None = None) -> Settings:
     if not isinstance(data, dict):
         raise ValueError("config must be an object")
@@ -305,6 +345,7 @@ def from_dict(data: dict, *, base_dir: Path | None = None) -> Settings:
         prices=_prices(data.get("prices")),
         human_name=str(data.get("human_name") or "John").strip() or "John",
         human_id=str(data.get("human_id") or "john").strip() or "john",
+        **_slack_settings(data),
     )
 
 

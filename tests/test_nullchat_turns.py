@@ -355,7 +355,7 @@ class TurnTests(unittest.TestCase):
         room = self._room(["morc", "claude"])
         hub.post_message(room["id"], {"text": "@Morc hello"})
         hub.pump_until_idle()
-        self.assertEqual(self._reasons()[0]["skip_reason"], "slack_pending_m2")
+        self.assertEqual(self._reasons()[0]["skip_reason"], "missing_slack_channel")
         self.assertEqual(hub.ledger.snapshot(month="2026-12")["month_charged_micros"], 0)
 
     def test_example_roster_and_guard_ceilings(self):

@@ -56,7 +56,7 @@ returns `{"ok": true}` and nothing else, for a local liveness check.
 6. Sign in as John and open `/nullchat/api/v1/rooms`.
 
 API bots with a missing key file are skipped (`missing_key`) and do not spend.
-Slack agents (`morc`, `opie`, `forge`) are a stub until milestone 2 and do not spend.
+Slack agents (`morc`, `opie`, `forge`) post into one Slack thread per room with their own bot token and do not spend. The events-router change that forwards their replies is `deploy/slack-events-nullchat.patch`. It is not applied by this deploy. See `deploy/SLACK-ROUTER.md`. Draft manifests for Opie and Forge are not installed.
 
 ## Rollback
 

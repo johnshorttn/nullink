@@ -18,6 +18,7 @@ from nullchat_hub.config import load
 from nullchat_hub.money import format_dollars
 from nullchat_hub.secrets import load_keys
 from nullchat_hub.server import serve_forever
+from nullchat_hub.slack_api import load_slack_tokens
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -27,7 +28,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def report(cfg, keys, gate_secret_present: bool) -> str:
+def report(cfg, keys, gate_secret_present: bool, slack_tokens=None) -> str:
     lines = [
         f"listen={cfg.listen_host}:{cfg.listen_port}",
         f"monthly_cap={format_dollars(cfg.monthly_cap_micros)}",
@@ -41,7 +42,7 @@ def report(cfg, keys, gate_secret_present: bool) -> str:
     ]
     for bot in cfg.bots:
         if bot.kind == "slack":
-            key = "stub"
+            key = "present" if slack_tokens is not None and slack_tokens.present(bot.id) else "missing"
             priced = "n/a"
         else:
             key = "present" if keys.present(bot.id) else "missing"
@@ -66,16 +67,18 @@ def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     cfg = load(args.config)
     keys = load_keys(cfg.bots)
+    slack_tokens = load_slack_tokens(cfg)
     secret = _gate_secret(cfg.gate_secret_file)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     logging.getLogger("nullchat").addFilter(keys.logging_filter())
+    logging.getLogger("nullchat").addFilter(slack_tokens.logging_filter())
     if args.check:
-        print(report(cfg, keys, bool(secret)))
+        print(report(cfg, keys, bool(secret), slack_tokens))
         return 0
     if not secret:
         raise SystemExit("gate secret file is missing or empty; refusing to listen")
     from nullchat_hub.hub import Hub
-    hub = Hub(cfg, keys, build_adapters(cfg, keys), autostart=True, gate_secret=secret)
+    hub = Hub(cfg, keys, build_adapters(cfg, keys), autostart=True, gate_secret=secret, slack_tokens=slack_tokens)
     try:
         serve_forever(hub, cfg.listen_host, cfg.listen_port)
     except KeyboardInterrupt:
