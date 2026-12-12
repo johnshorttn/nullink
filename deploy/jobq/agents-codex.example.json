@@ -1,0 +1,10 @@
+{
+ "socket": "/run/nullink-jobq/jobq.sock",
+ "master_socket": "/run/nullink-master/worker.sock",
+ "principals": {
+  "codex": {
+   "key": "$CREDENTIALS_DIRECTORY/codex-key",
+   "executor": "master"
+  }
+ }
+}

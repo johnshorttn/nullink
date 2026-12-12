@@ -1,0 +1,49 @@
+# Council seats' queue adapter (claude = NBiS backup worker, cursor = reviewer, gemini = spare). Holds only those
+# three keys. The seats live on nullwin1 (council-remote) and cannot reach /opt/nbis, so real NBiS jobs are not
+# acknowledged here (the queue fails over / escalates); built-in harmless test jobs are completed and reviewed.
+[Unit]
+Description=Nullink job queue adapter for council seats (Claude backup, Cursor reviewer, Gemini)
+After=nullink-jobq.socket
+
+[Service]
+Type=simple
+User=nullink-council
+Group=nullink-council
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -s /opt/nullink/scripts/nullink-jobq agents --config /etc/nullink-jobq/agents-council.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=claude-key:/etc/nullink-jobq/keys/claude.key
+LoadCredential=cursor-key:/etc/nullink-jobq/keys/cursor.key
+LoadCredential=gemini-key:/etc/nullink-jobq/keys/gemini.key
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

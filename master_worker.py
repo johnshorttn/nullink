@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Private, single-runner Codex job service. Standard library only, Linux."""
 import fcntl
+import hashlib
 import json
+import re
+import socket
+import struct
 import os
 from pathlib import Path
 import selectors
@@ -15,6 +19,21 @@ import uuid
 
 MAX_REQUEST = 262144
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'}
+OPEN = ('queued', 'held', 'running', 'cancelling')
+# Nullink job queue gate (2026-12-12, John approved going live): for gated projects (NBiS) the job queue
+# (nullink-jobq.service) fronts this worker. Mode file: direct | shadow | queue.
+#   direct  unchanged behaviour
+#   shadow  the queue records each job; this worker still runs it right away
+#   queue   the job is created 'held'; it runs only after the Codex adapter (this worker's own uid,
+#           holding Codex's queue lease) calls queue_release. If the queue cannot take the job, the
+#           job falls back to the direct path (never silently stuck).
+# Rollback: write 'direct' to the mode file (nullink-jobq-mode direct also releases held jobs).
+SAFE_TITLE = re.compile(r"^[A-Za-z0-9 .,:;()/#'_+-]{1,80}$")
+
+
+def _title(job_id, prompt):
+    first = ' '.join((prompt.strip().splitlines() or [''])[0].split())[:80]
+    return first if SAFE_TITLE.match(first or '') and not re.search(r'(?i)(key|token|secret|password|bearer)', first)         else 'NBiS job ' + job_id[:8]
 
 
 class Worker:
@@ -55,6 +74,32 @@ class Worker:
             raise ValueError('Project is not a directory')
         return str(path)
 
+    def gate_mode(self, project):
+        gate = self.config.get('queue_gate') or {}
+        if project not in gate.get('projects', []):
+            return 'direct'
+        try:
+            mode = Path(gate.get('mode_file', '/etc/nullink-jobq/nbis-mode')).read_text().strip()
+        except OSError:
+            return 'direct'
+        return mode if mode in ('shadow', 'queue') else 'direct'
+
+    def queue_call(self, obj, timeout=3.0):
+        path = (self.config.get('queue_gate') or {}).get('socket', '/run/nullink-jobq/jobq.sock')
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(path)
+                s.sendall((json.dumps(obj) + '\n').encode())
+                line = s.makefile('rb').readline(65536)
+            return json.loads(line or b'{}')
+        except (OSError, ValueError):
+            return {'ok': False, 'error': 'queue_unreachable'}
+
+    def notify_shadow(self, job, event, state=''):
+        if self.gate_mode(job['project']) == 'shadow':
+            self.queue_call({'op': 'master_event', 'master_job_id': job['id'], 'event': event, 'master_state': state}, 2.0)
+
     def audit(self, action, job=''):
         self.db.execute('INSERT INTO audit(at,action,job) VALUES(?,?,?)', (time.time(), action, job))
 
@@ -88,19 +133,50 @@ class Worker:
             if (existing['prompt'], existing['project'], existing['parent']) != (prompt, project, parent):
                 raise ValueError('request_key already used for a different task')
             return self.public(dict(existing))
-        if self.db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running','cancelling')").fetchone()[0] >= 20:
+        if self.db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','held','running','cancelling')").fetchone()[0] >= 20:
             raise ValueError('Job queue is full')
         job = uuid.uuid4().hex
         now = time.time()
+        state, mode = 'queued', self.gate_mode(project)
+        if mode != 'direct':
+            test = 'e2e' if key.startswith('jobq-test-e2e-') else ('simulate_limit' if key.startswith('jobq-test-limit-') else '')
+            r = self.queue_call({'op': 'intake', 'master_job_id': job, 'project': project, 'mode': mode,
+                                 'title': _title(job, prompt), 'prompt_hash': hashlib.sha256(prompt.encode()).hexdigest(),
+                                 'test_kind': test, 'via': 'master-gateway'})
+            if mode == 'queue':
+                if r.get('ok'):
+                    state = 'held'
+                else:
+                    self.audit('queue_intake_failed_direct', job)
         self.db.execute('INSERT INTO jobs(id,project,prompt,parent,state,created,updated,session,request_key) VALUES(?,?,?,?,?,?,?,?,?)',
-                        (job, project, prompt, parent, 'queued', now, now, session, key))
+                        (job, project, prompt, parent, state, now, now, session, key))
         self.audit('submit', job)
+        if state == 'held':
+            self.audit('queue_hold', job)
         self.db.commit()
         return self.public(self.get(job))
 
-    def call(self, name, args):
+    def call(self, name, args, peer_uid=None):
         if not isinstance(args, dict):
             raise ValueError('arguments must be an object')
+        if name in ('queue_release', 'queue_release_all'):
+            # Only this worker's own uid (the Codex queue adapter runs as nullink-codex) may release.
+            if peer_uid is None or peer_uid != os.getuid():
+                raise ValueError('queue_release is only for the queue adapter')
+            with self.lock:
+                if name == 'queue_release_all':
+                    rows = [r['id'] for r in self.db.execute("SELECT id FROM jobs WHERE state='held'")]
+                    for jid in rows:
+                        self.db.execute("UPDATE jobs SET state='queued', updated=? WHERE id=?", (time.time(), jid))
+                        self.audit('queue_release_all', jid)
+                    self.db.commit()
+                    return {'released': rows}
+                job = self.get(args['job_id'])
+                if job['state'] == 'held':
+                    self.db.execute("UPDATE jobs SET state='queued', updated=? WHERE id=?", (time.time(), job['id']))
+                    self.audit('queue_release', job['id'])
+                    self.db.commit()
+                return self.public(self.get(job['id']))
         with self.lock:
             if name == 'master_capabilities':
                 return {'version': '1.0', 'projects': list(self.config['projects']),
@@ -119,7 +195,7 @@ class Worker:
                 return [self.public(dict(r)) for r in self.db.execute('SELECT * FROM jobs ORDER BY created DESC LIMIT 50')]
             if name == 'agent_cancel_task':
                 job = self.get(args['job_id'])
-                state = 'cancelled' if job['state'] == 'queued' else 'cancelling'
+                state = 'cancelled' if job['state'] in ('queued', 'held') else 'cancelling'
                 if job['state'] not in TERMINAL:
                     self.db.execute('UPDATE jobs SET state=?, updated=? WHERE id=?', (state, time.time(), job['id']))
                     self.audit('cancel', job['id'])
@@ -188,6 +264,7 @@ class Worker:
             self.update(job['id'], state='running')
             self.audit('start', job['id'])
             self.db.commit()
+        self.notify_shadow(job, 'started')
         proc = None
         output = ''
         pending = b''
@@ -268,6 +345,7 @@ class Worker:
             self.update(job['id'], state=state, output=output, exit_code=proc.returncode if proc else None)
             self.audit(state, job['id'])
             self.db.commit()
+        self.notify_shadow(job, 'finished', state)
         return True
 
     def loop(self):
@@ -283,7 +361,12 @@ class Handler(socketserver.StreamRequestHandler):
             if len(raw) > MAX_REQUEST or not raw.endswith(b'\n'):
                 raise ValueError('Request too large or incomplete')
             request = json.loads(raw)
-            result = {'result': self.server.worker.call(request['name'], request.get('arguments', {}))}
+            try:
+                cred = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+                peer = struct.unpack('3i', cred)[1]
+            except OSError:
+                peer = None
+            result = {'result': self.server.worker.call(request['name'], request.get('arguments', {}), peer)}
         except Exception as exc:
             result = {'error': str(exc)}
         self.wfile.write(json.dumps(result).encode() + b'\n')
