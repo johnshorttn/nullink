@@ -235,20 +235,43 @@ read from the newest outbox row inside the append's `BEGIN IMMEDIATE` transactio
 refused and retried), never a genesis link. Genesis is used only for a spool that never held an
 entry.
 
-**Recovery (explicit, one-shot).** Spool rows and central rows are never edited. To let a *known*
-break through:
+**Recovery (explicit, one-shot, signed).** Spool rows and central rows are never edited. To let a
+*known* break through:
 
 1. As root: `python3 -m nullaudit.cli authorize-chain-break --server-id main-vps --seq 84547
    --expected-prev HEX --actual-prev HEX --entry-hash HEX --reason "..." --spool <agent spool>`.
-   `--spool` cross-checks the three hashes read-only. This writes one root-owned file under
-   `/etc/nullaudit/chain-breaks/` (O_EXCL, 60-minute expiry). By itself it changes nothing.
-2. The next time that exact break arrives, the collector records a chained
-   `integrity.chain_break` event in its own chain (server, seq, expected/actual prev, entry hash,
-   reason, auth_id, who), then accepts the entry. The authorization is single-use: an auth_id
-   that is already recorded is refused, a recorded break can't be re-described, and a different
-   seq or hash is refused.
-3. Postgres: `002_chain_break_ack.sql` replaces `audit.check_chain()`. A per-server link mismatch
-   is accepted only when that collector event already exists. No grants change: the ingest role
-   stays INSERT-only. Roll back with `002_chain_break_ack_rollback.sql`.
-4. `verify` lists the break under `acknowledged_breaks` ("chain ok (1 acknowledged break)"). It
-   honours breaks only from an intact collector chain. Any other break still fails as tampering.
+   `--spool` cross-checks the three hashes read-only. This does two things:
+   - writes one root-owned file under `/etc/nullaudit/chain-breaks/` (O_EXCL|O_NOFOLLOW, mode 0644,
+     at most 24 h, default 60 min). Every parent directory must be root-owned and not group- or
+     world-writable; the file is read with O_NOFOLLOW and checked with fstat on the same descriptor
+     (regular file, root, not writable by others, one link, <= 8 KB). issued/expiry/reason/auth_id
+     are validated; an auth_id found in more than one file, or already used, is refused.
+   - records the same authorization in `audit.chain_break_authorizations` (migration 003) as the
+     database owner (via `runuser -u postgres psql`, or `--owner-dsn-file`). If that fails, the file
+     is removed again. `record-chain-break-authority --file F` records an existing file (used once
+     to backfill the 84547 authorization).
+2. The next time that exact break arrives, the collector writes a chained `integrity.chain_break`
+   event in its own chain ("collector"), signed with the collector key, then accepts the entry.
+   Only the collector may emit that action: agents refuse it (`ReservedActionError`) and ingest
+   refuses it from any other server (400 `reserved_action`). Crash-safe: an ack already recorded is
+   reused, and an ack still queued in the collector spool is shipped, never duplicated. One ack per
+   break.
+3. Postgres (`003_chain_break_authority.sql`, replaces the 002 guard): an `integrity.chain_break`
+   row is accepted only from the collector chain and only if a matching authority row exists that
+   has not been acknowledged yet; a per-server link mismatch is accepted only if that authority row
+   and its collector ack exist. The authority table has no grants for any login role and is
+   append-only. No grants change: the ingest role stays INSERT-only. Roll back with
+   `003_chain_break_authority_rollback.sql` (restores the 002 function, keeps the table).
+   Limitation: Postgres can't check Ed25519, so after root records an authority row the ingest
+   role could still insert an ack with a bad signature. The collector and `verify` ignore it.
+4. `verify --collector-pubkey /etc/nullaudit/collector.pub` honours an ack only if the collector
+   chain is intact, the ack's signature verifies under that trusted key, and the ack was stored
+   before the entry (known ack_ingest_seq < entry ingest_seq). Such a break is reported as
+   "degraded but accounted for" ("chain ok, degraded but accounted for (1 acknowledged break)").
+   An ack whose entry isn't stored yet is listed as "acknowledged but not yet ingested". Without
+   the trusted key, acks are not honoured and verify fails (fail closed). Any other break still
+   fails as tampering.
+
+**Spool state decision.** An empty outbox with a non-empty `agent_state` head raises
+`SpoolStateError`: prune always keeps the newest row, so this only happens if rows were removed
+outside the agent.

@@ -136,6 +136,7 @@ def build_from_config(cfg: dict):
     agent = Agent({"server_id": icfg["server_id"], **(cfg.get("host") or {})}, ikey,
                   spool=Spool(icfg["spool_path"], icfg["server_id"], ikey),
                   transport=LocalTransport(collector, icfg["server_id"]), roles=roles)
+    agent.allow_reserved = True  # only the collector's own chain may write integrity.chain_break
     collector.internal = agent
     from nullaudit.collector.breaks import DEFAULT_AUTH_DIR
     collector.break_auth_dir = cfg.get("chain_break_auth_dir", DEFAULT_AUTH_DIR)

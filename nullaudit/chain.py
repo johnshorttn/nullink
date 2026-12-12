@@ -53,7 +53,7 @@ def verify_server_chain(server_id: str, rows: list[dict], start_prev: bytes | No
     acknowledged: {seq: break} from the collector's recorded integrity.chain_break events. A
     prev_hash mismatch is allowed only where a recorded break names exactly this seq, the
     expected prev (hash of seq-1), the actual prev and this entry's hash, and was recorded
-    before the entry was stored (when ingest_seq is known).
+    before the entry was stored (both ingest_seqs must be known; ack first).
     Returns {"ok": bool, "checked": n, "broken_at": seq|None, "reason": str|None,
     "acknowledged_breaks": [...]}."""
     prev = start_prev if start_prev is not None else server_genesis(server_id)
@@ -69,15 +69,16 @@ def verify_server_chain(server_id: str, rows: list[dict], start_prev: bytes | No
             ok = (b is not None and b["server_id"] == server_id and b["seq"] == seq
                   and b["expected_prev_hash"] == prev.hex() and b["actual_prev_hash"] == bytes(r["prev_hash"]).hex()
                   and b["entry_hash"] == h.hex() and h == bytes(r["entry_hash"])
-                  and (r.get("ingest_seq") is None or b.get("ack_ingest_seq") is None
-                       or b["ack_ingest_seq"] < r["ingest_seq"]))
+                  and isinstance(r.get("ingest_seq"), int) and isinstance(b.get("ack_ingest_seq"), int)
+                  and b["ack_ingest_seq"] < r["ingest_seq"])
             if not ok:
                 return {"ok": False, "checked": i, "broken_at": seq, "reason": "prev_hash mismatch",
                         "acknowledged_breaks": acked}
             acked.append({"seq": seq, "expected_prev_hash": b["expected_prev_hash"],
                           "actual_prev_hash": b["actual_prev_hash"], "entry_hash": b["entry_hash"],
                           "reason": b.get("reason"), "auth_id": b.get("auth_id"),
-                          "ack_ingest_seq": b.get("ack_ingest_seq"), "status": "recorded and acknowledged"})
+                          "ack_ingest_seq": b.get("ack_ingest_seq"), "target_ingest_seq": r.get("ingest_seq"),
+                          "signature": b.get("signature"), "status": "degraded but accounted for"})
         if h != bytes(r["entry_hash"]):
             return {"ok": False, "checked": i, "broken_at": seq, "reason": "entry_hash mismatch (edited)",
                     "acknowledged_breaks": acked}

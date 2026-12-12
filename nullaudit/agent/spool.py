@@ -75,7 +75,7 @@ class Spool:
                             (k, json.dumps(v)))
 
     def _head_locked(self) -> tuple[int, bytes]:
-        """Chain head for linking. Caller holds self._lock (and, for an append, the write txn).
+        """Chain head for linking. Called only with self._lock held (head(), state(), _append_locked).
 
         The newest outbox row is authoritative (prune always keeps it). agent_state must agree
         with it; any disagreement - including a missing value - raises SpoolStateError. Genesis
@@ -86,9 +86,10 @@ class Spool:
         if row is None:
             if st_seq in (None, 0) and st_hash is None:
                 return 0, chain.server_genesis(self.server_id)
-            if isinstance(st_seq, int) and st_seq > 0 and isinstance(st_hash, str) and len(st_hash) == 64:
-                return st_seq, bytes.fromhex(st_hash)  # outbox emptied by hand; state still knows the head
-            raise SpoolStateError("spool has no outbox rows and no usable chain head")
+            # Decision (2026-12-12): fail closed. prune_acked always keeps the newest row, so an
+            # empty outbox with a recorded head means rows were removed outside the agent.
+            # Continuing from state alone would hide that; an operator must look first.
+            raise SpoolStateError(f"spool outbox is empty but state records seq {st_seq!r}")
         seq, h = int(row[0]), bytes(row[1])
         if st_seq != seq or st_hash != h.hex():
             raise SpoolStateError(f"spool head mismatch: outbox seq {seq}, state seq {st_seq!r}")
@@ -144,26 +145,27 @@ class Spool:
                                  "tags": ["spool-overflow", "gap"]}, host)
 
     def _append_locked(self, core: dict, host: dict) -> dict:
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            seq, prev = self._head_locked()
-            seq += 1
-            entry = dict(core)
-            entry.update(event_id=core.get("event_id") or uuid7(), server_id=self.server_id,
-                         server_seq=seq, prev_hash=prev.hex(), host=host)
-            entry = {k: v for k, v in entry.items() if v is not None}
-            canonical = canonicalize(entry)
-            h = chain.entry_hash(canonical)
-            sig = self.key.sign(h)
-            self.db.execute("INSERT INTO outbox(server_seq,event_id,canonical,prev_hash,entry_hash,source_sig,created_at)"
-                            " VALUES(?,?,?,?,?,?,?)", (seq, entry["event_id"], canonical, prev, h, sig, now_utc()))
-            self._set("last_seq", seq)
-            self._set("last_hash", h.hex())
-            self.db.execute("COMMIT")
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
-        return {"event_id": entry["event_id"], "server_seq": seq, "entry_hash": h.hex()}
+        with self._lock:  # re-entrant; the whole read-link-insert-commit/rollback runs under it
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                seq, prev = self._head_locked()
+                seq += 1
+                entry = dict(core)
+                entry.update(event_id=core.get("event_id") or uuid7(), server_id=self.server_id,
+                             server_seq=seq, prev_hash=prev.hex(), host=host)
+                entry = {k: v for k, v in entry.items() if v is not None}
+                canonical = canonicalize(entry)
+                h = chain.entry_hash(canonical)
+                sig = self.key.sign(h)
+                self.db.execute("INSERT INTO outbox(server_seq,event_id,canonical,prev_hash,entry_hash,source_sig,created_at)"
+                                " VALUES(?,?,?,?,?,?,?)", (seq, entry["event_id"], canonical, prev, h, sig, now_utc()))
+                self._set("last_seq", seq)
+                self._set("last_hash", h.hex())
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            return {"event_id": entry["event_id"], "server_seq": seq, "entry_hash": h.hex()}
 
     # ---- shipping ----
     def pending(self, from_seq: int, limit: int = 500, max_bytes: int = 512 * 1024) -> list[dict]:
@@ -181,12 +183,22 @@ class Spool:
 
     def mark_acked(self, through_seq: int, central_seq: int | None = None, head_hash: str | None = None) -> None:
         with self._lock:
-            self.db.execute("UPDATE outbox SET state='acked', acked_central_seq=COALESCE(acked_central_seq, ?)"
-                            " WHERE server_seq<=? AND state='pending'", (central_seq, through_seq))
-            if through_seq > self._get("last_acked_seq", 0):
-                self._set("last_acked_seq", through_seq)
-            if head_hash:
-                self._set("last_ack_central_head", head_hash)
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("UPDATE outbox SET state='acked', acked_central_seq=COALESCE(acked_central_seq, ?)"
+                                " WHERE server_seq<=? AND state='pending'", (central_seq, through_seq))
+                if through_seq > self._get("last_acked_seq", 0):
+                    self._set("last_acked_seq", through_seq)
+                if head_hash:
+                    self._set("last_ack_central_head", head_hash)
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self.db.close()
 
     def prune_acked(self) -> int:
         cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - self.keep_acked_days * 86400))

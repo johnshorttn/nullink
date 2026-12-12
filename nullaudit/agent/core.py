@@ -32,6 +32,13 @@ class TransportError(Exception):
         self.body = body or {}
 
 
+class ReservedActionError(ValueError):
+    """integrity.chain_break is written only by the collector's own chain."""
+
+
+RESERVED_ACTIONS = frozenset({"integrity.chain_break"})
+
+
 class HttpTransport:
     """PUT batches to the collector over the tailnet. Each batch is Ed25519-signed."""
 
@@ -97,6 +104,7 @@ class Agent:
         self._now = time.monotonic
         self._warn_at: dict[str, float] = {}
         self._ship_down = False
+        self.allow_reserved = False  # True only for the collector's internal chain (service.py)
 
     def _warn_limited(self, key: str, interval: float, message: str, *args) -> None:
         now = self._now()
@@ -116,6 +124,8 @@ class Agent:
 
     # ---- intake ----
     def submit(self, ev: dict, submitter_uid: int | None = None) -> dict | None:
+        if not self.allow_reserved and str((ev or {}).get("action") or "").strip().lower() in RESERVED_ACTIONS:
+            raise ReservedActionError(f"{ev.get('action')} is reserved for the collector")
         ev = dict(ev)
         if submitter_uid is not None:
             ev.setdefault("details", {})
