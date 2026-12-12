@@ -119,13 +119,59 @@ class SqlitePoll(_StateMixin):
         return out
 
 
+SSH_KEY_BOTS_FILE = "/etc/nullaudit/ssh-key-bots.json"
+
+
+class SshKeyMap:
+    """Maps an SSH public-key fingerprint to who owns it (NullAudit decision 7: one key per bot).
+
+    File (JSON, root-owned, world-readable, no secrets):
+      {"keys":        {"SHA256:<fp>": "<bot>"},        one key per bot -> the ssh.login is attributed to that bot
+       "shared_keys": {"SHA256:<fp>": "<label>"},      a key several bots use -> tagged ssh-shared-key, NOT attributed
+       "service_keys":{"SHA256:<fp>": "<label>"}}      a machine/service key (relay, OOB, terminal ...)
+    Re-read when the file changes. A missing/bad file means "no map": logins are reported exactly as before."""
+
+    def __init__(self, path: str | None = SSH_KEY_BOTS_FILE):
+        self.path, self._mtime, self._maps = path, None, {}
+
+    def _load(self) -> dict:
+        if not self.path:
+            return {}
+        try:
+            mt = os.stat(self.path).st_mtime
+        except OSError:
+            self._mtime, self._maps = None, {}
+            return {}
+        if mt != self._mtime:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    raw = json.load(f)
+                self._maps = {k: {str(a): str(b) for a, b in (raw.get(k) or {}).items()}
+                              for k in ("keys", "shared_keys", "service_keys")}
+            except (OSError, ValueError, AttributeError):
+                self._maps = {}
+            self._mtime = mt
+        return self._maps
+
+    def lookup(self, fp: str | None) -> tuple[str, str | None] | None:
+        """None = no map loaded. Else (kind, label): kind in bot|shared|service|unmapped."""
+        maps = self._load()
+        if not maps or not any(maps.values()):
+            return None
+        for kind, k in (("bot", "keys"), ("shared", "shared_keys"), ("service", "service_keys")):
+            if fp and fp in maps.get(k, {}):
+                return kind, maps[k][fp]
+        return "unmapped", None
+
+
 _SSH_OK = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port (\d+)(?: \S+)?(?: (\S+) (\S+))?")
 _SSH_FAIL = re.compile(r"(?:Failed (\S+) for (?:invalid user )?(\S+)|Invalid user (\S+)) from (\S+)")
 _SUDO = re.compile(r"^\s*(\S+) : (?:(.*?) ; )?TTY=(\S+) ; PWD=(\S+) ; USER=(\S+) ; (?:.*?; )?COMMAND=(.*)$")
 
 
-def parse_journal(rec: dict) -> dict | None:
-    """One journald JSON record -> producer event (or None to skip)."""
+def parse_journal(rec: dict, key_map: "SshKeyMap | None" = None) -> dict | None:
+    """One journald JSON record -> producer event (or None to skip).
+    With a key_map, a publickey login is attributed by the key fingerprint (see SshKeyMap)."""
     msg = rec.get("MESSAGE")
     if isinstance(msg, list):  # binary message
         return None
@@ -138,11 +184,34 @@ def parse_journal(rec: dict) -> dict | None:
     if ident.startswith("sshd"):
         m = _SSH_OK.search(msg)
         if m:
-            return {**base, "action": "ssh.login", "category": "ssh", "actor_id": m.group(2), "identity_source": "os_user",
-                    "identity_ref": m.group(2), "src_ip": m.group(3), "result": "ok", "target": "sshd",
-                    "summary": f"{m.group(2)} logged in over SSH ({m.group(1)}) from {m.group(3)}",
-                    "details": {"auth": m.group(1), "port": int(m.group(4)), "key_type": m.group(5), "fp": m.group(6),
-                                "line": msg}}
+            ev = {**base, "action": "ssh.login", "category": "ssh", "actor_id": m.group(2), "identity_source": "os_user",
+                  "identity_ref": m.group(2), "src_ip": m.group(3), "result": "ok", "target": "sshd",
+                  "summary": f"{m.group(2)} logged in over SSH ({m.group(1)}) from {m.group(3)}",
+                  "details": {"auth": m.group(1), "port": int(m.group(4)), "key_type": m.group(5), "fp": m.group(6),
+                              "line": msg}}
+            if key_map is not None and m.group(1) == "publickey" and m.group(6):
+                found = key_map.lookup(m.group(6))
+                if found:
+                    kind, label = found
+                    d = ev["details"]
+                    # "<type> SHA256:<fp>" keeps the fingerprint readable (the redactor only spares it with that prefix)
+                    d["key_id"] = f"{m.group(5) or 'KEY'} {m.group(6)}"
+                    if kind == "bot":
+                        d["user"], d["bot"] = m.group(2), label
+                        ev["actor_id"] = label
+                        ev["tags"] = ["ssh-bot-key", f"bot:{label}"]
+                        ev["summary"] = f"bot {label} logged in over SSH as {m.group(2)} (own key) from {m.group(3)}"
+                    elif kind == "shared":
+                        d["key_label"] = label
+                        ev["tags"] = ["ssh-shared-key"]
+                        ev["summary"] = (f"{m.group(2)} logged in over SSH with a shared key ({label}); "
+                                         f"bot not identifiable, from {m.group(3)}")
+                    elif kind == "service":
+                        d["key_label"] = label
+                        ev["tags"] = ["ssh-service-key"]
+                    else:
+                        ev["tags"] = ["ssh-unmapped-key"]
+            return ev
         m = _SSH_FAIL.search(msg)
         if m:
             user = m.group(2) or m.group(3)
@@ -176,8 +245,9 @@ class Journald(_StateMixin):
     MATCHES = ["SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session", "SYSLOG_IDENTIFIER=sudo",
                "SYSLOG_IDENTIFIER=systemd-logind", "_PID=1"]
 
-    def __init__(self, spool, name: str = "journald", runner=None):
+    def __init__(self, spool, name: str = "journald", runner=None, key_bots_file: str | None = SSH_KEY_BOTS_FILE):
         self.spool, self.name = spool, name
+        self.key_map = SshKeyMap(key_bots_file)
         self.runner = runner or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout)
 
     def poll(self) -> list[dict]:
@@ -197,7 +267,7 @@ class Journald(_StateMixin):
             except ValueError:
                 continue
             cur = rec.get("__CURSOR") or cur
-            ev = parse_journal(rec)
+            ev = parse_journal(rec, self.key_map)
             if ev:
                 out.append(ev)
         if cur:
@@ -285,7 +355,7 @@ def build_sources(cfg_list: list[dict], spool) -> list:
         elif t == "sqlite":
             out.append(SqlitePoll(c["name"], c["path"], c["table"], c["adapter"], spool, c.get("id_col", "id")))
         elif t == "journald":
-            out.append(Journald(spool))
+            out.append(Journald(spool, key_bots_file=c.get("ssh_key_bots_file", SSH_KEY_BOTS_FILE)))
         elif t == "winevt":
             out.append(WinEventLog(spool, c.get("channels")))
     return out

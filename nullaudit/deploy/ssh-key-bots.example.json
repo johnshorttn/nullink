@@ -1,0 +1,6 @@
+{
+ "note": "Install as /etc/nullaudit/ssh-key-bots.json (root:root 0644). Fingerprints are public (ssh-keygen -lf key.pub). The agent re-reads it when it changes.",
+ "keys": {"SHA256:<fingerprint of the bot's own key>": "<bot>"},
+ "shared_keys": {"SHA256:<fingerprint of a key several bots use>": "<label>"},
+ "service_keys": {"SHA256:<fingerprint of a machine/service key>": "<label>"}
+}

@@ -65,7 +65,7 @@ DETAIL_ALLOW: dict[str, set[str]] = {
           "label", "labels", "id", "items", "allow_rooms", "command_name", "target_id",
           "summary_counts", "line", "matches", "seconds", "reason_code", "cost_note", "caller",
           "sudo_uid", "state", "from_state", "to_state", "handoff", "from", "to", "worker",
-          "seat", "plan", "flags", "flag", "proposal", "approved_by", "files_changed"},
+          "seat", "plan", "flags", "flag", "proposal", "approved_by", "files_changed", "bot", "key_id", "key_label"},
 }
 
 DESTRUCTIVE_RE = re.compile(

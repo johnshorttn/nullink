@@ -485,6 +485,49 @@ class LiveSourceTests(unittest.TestCase):
         self.assertNotIn("abcdEFGH1234ijkl", json.dumps(core))
         self.assertIn("systemctl restart nullink", core["details"]["command"])
 
+    def test_ssh_key_bot_attribution(self):
+        import tempfile
+        from nullaudit.agent.sources import SshKeyMap
+        FP_F = "SHA256:P9id77JWclBk2E1D6SLMSAbBAA2lQDN2IrwND0CjN38"
+        FP_S = "SHA256:f7gPfTrOnoic5mngcgNtsYCaG3Gk1udOu9VMRl5SCl8"
+        FP_V = "SHA256:tOToRgjzQjPipP7Qm56nCHS4kYt3tDF8E9e+1X0Lmew"
+        FP_X = "SHA256:LZif990Bt2ejTt2l0GlpqEBvU/ghmzDjRw3g8kzARp0"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ssh-key-bots.json")
+            km = SshKeyMap(path)
+            line = lambda fp, auth="publickey": {"SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE":
+                f"Accepted {auth} for morc from 203.0.113.7 port 50122 ssh2: ED25519 {fp}"}
+            # no map file -> unchanged behaviour
+            ev = parse_journal(line(FP_F), km)
+            self.assertEqual(ev["actor_id"], "morc")
+            self.assertNotIn("tags", ev)
+            with open(path, "w") as f:
+                json.dump({"keys": {FP_F: "forge"}, "shared_keys": {FP_S: "morc@nullink-server"},
+                           "service_keys": {FP_V: "nullvault-oob-low"}}, f)
+            ev = parse_journal(line(FP_F), km)
+            self.assertEqual((ev["actor_id"], ev["details"]["bot"], ev["details"]["user"]), ("forge", "forge", "morc"))
+            self.assertIn("bot:forge", ev["tags"])
+            core = normalize(ev, Redactor(b"k" * 32), Roles({"actors": {"forge": {"kind": "editor", "role": "editor"}}}),
+                             use_allowlist=True)
+            self.assertEqual(core["actor_id"], "forge")
+            self.assertEqual(core["actor_kind"], "editor")
+            self.assertEqual(core["identity_source"], "os_user")
+            self.assertIn(FP_F, core["details"]["key_id"])  # fingerprint stays readable
+            sh = parse_journal(line(FP_S), km)
+            self.assertEqual(sh["actor_id"], "morc")
+            self.assertEqual(sh["tags"], ["ssh-shared-key"])
+            self.assertNotIn("bot", sh["details"])
+            self.assertEqual(parse_journal(line(FP_V), km)["tags"], ["ssh-service-key"])
+            self.assertEqual(parse_journal(line(FP_X), km)["tags"], ["ssh-unmapped-key"])
+            # password logins and failures are never attributed to a key
+            self.assertNotIn("tags", parse_journal({"SYSLOG_IDENTIFIER": "sshd", "MESSAGE":
+                "Accepted password for root from 203.0.113.7 port 1 ssh2"}, km))
+            # a broken map file falls back to the old behaviour instead of breaking the agent
+            with open(path, "w") as f:
+                f.write("{not json")
+            os.utime(path, (1, 2))
+            self.assertNotIn("tags", parse_journal(line(FP_F), km))
+
     def test_windows_event_parser(self):
         xml = ('<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>4625</EventID>'
                '<EventRecordID>77</EventRecordID><TimeCreated SystemTime="2026-12-09T23:00:00.0000000Z"/></System>'
