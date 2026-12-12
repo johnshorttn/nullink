@@ -53,3 +53,19 @@ th { color:var(--dim); font-weight:600; background:#11141a; }
 #hslider::-webkit-slider-thumb { -webkit-appearance:none; width:64px; height:30px; margin-top:-9px; border-radius:10px; background:#8b949e; border:2px solid #c9d1d9; }
 #hslider::-moz-range-track { height:14px; background:#161b22; border:1px solid var(--line); border-radius:8px; }
 #hslider::-moz-range-thumb { width:64px; height:30px; border-radius:10px; background:#8b949e; border:2px solid #c9d1d9; }
+
+/* Job switcher: big tap targets for phones; no swipe gestures (John's phone misreads swipes). */
+.switcher { display:flex; gap:8px; align-items:stretch; margin:0 0 10px; }
+.switcher button { min-height:52px; min-width:52px; font-size:16px; font-weight:600; padding:10px 14px; touch-action:manipulation; }
+.switcher #job-pick { flex:1 1 auto; }
+.switcher button:disabled { opacity:.4; }
+.joblist { background:var(--card); border:1px solid var(--line); border-radius:12px; margin:0 0 12px; max-height:60vh; overflow-y:auto; }
+.joblist button { display:flex; width:100%; gap:10px; align-items:center; text-align:left; border:0; border-bottom:1px solid var(--line); border-radius:0; min-height:56px; padding:10px 14px; background:transparent; }
+.joblist button[aria-selected="true"] { background:#1f2a3a; }
+.joblist .jid { font-family:ui-monospace, monospace; font-weight:600; }
+.joblist .when { margin-left:auto; color:var(--dim); font-size:13px; white-space:nowrap; }
+#pause-toggle, #auto-switch { min-height:48px; font-weight:600; touch-action:manipulation; }
+#pause-toggle[aria-pressed="true"] { background:#3a2a10; border-color:var(--warn); color:#f0d58a; }
+#auto-switch[aria-pressed="false"] { color:var(--dim); }
+.badge-paused { background:var(--warn); color:#1a1300; font-weight:700; padding:6px 12px; border-radius:999px; font-size:14px; }
+.note { border:1px solid var(--acc); background:#132235; color:#cfe3ff; padding:10px 12px; border-radius:10px; margin:0 0 10px; font-weight:600; }

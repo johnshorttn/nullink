@@ -13,6 +13,9 @@
   <h1><span id="project-name">Project</span> job progress</h1>
   <div class="meta">
     <span id="refresh-state" aria-live="polite">Loading&hellip;</span>
+    <span id="paused-badge" class="badge-paused" hidden>&#10074;&#10074; Paused</span>
+    <button id="pause-toggle" type="button" aria-pressed="false" title="Freeze this view (does not pause any job)">&#10074;&#10074; Pause</button>
+    <button id="auto-switch" type="button" aria-pressed="true" title="Jump to new jobs when they start">Auto-switch: on</button>
     <button id="refresh-now" type="button">Refresh now</button>
   </div>
 </header>
@@ -20,6 +23,13 @@
   <div id="banner" class="banner" hidden></div>
   <section aria-labelledby="active-h">
     <h2 id="active-h">Now</h2>
+    <nav class="switcher" id="switcher" aria-label="Switch between jobs">
+      <button id="job-prev" type="button" aria-label="Previous job" aria-keyshortcuts="ArrowLeft">&#9664; Previous</button>
+      <button id="job-pick" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="job-list"><span id="job-count">Job &ndash; of &ndash;</span> &#9662;</button>
+      <button id="job-next" type="button" aria-label="Next job" aria-keyshortcuts="ArrowRight">Next &#9654;</button>
+    </nav>
+    <div id="switch-note" class="note" role="status" aria-live="polite" hidden></div>
+    <div id="job-list" class="joblist" role="listbox" aria-label="Jobs" hidden></div>
     <div id="active"></div>
   </section>
   <section aria-labelledby="recent-h">
@@ -37,6 +47,7 @@
   </section>
   <p class="foot">Updates every 30 seconds. Stages are shown only when the job's own event stream shows them; nothing here is estimated. No logs, prompts or command text are shown. Times are in <span id="tz">your time zone</span>.</p>
 </main>
+<script src="/job-switch.js"></script>
 <script src="/job-progress.js"></script>
 </body>
 </html>
