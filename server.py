@@ -34,6 +34,7 @@ import avatars
 import nullvault
 import nullvault_reports
 import nullaudit_gate  # NullAudit read API gate; 404 unless NULLAUDIT_UPSTREAM is set
+import nullchat_gate  # Nullchat hub gate; 404 unless NULLCHAT_UPSTREAM is set
 import job_progress_gate  # live job progress view (/progress/<project>); sanitized sidecar feed
 
 from phone_bridge import PhoneBridgeError, get_bridge
@@ -2495,7 +2496,11 @@ ADMIN_SCOPES = (
     "tokens:manage",
     "sessions:manage",
 )
-ALL_SCOPES = set(AGENT_SCOPES) | set(ADMIN_SCOPES)
+# nullchat:use is not a default agent scope. Mint it only for John's own devices.
+NULLCHAT_SCOPES = (
+    "nullchat:use",
+)
+ALL_SCOPES = set(AGENT_SCOPES) | set(ADMIN_SCOPES) | set(NULLCHAT_SCOPES)
 DEFAULT_TOKEN_TTL_SEC = 30 * 24 * 3600  # 30 days
 
 
@@ -4101,6 +4106,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if nullaudit_gate.handles(path):
             return nullaudit_gate.handle(self, "GET", path)
+        if nullchat_gate.handles(path):
+            return nullchat_gate.handle(self, "GET", path)
         if job_progress_gate.handles("GET", path):
             return job_progress_gate.handle(self, "GET", path)
         if nullvault.handles("GET", path):
@@ -4631,6 +4638,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if nullaudit_gate.handles(path):
             return nullaudit_gate.handle(self, "POST", path)
+        if nullchat_gate.handles(path):
+            return nullchat_gate.handle(self, "POST", path)
         if nullvault.handles("POST", path):
             return nullvault.handle(self, "POST", path)  # NullVault devices; 404 unless NULLVAULT_ENABLED=1
         if nullvault_reports.web_handles("POST", path):
@@ -4821,6 +4830,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if self._guest_gate("PATCH", path):
             return
+        if nullchat_gate.handles(path):
+            return nullchat_gate.handle(self, "PATCH", path)
         m = re.match(r"^/api/labels/([^/]+)$", path)
         if m:
             return self._label_update(m.group(1))

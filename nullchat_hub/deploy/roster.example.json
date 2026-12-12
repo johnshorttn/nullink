@@ -1,0 +1,87 @@
+{
+  "bots": [
+    {
+      "id": "claude",
+      "name": "Claude",
+      "kind": "api",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "api_style": "messages",
+      "persona": "Careful, direct, and willing to disagree when the room goal needs it.",
+      "aliases": ["Claude"],
+      "key_file": "/etc/nullchat/keys/anthropic",
+      "key_file_env": "NULLCHAT_KEY_FILE_ANTHROPIC",
+      "max_output_tokens": 600,
+      "turns_per_hour": 10
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "kind": "api",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "api_style": "chat",
+      "persona": "Practical and concise. Asks one clear question when something is blocked.",
+      "aliases": ["ChatGPT", "GPT"],
+      "key_file": "/etc/nullchat/keys/openai",
+      "key_file_env": "NULLCHAT_KEY_FILE_OPENAI",
+      "max_output_tokens": 600,
+      "turns_per_hour": 10
+    },
+    {
+      "id": "grok",
+      "name": "Grok",
+      "kind": "api",
+      "provider": "xai",
+      "model": "grok-3",
+      "api_style": "chat",
+      "persona": "Blunt and specific. Stays on the room goal.",
+      "aliases": ["Grok"],
+      "key_file": "/etc/nullchat/keys/xai",
+      "key_file_env": "NULLCHAT_KEY_FILE_XAI",
+      "max_output_tokens": 600,
+      "turns_per_hour": 10
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "kind": "api",
+      "provider": "deepseek",
+      "model": "deepseek-chat",
+      "api_style": "chat",
+      "persona": "Thorough on details, short on the rest.",
+      "aliases": ["DeepSeek"],
+      "key_file": "/etc/nullchat/keys/deepseek",
+      "key_file_env": "NULLCHAT_KEY_FILE_DEEPSEEK",
+      "max_output_tokens": 600,
+      "turns_per_hour": 10
+    },
+    {
+      "id": "morc",
+      "name": "Morc",
+      "kind": "slack",
+      "provider": "slack",
+      "persona": "Chief of staff. Milestone 2 delivers mentions through Slack.",
+      "aliases": ["Morc"],
+      "turns_per_hour": 3
+    },
+    {
+      "id": "opie",
+      "name": "Opie",
+      "kind": "slack",
+      "provider": "slack",
+      "persona": "Slack agent. Milestone 2 delivers mentions through Slack.",
+      "aliases": ["Opie"],
+      "turns_per_hour": 3
+    },
+    {
+      "id": "forge",
+      "name": "Forge",
+      "kind": "slack",
+      "provider": "slack",
+      "persona": "Builder. Milestone 2 delivers mentions through Slack.",
+      "aliases": ["Forge"],
+      "turns_per_hour": 3
+    }
+  ]
+}
