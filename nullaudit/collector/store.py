@@ -356,6 +356,11 @@ class BaseStore:
             params.append(seq_to)
         return self._fetchall(sql + " ORDER BY ingest_seq", tuple(params))
 
+    def chain_break_rows(self, collector_id: str) -> list[dict]:
+        """The collector's recorded integrity.chain_break events (read-only)."""
+        return self._fetchall(f"SELECT ingest_seq, server_id, integrity, canonical FROM {self.s}events"
+                              f" WHERE server_id=? AND action=? ORDER BY ingest_seq", (collector_id, "integrity.chain_break"))
+
     def server_rows(self, server_id: str) -> list[dict]:
         return self._fetchall(f"SELECT server_seq, canonical, entry_hash, prev_hash, source_sig FROM {self.s}events"
                               f" WHERE server_id=? AND server_seq IS NOT NULL ORDER BY server_seq", (server_id,))

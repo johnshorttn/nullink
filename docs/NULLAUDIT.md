@@ -218,3 +218,37 @@ Each bot has its own ed25519 key (comment `nullaudit-bot:<bot>`) in the `morc` a
 - `shared_keys`: the OS user stays the actor; tag `ssh-shared-key` (a login nobody can attribute to one bot).
 - `service_keys`: tag `ssh-service-key` and `details.key_label` (relay, OOB, terminal keys).
 - any other key: tag `ssh-unmapped-key`. Password logins and failures are not touched. No map file = behaviour unchanged.
+
+## Acknowledged chain breaks (2026-12-12 incident)
+
+**What happened.** At 21:48:55Z on 2026-12-12 the main-vps agent wrote seq 84547 with the server
+*genesis* hash as its `prev_hash`. The agent's single SQLite connection was shared by the main loop
+(ship, sources, prune) and the producer socket thread. Only appends held the spool lock, so a
+ship-side read ran on that connection at the same moment as a producer append. The ship read failed
+(`InterfaceError`), and the append's read of `last_hash` came back empty. `head()` treated
+"no last_hash" as "new chain" and linked to genesis. The collector then refused every batch from
+84547 on (`broken_link_in_batch`), and the entries waited safely in the spool.
+
+**Fix (agent).** Every spool statement now runs under the spool lock. The head used for linking is
+read from the newest outbox row inside the append's `BEGIN IMMEDIATE` transaction and has to match
+`agent_state`. A missing or different value raises `SpoolStateError` (fail closed: the event is
+refused and retried), never a genesis link. Genesis is used only for a spool that never held an
+entry.
+
+**Recovery (explicit, one-shot).** Spool rows and central rows are never edited. To let a *known*
+break through:
+
+1. As root: `python3 -m nullaudit.cli authorize-chain-break --server-id main-vps --seq 84547
+   --expected-prev HEX --actual-prev HEX --entry-hash HEX --reason "..." --spool <agent spool>`.
+   `--spool` cross-checks the three hashes read-only. This writes one root-owned file under
+   `/etc/nullaudit/chain-breaks/` (O_EXCL, 60-minute expiry). By itself it changes nothing.
+2. The next time that exact break arrives, the collector records a chained
+   `integrity.chain_break` event in its own chain (server, seq, expected/actual prev, entry hash,
+   reason, auth_id, who), then accepts the entry. The authorization is single-use: an auth_id
+   that is already recorded is refused, a recorded break can't be re-described, and a different
+   seq or hash is refused.
+3. Postgres: `002_chain_break_ack.sql` replaces `audit.check_chain()`. A per-server link mismatch
+   is accepted only when that collector event already exists. No grants change: the ingest role
+   stays INSERT-only. Roll back with `002_chain_break_ack_rollback.sql`.
+4. `verify` lists the break under `acknowledged_breaks` ("chain ok (1 acknowledged break)"). It
+   honours breaks only from an intact collector chain. Any other break still fails as tampering.

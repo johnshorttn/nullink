@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 from nullaudit import chain, keys
 from nullaudit.canon import is_canonical
+from nullaudit.collector import breaks
 from nullaudit.collector.store import project
 from nullaudit.collector.tags import auto_tags
 from nullaudit.event import Roles
@@ -47,8 +48,16 @@ class Collector:
         self.max_batch = max_batch
         self.scanner = Redactor()
         self.alert = alert or (lambda kind, info: None)
-        self._lock = threading.Lock()
+        # Re-entrant: recording an acknowledged chain break ships the collector's own chain
+        # (LocalTransport -> ingest_batch) while a server's batch is being checked.
+        self._lock = threading.RLock()
         self.internal = None  # an Agent for the collector's own chain (set by service.py)
+        self.break_auth_dir: str | None = None  # root-owned chain-break authorizations (service.py)
+        self.break_auth_owner_uid = 0
+
+    @property
+    def collector_id(self) -> str:
+        return getattr(self.internal, "server_id", None) or breaks.DEFAULT_COLLECTOR_ID
 
     # ---- auth ----
     def authenticate(self, server_id: str, peer_ip: str, sig_hex: str, sent_at: str, first_seq: int,
@@ -125,10 +134,12 @@ class Collector:
                         raise IngestError(409, "fork", seq=seq, expected_next_seq=head_seq + 1)
             new = [p for p in parsed if p[0] > head_seq]
             if new and new[0][4] != head_hash:
-                raise IngestError(409, "prev_hash_mismatch", expected_next_seq=head_seq + 1)
+                if not self._acknowledged_break(server_id, new[0][0], head_hash, new[0][4], new[0][3]):
+                    raise IngestError(409, "prev_hash_mismatch", expected_next_seq=head_seq + 1)
             for i in range(1, len(new)):
                 if new[i][4] != new[i - 1][3]:
-                    raise IngestError(400, "broken_link_in_batch", seq=new[i][0])
+                    if not self._acknowledged_break(server_id, new[i][0], new[i - 1][3], new[i][4], new[i][3]):
+                        raise IngestError(400, "broken_link_in_batch", seq=new[i][0])
             ts_received = _now()
             rows = []
             skew = None
@@ -145,6 +156,43 @@ class Collector:
                 res = self.store.append(rows, ts_received, tagger=self._tagger)
                 self._after_insert(server_id, rows, last_seq)
         return {"acked_through_seq": last_seq, **res, "duplicates": len(parsed) - len(new)}
+
+    # ---- acknowledged chain breaks (explicit, one-shot; see collector/breaks.py) ----
+    def _acknowledged_break(self, server_id: str, seq: int, expected: bytes, actual: bytes, entry: bytes) -> bool:
+        """True only when this exact break is (or, with a valid root authorization, has just been)
+        recorded as a chained integrity.chain_break event in the collector's own chain."""
+        cid = self.collector_id
+        if server_id == cid or self.internal is None:
+            return False
+        recs = breaks.recorded_breaks(self.store.chain_break_rows(cid), cid)
+        for b in recs:
+            if b["server_id"] == server_id and b["seq"] == int(seq):
+                return breaks.matches(b, server_id, seq, expected, actual, entry)
+        auth = breaks.load_authorization(self.break_auth_dir, server_id, seq, owner_uid=self.break_auth_owner_uid)
+        if auth is None:
+            return False
+        if not breaks.matches(auth, server_id, seq, expected, actual, entry):
+            log.warning("chain-break authorization for %s #%s does not match the break; refused", server_id, seq)
+            return False
+        if any(b.get("auth_id") == auth["auth_id"] for b in recs):
+            log.warning("chain-break authorization %s was already used; refused", auth["auth_id"])
+            return False
+        details = breaks.break_details(auth)
+        self.internal.submit({
+            "action": breaks.BREAK_ACTION, "actor_id": breaks.BREAK_ACTOR, "actor_kind": "system",
+            "identity_source": "agent", "category": "audit_meta", "result": "ok",
+            "target_type": "server", "target": server_id,
+            "summary": (f"Acknowledged chain break on {server_id} at seq {seq} (authorized by "
+                        f"{details.get('authorized_by')}): {details['reason']}"),
+            "details": details, "tags": ["chain-break", "acknowledged"]})
+        try:
+            self.internal.ship_once()
+        except Exception as exc:
+            log.error("could not record chain break for %s #%s: %s", server_id, seq, type(exc).__name__)
+            return False
+        recs = breaks.recorded_breaks(self.store.chain_break_rows(cid), cid)
+        return any(b.get("auth_id") == auth["auth_id"] and breaks.matches(b, server_id, seq, expected, actual, entry)
+                   for b in recs)
 
     def _tagger(self, row: dict) -> list[str]:
         extra = []
