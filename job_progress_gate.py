@@ -21,6 +21,7 @@ import socket
 PAGE = re.compile(r"^/progress/([a-z0-9][a-z0-9-]{0,31})/?$")
 API = re.compile(r"^/api/progress/([a-z0-9][a-z0-9-]{0,31})$")
 ASSETS = {"/job-progress.js": ("job-progress.js", "application/javascript; charset=utf-8"),
+          "/job-switch.js": ("job-switch.js", "application/javascript; charset=utf-8"),
           "/job-progress.css": ("job-progress.css", "text/css; charset=utf-8")}
 SCOPE_PREFIX = "progress:read:"
 
