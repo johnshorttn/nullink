@@ -14,18 +14,28 @@ from tests.test_auth import totp_code
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE = shutil.which("node")
+
+
+def run_node(node, *args, **kw):
+    """Run Node with --jitless. The deploy hook's service sets MemoryDenyWriteExecute=true, which stops
+    Node's JIT from mapping executable memory (V8 fatal error, exit -5). --jitless avoids that.
+    If a Node build rejects the flag, fall back to running without it."""
+    r = subprocess.run([node, "--jitless", *args], **kw)
+    if r.returncode != 0 and "bad option" in (r.stderr or "") and "--jitless" in (r.stderr or ""):
+        r = subprocess.run([node, *args], **kw)
+    return r
 STATIC = ROOT / "static"
 
 
 @unittest.skipUnless(NODE, "node not installed")
 class JobSwitchJsTests(unittest.TestCase):
     def test_switch_logic(self):
-        r = subprocess.run([NODE, str(ROOT / "tests" / "js" / "job_switch_test.js")], capture_output=True, text=True, timeout=60)
+        r = run_node(NODE, str(ROOT / "tests" / "js" / "job_switch_test.js"), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK 10", r.stdout)
 
     def test_board_in_dom_harness(self):
-        r = subprocess.run([NODE, str(ROOT / "tests" / "js" / "job_progress_ui_test.js")], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        r = run_node(NODE, str(ROOT / "tests" / "js" / "job_progress_ui_test.js"), cwd=ROOT, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK board", r.stdout)
 

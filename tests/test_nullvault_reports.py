@@ -21,6 +21,16 @@ from tests.test_nullvault import ORIGIN, NullVaultBase
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE = shutil.which("node")
+
+
+def run_node(node, *args, **kw):
+    """Run Node with --jitless. The deploy hook's service sets MemoryDenyWriteExecute=true, which stops
+    Node's JIT from mapping executable memory (V8 fatal error, exit -5). --jitless avoids that.
+    If a Node build rejects the flag, fall back to running without it."""
+    r = subprocess.run([node, "--jitless", *args], **kw)
+    if r.returncode != 0 and "bad option" in (r.stderr or "") and "--jitless" in (r.stderr or ""):
+        r = subprocess.run([node, *args], **kw)
+    return r
 PT_HTML = "<html><head><title>PowerToys 0.102 utilities</title></head><body><script>alert(1)</script>x</body></html>"
 
 
@@ -399,6 +409,6 @@ class ReportsUiWiringTests(unittest.TestCase):
 
     @unittest.skipUnless(NODE, "node not installed")
     def test_js_flows(self):
-        r = subprocess.run([NODE, str(ROOT / "tests" / "js" / "vault_reports_test.js")], capture_output=True, text=True, timeout=60)
+        r = run_node(NODE, str(ROOT / "tests" / "js" / "vault_reports_test.js"), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK 10", r.stdout)
