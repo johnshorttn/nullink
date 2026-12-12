@@ -55,7 +55,9 @@
     var c = el("div", "card");
     var r = el("div", "row");
     r.appendChild(el("span", "state " + job.state, STATE[job.state] || job.state));
-    r.appendChild(el("span", "big", job.activity ? job.activity.label : "No activity reported yet"));
+    var head = job.activity ? job.activity.label : "No activity reported yet";
+    if (job.terminal && job.activity) head = "Last activity: " + job.activity.label;
+    r.appendChild(el("span", "big", head));
     c.appendChild(r);
     var sub = "Job " + job.short_id;
     if (job.lock_token != null) sub += " · workspace lock token " + job.lock_token;
@@ -116,7 +118,19 @@
       tr.appendChild(el("td", null, String(j.counts.commands)));
       tb.appendChild(tr);
     });
+    syncSlider();
   }
+
+  // Big slider kept in sync with the table's sideways scroll (phones hide real scrollbars).
+  var box = document.querySelector(".hscroll"), slider = $("hslider"), sliderWrap = $("hslider-wrap");
+  function syncSlider() {
+    var max = box.scrollWidth - box.clientWidth;
+    sliderWrap.hidden = max <= 2;
+    if (max > 2) slider.value = String(Math.round(1000 * box.scrollLeft / max));
+  }
+  slider.addEventListener("input", function () { box.scrollLeft = (box.scrollWidth - box.clientWidth) * Number(slider.value) / 1000; });
+  box.addEventListener("scroll", syncSlider, { passive: true });
+  window.addEventListener("resize", syncSlider);
 
   function tick() {
     var s = $("refresh-state");
