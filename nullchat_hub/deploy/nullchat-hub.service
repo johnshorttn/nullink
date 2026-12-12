@@ -1,0 +1,25 @@
+# NOT INSTALLED. Template for John's approval.
+# Loopback only. Reach it through the Nullink gate (/nullchat/), which stays 404
+# until NULLCHAT_UPSTREAM and the gate secret file are set on Nullink.
+# Do not put provider keys in this unit. Key file paths live in the config.
+[Unit]
+Description=Nullchat hub (loopback, behind the Nullink gate)
+After=network.target
+
+[Service]
+User=nullchat
+Group=nullchat
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -m nullchat_hub --config /etc/nullchat/hub.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+StateDirectory=nullchat
+StateDirectoryMode=0750
+UMask=0027
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
