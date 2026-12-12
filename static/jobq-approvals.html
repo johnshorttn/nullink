@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job queue approvals · Nullink</title>
+<link rel="stylesheet" href="/job-progress.css">
+<style>
+ .btn { font:inherit; padding:.55em 1em; border-radius:8px; border:1px solid var(--line,#444); background:var(--card,#1b1f24); color:inherit; cursor:pointer; margin:.25em .4em .25em 0; }
+ .btn.ok { border-color:#2e7d32; } .btn.no { border-color:#c62828; }
+ .btn:disabled { opacity:.5; cursor:default; }
+ table { border-collapse:collapse; width:100%; } td, th { text-align:left; padding:.35em .5em; border-bottom:1px solid var(--line,#333); white-space:nowrap; }
+ .scroll { overflow-x:scroll; scrollbar-width:auto; } .scroll::-webkit-scrollbar { height:14px; } .scroll::-webkit-scrollbar-thumb { background:#888; border-radius:7px; }
+ #msg { min-height:1.4em; }
+</style></head>
+<body><main class="wrap">
+<h1>Job queue approvals</h1>
+<p class="dim">Jobs waiting for you. Approve runs only the exact job shown (the approval is bound to its spec). Only you can see this page; bots cannot approve here. <a href="/progress/nbis">Live NBiS progress</a></p>
+<div id="msg" class="dim"></div>
+<h2>Waiting for you</h2><div id="waiting"><p class="dim">Loading…</p></div>
+<h2>Recent jobs</h2><div class="scroll"><table id="recent"></table></div>
+<h2>Recent approvals</h2><div class="scroll"><table id="approvals"></table></div>
+</main>
+<script src="/jobq-approvals.js"><\/script>
+</body></html>

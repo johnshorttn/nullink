@@ -46,6 +46,10 @@ LOG_PATH = Path(os.environ.get(
 POLL_SEC = float(os.environ.get("NULLINK_INBOX_WAKE_POLL_SEC", "5"))
 DEBOUNCE_SEC = float(os.environ.get("NULLINK_INBOX_WAKE_DEBOUNCE_SEC", "120"))
 FLAG_NAMES = ("pending.notify", "pending.ask", "pending.upload")
+# Nullink job queue (2026-12-12): nullink-jobq.service writes a content-free wake flag for Morc here.
+# New bytes -> the usual Slack post, with "jobq" in its flags list. Absent file = nothing happens.
+JOBQ_FLAG = Path(os.environ.get("NULLINK_JOBQ_WAKE_FLAG", "/var/lib/nullink-jobq/wake/morc.pending"))
+FLAG_PATHS = {"pending.jobq": JOBQ_FLAG}
 SKIP_SOURCES = {"mirror", "grok-bot", "grokbot", "grok-bot-history"}
 SKIP_SESSIONS = {"deepseek"}
 SEEN_CAP = 4000
@@ -138,7 +142,7 @@ def iter_messages():
 
 
 def flag_digest(name: str) -> str | None:
-    path = DATA / name
+    path = FLAG_PATHS.get(name) or DATA / name
     try:
         if not path.is_file() or path.stat().st_size <= 0:
             return None
@@ -203,7 +207,7 @@ def collect_unsent(state: dict) -> tuple[Counter, dict, list[str]]:
     # persist the quiet remembers
     state["seen_msgs"] = list(seen)
     flags: dict[str, str] = {}
-    for name in FLAG_NAMES:
+    for name in FLAG_NAMES + tuple(FLAG_PATHS):
         digest = flag_digest(name)
         if digest is None:
             seen_flags.pop(name, None)

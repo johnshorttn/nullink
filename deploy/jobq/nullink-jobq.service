@@ -1,0 +1,52 @@
+# Nullink job queue (2026-12-12, John approved going live). Postgres database nullink_jobq (peer-auth role
+# "nullink-jobq": SELECT/INSERT/UPDATE, audit INSERT-only). No private bot keys here: it verifies signatures
+# with public keys stored in the database. Lease tokens derive from the lease secret (LoadCredential).
+# Rollback: nullink-jobq-mode direct (NBiS back on the old path); then systemctl disable --now nullink-jobq.socket nullink-jobq.service
+[Unit]
+Description=Nullink job queue (leases, role bindings, signed events, wake routing)
+Requires=nullink-jobq.socket
+After=nullink-jobq.socket postgresql.service nullaudit-agent.service
+
+[Service]
+Type=simple
+User=nullink-jobq
+Group=nullink-jobq
+SupplementaryGroups=nullaudit-agent
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -s /opt/nullink/scripts/nullink-jobq service --config /etc/nullink-jobq/config.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=lease-secret:/etc/nullink-jobq/secrets/lease-secret
+StateDirectory=nullink-jobq
+StateDirectoryMode=0711
+UMask=0022
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

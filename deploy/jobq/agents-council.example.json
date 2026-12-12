@@ -1,0 +1,17 @@
+{
+ "socket": "/run/nullink-jobq/jobq.sock",
+ "principals": {
+  "claude": {
+   "key": "$CREDENTIALS_DIRECTORY/claude-key",
+   "executor": "test_only"
+  },
+  "cursor": {
+   "key": "$CREDENTIALS_DIRECTORY/cursor-key",
+   "executor": "test_only"
+  },
+  "gemini": {
+   "key": "$CREDENTIALS_DIRECTORY/gemini-key",
+   "executor": "test_only"
+  }
+ }
+}

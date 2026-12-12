@@ -36,6 +36,7 @@ import nullvault_reports
 import nullaudit_gate  # NullAudit read API gate; 404 unless NULLAUDIT_UPSTREAM is set
 import nullchat_gate  # Nullchat hub gate; 404 unless NULLCHAT_UPSTREAM is set
 import job_progress_gate  # live job progress view (/progress/<project>); sanitized sidecar feed
+import jobq_gate  # job queue approvals for John (/jobs/approvals); owner session only
 
 from phone_bridge import PhoneBridgeError, get_bridge
 
@@ -4110,6 +4111,8 @@ class Handler(BaseHTTPRequestHandler):
             return nullchat_gate.handle(self, "GET", path)
         if job_progress_gate.handles("GET", path):
             return job_progress_gate.handle(self, "GET", path)
+        if jobq_gate.handles("GET", path):
+            return jobq_gate.handle(self, "GET", path)
         if nullvault.handles("GET", path):
             return nullvault.handle(self, "GET", path)  # NullVault device list; 404 unless NULLVAULT_ENABLED=1
         if nullvault_reports.web_handles("GET", path):
@@ -4640,6 +4643,8 @@ class Handler(BaseHTTPRequestHandler):
             return nullaudit_gate.handle(self, "POST", path)
         if nullchat_gate.handles(path):
             return nullchat_gate.handle(self, "POST", path)
+        if jobq_gate.handles("POST", path):
+            return jobq_gate.handle(self, "POST", path)
         if nullvault.handles("POST", path):
             return nullvault.handle(self, "POST", path)  # NullVault devices; 404 unless NULLVAULT_ENABLED=1
         if nullvault_reports.web_handles("POST", path):

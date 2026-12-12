@@ -27,7 +27,18 @@
     if (d.toDateString() !== now.toDateString()) { opts.month = "short"; opts.day = "numeric"; }
     return d.toLocaleString(undefined, opts) + (tz ? " " + tz : "");
   }
-  var STATE = { running: "Running", queued: "Queued", succeeded: "Succeeded", failed: "Failed", cancelled: "Cancelled", cancelling: "Cancelling", timed_out: "Timed out", interrupted: "Interrupted", unknown: "Unknown" };
+  var STATE = { running: "Running", queued: "Queued", succeeded: "Succeeded", failed: "Failed", cancelled: "Cancelled", cancelling: "Cancelling", timed_out: "Timed out", interrupted: "Interrupted", held: "In job queue", unknown: "Unknown" };
+  var QSTATE = { pending: "pending", awaiting_approval: "waiting for John's approval", ready: "ready", dispatched: "woken, waiting for pickup", running: "running", awaiting_review: "waiting for review", blocked: "blocked", paused: "paused", quarantined: "quarantined", succeeded: "done", failed: "failed", cancelled: "cancelled", stopped: "stopped" };
+  function queueText(q) {
+    if (!q) return "";
+    var s = "Job queue: " + (QSTATE[q.state] || q.state);
+    if (q.worker) s += " · " + q.worker;
+    if (q.attempt) s += " · attempt " + q.attempt;
+    if (q.handoffs) s += " · " + q.handoffs + " handoff" + (q.handoffs === 1 ? "" : "s");
+    if (q.reason) s += " · " + q.reason.replace(/_/g, " ");
+    if (q.mode === "shadow") s += " (shadow: recorded only)";
+    return s;
+  }
   function testsText(t) {
     if (!t || !t.runs) return "none seen";
     var s = t.runs + " run" + (t.runs === 1 ? "" : "s") + ": " + t.runs_passed + " passed";
@@ -64,6 +75,7 @@
     if (job.activity && job.activity.since) sub += " · " + (job.activity.running ? "since " : "last at ") + clock(job.activity.since);
     c.appendChild(el("div", "dim", sub));
     if (job.blocked) c.appendChild(el("div", "stale", job.blocked));
+    if (job.queue) c.appendChild(el("div", job.queue.needs_approval || job.queue.state === "blocked" ? "stale" : "dim", queueText(job.queue)));
     var bar = el("div", "bar"); var fill = el("i");
     var p = job.progress || {};
     var ptext;
@@ -78,7 +90,7 @@
     if (job.stale) c.appendChild(el("div", "stale", "\u26a0 No update from this job for " + dur(job.seconds_since_update) + ". It may be stuck, or running one long command."));
     if (!job.evidence_complete) c.appendChild(el("div", "dim", "Note: the view started watching after this job began, so some early stages may be missing."));
     var g = el("div", "grid");
-    g.appendChild(stat("Elapsed", job.state === "queued" ? "not started" : dur(job.elapsed_s), job.started_at ? "started " + clock(job.started_at) : ""));
+    g.appendChild(stat("Elapsed", (job.state === "queued" || job.state === "held") ? "not started" : dur(job.elapsed_s), job.started_at ? "started " + clock(job.started_at) : ""));
     g.appendChild(stat("Last update", job.seconds_since_update == null ? "unknown" : dur(job.seconds_since_update) + " ago", job.updated_at ? clock(job.updated_at) : ""));
     g.appendChild(stat("Tests", job.tests && job.tests.runs ? job.tests.runs_passed + "/" + job.tests.runs + " runs passed" : "none seen", countsText(job.tests) || testsText(job.tests)));
     g.appendChild(stat("Commands run", String(job.counts.commands), job.counts.file_changes ? job.counts.file_changes + " file edits" : ""));

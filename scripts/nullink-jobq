@@ -1,0 +1,15 @@
+#!/usr/bin/python3 -s
+"""Entry point: nullink-jobq service|agents|<cli command>. Puts the Nullink checkout on sys.path."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+if len(sys.argv) > 1 and sys.argv[1] == "service":
+    from nullink_jobq.service import main
+    main(sys.argv[2:])
+elif len(sys.argv) > 1 and sys.argv[1] == "agents":
+    from nullink_jobq.agents import main
+    main(sys.argv[2:])
+else:
+    from nullink_jobq.cli import main
+    main(sys.argv[1:])

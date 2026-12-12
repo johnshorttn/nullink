@@ -13,7 +13,7 @@ h2 { font-size:15px; color:var(--dim); text-transform:uppercase; letter-spacing:
 .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-bottom:12px; }
 .card .row { display:flex; flex-wrap:wrap; gap:6px 16px; align-items:baseline; }
 .state { font-weight:600; padding:2px 8px; border-radius:999px; background:#21262d; }
-.state.running { color:var(--acc); } .state.succeeded { color:var(--ok); } .state.failed, .state.timed_out { color:var(--bad); } .state.queued, .state.cancelled, .state.interrupted, .state.cancelling { color:var(--warn); }
+.state.running { color:var(--acc); } .state.succeeded { color:var(--ok); } .state.failed, .state.timed_out { color:var(--bad); } .state.queued, .state.held, .state.cancelled, .state.interrupted, .state.cancelling { color:var(--warn); }
 .big { font-size:20px; font-weight:600; }
 .dim { color:var(--dim); font-size:13px; }
 .stale { color:var(--warn); font-weight:600; margin-top:6px; }

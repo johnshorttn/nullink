@@ -225,12 +225,12 @@ def ingest(rec: dict, job: dict, now: float | None = None, audit: dict | None = 
     rec["updated_at"] = job.get("updated") or rec.get("updated_at")
     if audit.get("start"):
         rec["started_at"] = audit["start"]
-    elif rec["state"] not in (None, "queued") and not rec.get("started_at") and rec["state"] not in ("cancelled",):
+    elif rec["state"] not in (None, "queued", "held") and not rec.get("started_at") and rec["state"] not in ("cancelled",):
         rec["started_at"] = rec["created_at"] if rec.get("first_window_truncated") else now
     if rec["state"] in TERMINAL:
         rec["finished_at"] = audit.get("end") or rec.get("finished_at") or rec["updated_at"]
     _mark(rec, "queued", rec["created_at"])
-    if rec["state"] not in (None, "queued"):
+    if rec["state"] not in (None, "queued", "held"):
         _mark(rec, "started", rec.get("started_at") or rec["updated_at"])
     out = job.get("output") or ""
     lines = out.split("\n")
@@ -390,6 +390,8 @@ def public_view(rec: dict, now: float | None = None, stale_after: int = DEFAULT_
                     "since": act.get("since"), "running": bool(act.get("running")) and running}
     if state == "queued":
         activity = {"kind": "queued", "label": "Waiting for the worker", "since": rec.get("created_at"), "running": False}
+    if state == "held":
+        activity = {"kind": "queued", "label": "Waiting in the Nullink job queue", "since": rec.get("created_at"), "running": False}
     return {
         "id": str(rec.get("id")), "short_id": str(rec.get("id"))[:8], "project": rec.get("project"),
         "state": state, "terminal": state in TERMINAL, "exit_code": rec.get("exit_code"),
@@ -404,4 +406,24 @@ def public_view(rec: dict, now: float | None = None, stale_after: int = DEFAULT_
         "counts": {"commands": int(rec.get("commands") or 0), "file_changes": int(rec.get("file_changes") or 0)},
         "lock_token": rec.get("lock_token"), "blocked": rec.get("blocked"),
         "evidence_complete": not rec.get("first_window_truncated"),
+        "queue": public_queue(rec.get("queue")),
     }
+
+
+QUEUE_STATES = ("pending", "awaiting_approval", "ready", "dispatched", "running", "awaiting_review", "blocked", "paused",
+                "quarantined", "succeeded", "failed", "cancelled", "stopped")
+_QWORD = re.compile(r"^[a-z0-9_:.-]{0,40}$")
+
+
+def public_queue(q):
+    """Whitelisted Nullink job queue fields for one job (from nullink-jobq's read-only views)."""
+    if not isinstance(q, dict) or q.get("state") not in QUEUE_STATES:
+        return None
+    def word(v):
+        v = str(v or "")
+        return v if _QWORD.match(v) else ""
+    att = str(q.get("attempt") or "")
+    return {"state": q["state"], "worker": word(q.get("worker")), "reason": word(q.get("reason")),
+            "attempt": att if re.match(r"^\d{1,2}/\d{1,2}$", att) else "", "handoffs": int(q.get("handoffs") or 0),
+            "mode": word(q.get("mode")), "needs_approval": bool(q.get("needs_approval")),
+            "needs_review": bool(q.get("needs_review"))}

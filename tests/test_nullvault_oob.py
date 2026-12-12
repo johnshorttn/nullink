@@ -134,12 +134,47 @@ class SudoersTests(TestCase):
 
 
 class SetupScriptTests(TestCase):
+    # Paths the setup script writes when run with --apply, plus the system sshd config it must never touch.
+    WATCHED = ("/usr/local/sbin/nulldo", "/usr/local/sbin/nvoob-action", "/etc/sudoers.d/nullvault-oob",
+               "/etc/nullvault-oob", "/var/lib/nvoob", "/var/lib/nulldo", "/var/backups/nullvault-oob",
+               "/opt/nullink/data/nullvault/oob", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d")
+
+    @staticmethod
+    def _state(path):
+        """Existence, type, mode, owner and mtime of a path and (for a directory) its entries; never file contents."""
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            return "unreadable"
+        me = (st.st_mode, st.st_uid, st.st_gid, st.st_size, st.st_mtime_ns)
+        if os.path.isdir(path) and not os.path.islink(path):
+            try:
+                return (me, {n: SetupScriptTests._state(os.path.join(path, n)) for n in sorted(os.listdir(path))})
+            except PermissionError:
+                return (me, "unreadable")
+        return me
+
+    def _snapshot(self):
+        snap = {p: self._state(p) for p in self.WATCHED}
+        snap["user:nvoob"] = subprocess.run(["id", "nvoob"], capture_output=True).returncode == 0
+        return snap
+
     def test_dry_run_changes_nothing_and_never_touches_sshd(self):
         s = ROOT / "deploy/nvoob/setup-nvoob.sh"
+        before = self._snapshot()
         r = subprocess.run(["bash", str(s)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("+ useradd --system --home-dir /var/lib/nvoob", r.stdout)
+        # The dry run must print its plan. useradd is only planned when the nvoob user does not exist yet
+        # (the script is idempotent), so expect it only on hosts without that user, e.g. not on the VPS.
+        if before["user:nvoob"]:
+            self.assertNotIn("+ useradd --system --home-dir /var/lib/nvoob", r.stdout)
+        else:
+            self.assertIn("+ useradd --system --home-dir /var/lib/nvoob", r.stdout)
         self.assertIn("+ install -o root -g root -m 0440", r.stdout)
+        # ...and it must not have carried any of that plan out, nor changed the sshd config.
+        self.assertEqual(self._snapshot(), before, "dry run changed something on this host")
         text = "\n".join(l for l in s.read_text().splitlines() if not l.lstrip().startswith("#"))
         for never in ("sshd_config", "iptables", "nft ", "systemctl restart", "passwd ", "ufw"):
             self.assertNotIn(never, text)

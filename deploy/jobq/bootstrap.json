@@ -1,0 +1,129 @@
+{
+ "dsn": "dbname=nullink_jobq host=/run/postgresql",
+ "admin": "john",
+ "admin_identity_source": "bootstrap:john-chat-2026-12-12",
+ "reason": "John's decision in chat 2026-12-12: Jinx lead, Morc supervisor, Codex worker, Claude backup, Cursor reviewer; keep security",
+ "principals": [
+  {
+   "id": "john",
+   "kind": "admin",
+   "display": "John Short (administrator)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/john-nullink-ui.pub",
+   "key_label": "nullink-ui: /etc/nullink-jobq/keys/john-nullink-ui.key via nullink.service LoadCredential"
+  },
+  {
+   "id": "jinx",
+   "kind": "bot",
+   "display": "Jinx (ChatGPT; NBiS lead)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/jinx.pub",
+   "key_label": "/home/jinx/.config/nullink-jobq/jinx.key"
+  },
+  {
+   "id": "morc",
+   "kind": "bot",
+   "display": "Morc (chief of staff; supervisor)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/morc.pub",
+   "key_label": "/home/morc/.config/nullink-jobq/morc.key",
+   "may_record_approval": true
+  },
+  {
+   "id": "codex",
+   "kind": "bot",
+   "display": "Codex (NBiS worker)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/codex.pub",
+   "key_label": "/etc/nullink-jobq/keys/codex.key via nullink-jobq-codex LoadCredential"
+  },
+  {
+   "id": "claude",
+   "kind": "bot",
+   "display": "Claude (NBiS backup worker)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/claude.pub",
+   "key_label": "/etc/nullink-jobq/keys/claude.key via nullink-jobq-council LoadCredential"
+  },
+  {
+   "id": "cursor",
+   "kind": "bot",
+   "display": "Cursor (NBiS reviewer)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/cursor.pub",
+   "key_label": "/etc/nullink-jobq/keys/cursor.key via nullink-jobq-council LoadCredential"
+  },
+  {
+   "id": "gemini",
+   "kind": "bot",
+   "display": "Gemini (council seat, no NBiS role)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/gemini.pub",
+   "key_label": "/etc/nullink-jobq/keys/gemini.key via nullink-jobq-council LoadCredential"
+  },
+  {
+   "id": "sentinel",
+   "kind": "bot",
+   "display": "Sentinel (security)",
+   "pubkey_file": "/etc/nullink-jobq/pubkeys/sentinel.pub",
+   "key_label": "/etc/nullink-jobq/keys/sentinel.key (root only; not wired to a bot process yet)"
+  }
+ ],
+ "bindings": [
+  {
+   "project": "nbis",
+   "role": "project_lead",
+   "principal": "jinx"
+  },
+  {
+   "project": "nbis",
+   "role": "supervisor",
+   "principal": "morc"
+  },
+  {
+   "project": "nbis",
+   "role": "worker",
+   "principal": "codex"
+  },
+  {
+   "project": "nbis",
+   "role": "backup",
+   "principal": "claude"
+  },
+  {
+   "project": "nbis",
+   "role": "reviewer",
+   "principal": "cursor"
+  },
+  {
+   "project": "nbis",
+   "role": "security",
+   "principal": "sentinel"
+  }
+ ],
+ "routes": [
+  {
+   "principal": "codex",
+   "adapter": "local_agent",
+   "priority": 10
+  },
+  {
+   "principal": "claude",
+   "adapter": "local_agent",
+   "priority": 10
+  },
+  {
+   "principal": "cursor",
+   "adapter": "local_agent",
+   "priority": 10
+  },
+  {
+   "principal": "gemini",
+   "adapter": "local_agent",
+   "priority": 10
+  },
+  {
+   "principal": "morc",
+   "adapter": "slack_nullink_wake",
+   "priority": 10
+  },
+  {
+   "principal": "jinx",
+   "adapter": "nullink_council_post",
+   "priority": 10
+  }
+ ]
+}

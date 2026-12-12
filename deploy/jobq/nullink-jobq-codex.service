@@ -1,0 +1,47 @@
+# Codex's queue adapter: holds ONLY Codex's queue signing key (LoadCredential codex-key). Runs as the master
+# worker's own user (nullink-codex) because releasing a held master job is limited to that uid. It never runs
+# Codex itself: the master worker does, through codex-dispatch -> nwis-codex-job -> nwis-wrap.sh (unchanged).
+[Unit]
+Description=Nullink job queue adapter for Codex (NBiS worker; releases held master jobs)
+After=nullink-jobq.socket nullink-master-worker.service
+
+[Service]
+Type=simple
+User=nullink-codex
+Group=nullink-master
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -s /opt/nullink/scripts/nullink-jobq agents --config /etc/nullink-jobq/agents-codex.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=codex-key:/etc/nullink-jobq/keys/codex.key
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
