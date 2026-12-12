@@ -208,3 +208,13 @@ Nothing below has been done. John said yes to steps 1, 2 and 9 in principle (dec
 - The Postgres path was not run against a live database in this build (no throwaway Postgres on the build box and no installs allowed); the SQLite path exercises the same Python code and the migration is checked statically.
 - Secrets can sit intact in stored Caddy URIs (decision 8). Whoever can read the audit database or `root` on the VPS can read them; the API only hides them from bots, lists and search.
 - Free text a bot types as a request reason is scanned like any other text, but a secret with no recognisable shape can still slip through; the reason field is not a place for secrets.
+
+## SSH logins attributed by key (decision 7)
+Each bot has its own ed25519 key (comment `nullaudit-bot:<bot>`) in the `morc` account's `authorized_keys`. sshd (LogLevel INFO) logs
+`Accepted publickey for morc ... ED25519 SHA256:<fp>`. The agent's journald source maps the fingerprint with `/etc/nullaudit/ssh-key-bots.json`
+(example: `nullaudit/deploy/ssh-key-bots.example.json`; no sshd change needed):
+- `keys` (one bot per key): the `ssh.login` event gets `actor_id = <bot>`, `details.bot`, `details.user` (the OS account), `details.key_id`
+  (`ED25519 SHA256:...`, kept readable), tags `ssh-bot-key` and `bot:<bot>`.
+- `shared_keys`: the OS user stays the actor; tag `ssh-shared-key` (a login nobody can attribute to one bot).
+- `service_keys`: tag `ssh-service-key` and `details.key_label` (relay, OOB, terminal keys).
+- any other key: tag `ssh-unmapped-key`. Password logins and failures are not touched. No map file = behaviour unchanged.
