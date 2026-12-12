@@ -1,0 +1,16 @@
+# Live job progress view: listening socket for the read-only, sanitizing feed (job_progress_service.py).
+# root:nullink 0660 -> only nullink.service (group nullink) can read the sanitized summaries.
+# Install: cp to /etc/systemd/system/, systemctl daemon-reload, systemctl enable --now nullink-job-progress.socket
+[Unit]
+Description=Nullink live job progress feed socket (sanitized summaries for nullink.service)
+
+[Socket]
+ListenStream=/run/nullink-job-progress/progress.sock
+SocketUser=root
+SocketGroup=nullink
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+
+[Install]
+WantedBy=sockets.target

@@ -34,6 +34,7 @@ import avatars
 import nullvault
 import nullvault_reports
 import nullaudit_gate  # NullAudit read API gate; 404 unless NULLAUDIT_UPSTREAM is set
+import job_progress_gate  # live job progress view (/progress/<project>); sanitized sidecar feed
 
 from phone_bridge import PhoneBridgeError, get_bridge
 
@@ -4100,6 +4101,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if nullaudit_gate.handles(path):
             return nullaudit_gate.handle(self, "GET", path)
+        if job_progress_gate.handles("GET", path):
+            return job_progress_gate.handle(self, "GET", path)
         if nullvault.handles("GET", path):
             return nullvault.handle(self, "GET", path)  # NullVault device list; 404 unless NULLVAULT_ENABLED=1
         if nullvault_reports.web_handles("GET", path):
