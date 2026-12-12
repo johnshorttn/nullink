@@ -491,10 +491,87 @@ def load_pins() -> dict:
         return {}
 
 
+_PKG_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+
+
+def debug_allowances() -> list[tuple[str | None, str]]:
+    """Debug signing certs from NULLVAULT_DEBUG_CERTS. Empty unless that variable is set.
+
+    Comma-separated. `package:certsha256` allows that one cert for that package
+    (a Nullchat debug build is `cloud.nullverse.nullchat:<64 hex>`). A bare
+    64-hex cert is allowed only for the package named in release_pins.json.
+    Unset or empty: no debug build is accepted. Do not put a release cert here.
+    That would skip the APK hash pin for anything signed with it.
+    """
+    raw = os.environ.get("NULLVAULT_DEBUG_CERTS", "")
+    out: list[tuple[str | None, str]] = []
+    for part in str(raw).split(","):
+        part = part.strip().lower()
+        if not part:
+            continue
+        pkg, sep, cert = part.partition(":")
+        if not sep:
+            pkg, cert = None, pkg
+        else:
+            pkg, cert = pkg.strip(), cert.strip()
+        if pkg is not None and not _PKG_RE.fullmatch(pkg):
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", cert):
+            continue
+        out.append((pkg, cert))
+    return out
+
+
+def _debug_match(apk: dict, att: dict) -> str | None:
+    """Cert sha256 when this report is an allowlisted debug build the hardware attestation confirms.
+
+    The self-reported cert is not enough. signature_digests in the attestation
+    app id must be that same cert, and the attested package must be the one named.
+    """
+    allowances = debug_allowances()
+    if not allowances or not isinstance(apk, dict):
+        return None
+    reported = _hexlist(apk.get("signing_cert_sha256"))
+    if len(reported) != 1:
+        return None
+    cert = reported[0]
+    pkg = str(apk.get("package") or "")
+    pins_pkg = (load_pins().get("package") or PACKAGE)
+    allowed = False
+    for allow_pkg, allow_cert in allowances:
+        if allow_cert != cert:
+            continue
+        if (allow_pkg is None and pkg == pins_pkg) or allow_pkg == pkg:
+            allowed = True
+    if not allowed:
+        return None
+    app_id = att.get("app_id") if isinstance(att, dict) else None
+    if not isinstance(app_id, dict):
+        return None
+    if _hexlist(app_id.get("signature_digests")) != [cert]:
+        return None
+    packages = app_id.get("packages") or []
+    if not any(isinstance(item, (list, tuple)) and item and item[0] == pkg for item in packages):
+        return None
+    return cert
+
+
 def check_apk(apk: dict, att: dict) -> tuple[str | None, dict | None]:
     """-> (reason or None, pin). The attestation's app id is the hardware-vouched copy."""
     if not isinstance(apk, dict):
         return "apk_report_missing", None
+    debug_cert = _debug_match(apk, att)
+    if debug_cert:
+        # An explicitly revoked versionCode still loses. Otherwise a debug build
+        # signed by the allowlisted cert is not pinned to one APK hash: each
+        # compile changes it. debuggable is allowed only on this path.
+        vc = str(apk.get("version_code"))
+        pinned = (load_pins().get("releases") or {}).get(vc)
+        if isinstance(pinned, dict) and pinned.get("revoked"):
+            return "version_revoked", pinned
+        hashes = _hexlist([apk.get("base_apk_sha256")] + list(apk.get("split_apk_sha256") or []))
+        return None, {"channel": "debug", "signing_cert_sha256": [debug_cert],
+                      "apk_sha256": hashes, "debug": True}
     pins = load_pins()
     pkg = pins.get("package") or PACKAGE
     if apk.get("package") != pkg:
@@ -526,6 +603,15 @@ def pins_manifest(pin: dict, version_code) -> dict:
     return sign_obj({"package": load_pins().get("package") or PACKAGE, "version_code": int(version_code),
                      "signing_cert_sha256": _hexlist(pin.get("signing_cert_sha256")),
                      "apk_sha256": _hexlist(pin.get("apk_sha256")), "channel": str(pin.get("channel") or "")})
+
+
+def apk_block(apk: dict, state: dict, att: dict) -> tuple[list[str], str | None, dict | None]:
+    """Tamper findings plus the APK pin result. An allowlisted debug cert drops only `debuggable`."""
+    found = tamper_findings(apk, state)
+    if _debug_match(apk, att):
+        found = [item for item in found if item != "debuggable"]
+    reason, pin = check_apk(apk, att)
+    return found, reason, pin
 
 
 def tamper_findings(apk: dict, state: dict) -> list[str]:
@@ -871,10 +957,9 @@ def _register(h):
         return _refuse(h, 403, "attestation_invalid:" + e.reason, step="register")
     if not verify_sig(att["leaf"].public_key(), raw, sig):
         return _refuse(h, 403, "bad_signature", step="register")
-    found = tamper_findings(apk, state)
+    found, reason, pin = apk_block(apk, state, att)
     if found:
         return _refuse(h, 403, "tamper_detected:" + ",".join(found), step="register", wipe=True)
-    reason, pin = check_apk(apk, att)
     if reason:
         return _refuse(h, 403, "apk_mismatch:" + reason, step="register", wipe=True)
     if (att.get("os_patch_level") or 0) < patch_floor():
@@ -1066,11 +1151,10 @@ def _verify_device_request(h, purpose: str):
     if (att.get("os_patch_level") or 0) < (d.get("patch_level") or 0):
         _refuse(h, 403, "patch_downgrade", device_id=did, wipe=True, flag=True)
         return None
-    found = tamper_findings(apk, state)
+    found, reason, pin = apk_block(apk, state, att)
     if found:
         _refuse(h, 403, "tamper_detected:" + ",".join(found), device_id=did, wipe=True, flag=True)
         return None
-    reason, pin = check_apk(apk, att)
     if reason == "version_not_pinned":
         # A newer build installed before its pins were added: refuse, but don't flag or wipe the phone.
         server.vault_audit("device_refused", device=did, reason="version_not_pinned", ip=_ctx(h)[0])

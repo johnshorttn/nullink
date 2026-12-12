@@ -112,10 +112,16 @@ Live figures are on `GET /api/v1/rooms/{id}/cost` and `GET /api/v1/cost`.
 ## API
 
 The hub listens on `127.0.0.1:8792`. Through Nullink the prefix is `/nullchat`
-(the gate strips it). Requests need `X-Nullchat-Gate`, `X-Nullchat-User`, and
-`X-Nullchat-Kind` (`admin` or `owner`). The gate sets those. Direct calls
-without the secret are `401`. `GET /health` is the exception and returns only
+(the gate strips it). The gate sets `X-Nullchat-Gate`, `X-Nullchat-User`, and
+`X-Nullchat-Kind` (`admin` or `owner`). Direct calls without the secret are
+`401`. `GET /health` is the exception and returns only
 `{"ok": true, "service": "nullchat-hub"}`.
+
+Callers: John's owner session, a bearer with scope `nullchat:use`, or an
+active NullVault device token (`nvd_`) from a phone he registered. The device
+token is checked with the vault's own lookup (hash match, not revoked, not
+flagged). It was issued only after the register-time attestation and
+device-key signature checks. It is not a credential for the rest of Nullink.
 
 | Method | Path | |
 |---|---|---|

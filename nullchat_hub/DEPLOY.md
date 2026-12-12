@@ -40,6 +40,7 @@ Who can call it once the gate is on:
 
 - John's owner session (PIN or authenticator) → `X-Nullchat-Kind: admin`
 - A bearer token John mints with scope `nullchat:use` (not granted by default) → `Kind: owner`
+- The Nullchat Android app's NullVault device token (`Authorization: Bearer nvd_…`), if that device is still active in the vault registry → `Kind: owner`, user is the device id. Revoked and flagged devices are refused. The same token does not authenticate any other Nullink path. The app does not need a separate `nullchat:use` token.
 
 Guests and the public portal hosts are refused. The hub still checks the
 gate secret itself, so a process on the box that dials `127.0.0.1:8792`

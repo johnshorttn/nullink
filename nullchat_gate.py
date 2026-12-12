@@ -11,6 +11,12 @@ Who gets through:
   * a paired phone's Nullink session        -> the same owner session
   * a Nullink Bearer token with nullchat:use -> User: <token name>, Kind: owner
     (mint this only for John's own devices; it is not a default agent scope)
+  * a registered NullVault device token (nvd_) that is still active
+    -> User: the device id, Kind: owner
+    The token is the one issued after register-time attestation, APK pin, and
+    device-key signature checks. This gate uses the same lookup as the vault
+    (device_by_token): hash match, not revoked, not flagged. It does not accept
+    that token on any other Nullink path.
 Guests and the public portal hosts never reach it. The hub listens on loopback only
 and rejects any request that does not carry the gate secret.
 """
@@ -54,26 +60,68 @@ def handles(path: str) -> bool:
     return path == PREFIX or path.startswith(PREFIX + "/")
 
 
+def _device_identity(h, token: str):
+    """Active NullVault device, or None after this function has already answered.
+
+    Registration is where the attestation chain, the device-key signature, and
+    the APK pin are checked. A later Bearer nvd_ is the vault's own session for
+    that device. Revoked and flagged devices are refused the same way
+    /api/vault/sync-challenge refuses them.
+    """
+    import nullvault
+    import server as srv
+    nullvault.server = srv
+    device = nullvault.device_by_token(token)
+    if not device:
+        h._json(401, {"error": "unauthorized"})
+        return None
+    status = device.get("status")
+    if status == "revoked":
+        h._json(403, {"error": "revoked", "wipe": True})
+        return None
+    if status != "active":
+        h._json(403, {"error": status or "forbidden"})
+        return None
+    user = _SLUG.sub("-", str(device.get("device_id") or "").lower()).strip("-")[:63]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._:@-]{0,62}", user or ""):
+        h._json(401, {"error": "unauthorized"})
+        return None
+    return user, "owner", f"device:{device['device_id']}"[:80]
+
+
+def _caller(h):
+    """(user, kind, ref) or None after a response was sent."""
+    auth = h._resolve_auth()
+    if auth and auth.get("type") == "session":
+        rec = auth.get("session_record") or {}
+        if rec.get("method") == "guest":
+            h._json(403, {"error": "guest_forbidden"})
+            return None
+        return "john", "admin", "session"
+    if auth and auth.get("type") == "bearer":
+        if SCOPE in (auth.get("scopes") or []):
+            user = _SLUG.sub("-", str(auth.get("name") or "").lower()).strip("-")[:63] or f"token-{auth.get('token_id')}"
+            return user, "owner", f"token:{auth.get('token_id')}"
+        h._json(403, {"error": "forbidden", "missing_scopes": [SCOPE]})
+        return None
+    token = h._bearer_token() if hasattr(h, "_bearer_token") else None
+    if token and token.startswith("nvd_"):
+        return _device_identity(h, token)
+    h._json(401, {"error": "unauthorized"})
+    return None
+
+
 def handle(h, method: str, path: str) -> None:
     up, secret = upstream(), _secret()
     if not up or not secret or getattr(h, "portal_host", False):
         return h._json(404, {"error": "not_found"})
     if path == PREFIX:
         return h._send(302, b"", "text/plain", [("Location", PREFIX + "/api/v1/rooms")])
-    auth = h._resolve_auth()
-    if not auth:
-        return h._json(401, {"error": "unauthorized"})
-    if auth.get("type") == "session":
-        rec = auth.get("session_record") or {}
-        if rec.get("method") == "guest":
-            return h._json(403, {"error": "guest_forbidden"})
-        user, kind, ref = "john", "admin", "session"
-    elif auth.get("type") == "bearer" and SCOPE in (auth.get("scopes") or []):
-        user = _SLUG.sub("-", str(auth.get("name") or "").lower()).strip("-")[:63] or f"token-{auth.get('token_id')}"
-        kind, ref = "owner", f"token:{auth.get('token_id')}"
-    else:
-        return h._json(403, {"error": "forbidden", "missing_scopes": [SCOPE]})
-    if method != "GET" and auth.get("type") == "session":
+    caller = _caller(h)
+    if not caller:
+        return
+    user, kind, ref = caller
+    if method != "GET" and ref == "session":
         import server
         if h.headers.get("Origin") not in server.SSH_ALLOWED_ORIGINS:
             return h._json(403, {"error": "bad_origin"})

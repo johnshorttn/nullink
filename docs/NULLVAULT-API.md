@@ -158,6 +158,8 @@ Server rule: the versionCode must be pinned and not revoked; the reported signin
 attestation's package version equals `version_code`. Managed with `python3 nullvault.py pin-add …`
 (no HTTP route; root/nullink on the box only).
 
+`NULLVAULT_DEBUG_CERTS` is empty by default. When set (see docs/NULLVAULT.md), a debug signing cert named there may register without an APK-hash pin and with `debuggable: true`, but only if the hardware attestation's signature digests are that cert. It does not skip TOTP, the attestation chain, or the device-key signature.
+
 ## 5. Admin (owner cookie session; never a Bearer token)
 
 ### 5.1 `GET /api/vault/devices`
