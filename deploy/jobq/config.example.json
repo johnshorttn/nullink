@@ -1,0 +1,34 @@
+{
+ "dsn": "dbname=nullink_jobq host=/run/postgresql",
+ "socket": "/run/nullink-jobq/jobq.sock",
+ "mode_file": "/etc/nullink-jobq/nbis-mode",
+ "wake_dir": "/var/lib/nullink-jobq/wake",
+ "nullink_url": "http://127.0.0.1:8766",
+ "nullaudit_socket": "/run/nullaudit/agent.sock",
+ "intake_users": [
+  "nullink-codex"
+ ],
+ "progress_users": [
+  "nullink-codex",
+  "nullink"
+ ],
+ "admin_view_users": [
+  "nullink"
+ ],
+ "digest_users": [
+  "morc",
+  "jinx"
+ ],
+ "queue": {
+  "ack_timeout": 120,
+  "max_attempts": 3,
+  "max_failovers": 2,
+  "max_handoffs": 3,
+  "lease_ttl": 600,
+  "intake_projects": [
+   "nbis"
+  ],
+  "intake_requires_approval": false,
+  "intake_requires_review": false
+ }
+}

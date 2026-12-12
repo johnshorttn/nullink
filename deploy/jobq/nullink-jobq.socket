@@ -1,0 +1,16 @@
+# Nullink job queue socket. Group nullink-jobq-clients (nullink, nullink-codex, nullink-council, morc, jinx).
+# Events on it are only accepted when signed with the sender's own Ed25519 key; intake/progress/admin ops
+# are additionally limited by peer uid inside the service.
+[Unit]
+Description=Nullink job queue socket
+
+[Socket]
+ListenStream=/run/nullink-jobq/jobq.sock
+SocketUser=nullink-jobq
+SocketGroup=nullink-jobq-clients
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+
+[Install]
+WantedBy=sockets.target

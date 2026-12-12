@@ -1,0 +1,25 @@
+#!/bin/bash
+# nullink-jobq-mode direct|shadow|queue|status - the ONE switch for how NBiS jobs are dispatched (root).
+#   direct  old path: master worker runs NBiS jobs right away (queue not involved). Any job the queue is
+#           still holding is released to the old path immediately.
+#   shadow  old path still dispatches; the queue records each NBiS job (for comparison).
+#   queue   the queue leases each NBiS job to Codex, whose adapter releases it to the master worker.
+# The master worker reads the file on every submit; no restart needed.
+set -euo pipefail
+F=/etc/nullink-jobq/nbis-mode
+M=${1:-status}
+[ "$(id -u)" = 0 ] || { echo "nullink-jobq-mode: run as root (sudo)" >&2; exit 97; }
+if [ "$M" = status ]; then echo "NBiS dispatch mode: $(cat "$F" 2>/dev/null || echo direct)"; exit 0; fi
+case "$M" in direct|shadow|queue) ;; *) echo "usage: nullink-jobq-mode direct|shadow|queue|status" >&2; exit 2;; esac
+install -d -o root -g root -m 0755 /etc/nullink-jobq
+printf '%s\n' "$M" > "$F.tmp"; chmod 0644 "$F.tmp"; mv -f "$F.tmp" "$F"
+logger -p authpriv.notice -t nullink-jobq-mode "NBiS dispatch mode set to $M by ${SUDO_USER:-root}"
+if [ "$M" = direct ]; then
+  # hand any held NBiS jobs back to the old path (only the worker's own uid may release)
+  sudo -n -u nullink-codex /usr/bin/python3 -s -c '
+import json, socket
+s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect("/run/nullink-master/worker.sock")
+s.sendall((json.dumps({"name": "queue_release_all", "arguments": {}}) + "\n").encode())
+print("released held jobs:", s.makefile().readline().strip())' || echo "warning: could not reach the master worker to release held jobs" >&2
+fi
+echo "NBiS dispatch mode: $M"

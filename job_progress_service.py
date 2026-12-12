@@ -37,6 +37,15 @@ _PROJECT = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _JOB = re.compile(r"^[0-9a-f]{32}$")
 
 
+def jobq_call(obj: dict, socket_path: str, timeout: float = 5.0) -> dict:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(socket_path)
+        s.sendall((json.dumps(obj) + "\n").encode())
+        buf = s.makefile("rb").readline(2 * 1024 * 1024)
+    return json.loads(buf or b"{}")
+
+
 def worker_call(name: str, arguments: dict, socket_path: str, timeout: float = 15.0):
     """The one data-access function. Swap this to read a future job queue instead."""
     if name not in READ_TOOLS:
@@ -57,8 +66,10 @@ def worker_call(name: str, arguments: dict, socket_path: str, timeout: float = 1
 
 class Feed:
     def __init__(self, projects, worker_socket, state_file=None, stale_after=job_progress.DEFAULT_STALE_AFTER,
-                 call=None, keep=30, clock=time.time):
+                 call=None, keep=30, clock=time.time, jobq_socket=None):
         self.projects = [p for p in projects if _PROJECT.match(p)]
+        self.jobq_socket = jobq_socket
+        self.queue_error = None
         self.worker_socket = worker_socket
         self.state_file = Path(state_file) if state_file else None
         self.stale_after = stale_after
@@ -95,7 +106,35 @@ class Feed:
             pass
 
     def active(self) -> bool:
-        return any(r.get("state") in (None, "queued", "running", "cancelling") for r in self.records.values())
+        return any(r.get("state") in (None, "queued", "held", "running", "cancelling") for r in self.records.values())
+
+    def queue_overlay(self) -> None:
+        """Attach the Nullink job queue's view (state, worker, attempt, handoffs) to each job, read
+        from nullink-jobq's read-only progress op. Missing queue = no overlay (view keeps working)."""
+        path = self.jobq_socket
+        if not path:
+            return
+        by_id = {}
+        for project in self.projects:
+            try:
+                r = jobq_call({"op": "progress", "project": project}, path)
+            except (OSError, ValueError):
+                self.queue_error = "unreachable"
+                return
+            if not r.get("ok"):
+                self.queue_error = str(r.get("error"))[:40]
+                return
+            for j in (r.get("result") or {}).get("jobs") or []:
+                if j.get("master_job_id"):
+                    by_id[j["master_job_id"]] = j
+        self.queue_error = None
+        with self.lock:
+            for job, rec in self.records.items():
+                q = by_id.get(job)
+                rec["queue"] = None if q is None else {
+                    "state": q.get("state"), "worker": q.get("worker"), "reason": q.get("reason"),
+                    "attempt": q.get("attempt"), "handoffs": q.get("handoffs"), "mode": q.get("mode"),
+                    "needs_approval": q.get("needs_approval"), "needs_review": q.get("needs_review")}
 
     def poll(self) -> None:
         now = self.clock()
@@ -139,6 +178,7 @@ class Feed:
             with self.lock:
                 order = sorted(self.records.values(), key=lambda r: r.get("created_at") or 0, reverse=True)
                 self.records = {r["id"]: r for r in order[: self.keep]}
+            self.queue_overlay()
             self.last_ok, self.last_error = now, None
             self._save()
         except Exception as exc:  # keep serving the last good summaries, flagged stale
@@ -156,6 +196,7 @@ class Feed:
         return {
             "project": project, "generated_at": now, "refresh_s": 30,
             "stale_after_s": self.stale_after,
+            "queue": {"connected": bool(self.jobq_socket) and self.queue_error is None, "error": self.queue_error},
             "feed": {"ok": self.last_error is None and self.last_ok is not None,
                      "last_poll_at": self.last_ok, "error": self.last_error,
                      "stale": self.last_ok is None or now - self.last_ok > 120},
@@ -235,7 +276,8 @@ def main():
     state_dir = os.environ.get("STATE_DIRECTORY", "")
     feed = Feed(projects, os.environ.get("MASTER_SOCKET", "/run/nullink-master/worker.sock"),
                 state_file=(Path(state_dir.split(":")[0]) / "progress.json") if state_dir else None,
-                stale_after=int(os.environ.get("JOB_PROGRESS_STALE_AFTER", job_progress.DEFAULT_STALE_AFTER)))
+                stale_after=int(os.environ.get("JOB_PROGRESS_STALE_AFTER", job_progress.DEFAULT_STALE_AFTER)),
+                jobq_socket=os.environ.get("JOBQ_SOCKET") or None)
     stop = threading.Event()
     threading.Thread(target=feed.run, args=(stop,), daemon=True).start()
     srv = make_server(feed, os.environ.get("JOB_PROGRESS_SOCKET"))
