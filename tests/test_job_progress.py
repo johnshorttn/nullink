@@ -318,6 +318,10 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("overflow-x:scroll", css)
         self.assertIn("::-webkit-scrollbar", css)
         self.assertIn("scrollbar-width:auto", css)
+        html = (server.STATIC / "job-progress.html").read_text()
+        self.assertIn('id="hslider"', html)  # phones hide real scrollbars: a grabbable slider is synced to the table
+        self.assertIn("syncSlider", js)
+        self.assertIn("::-webkit-slider-thumb", css)
 
     def test_page_loads_its_script(self):
         html = (server.STATIC / "job-progress.html").read_text()
