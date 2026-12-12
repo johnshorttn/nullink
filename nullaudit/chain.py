@@ -48,23 +48,43 @@ def batch_message(server_id: str, first_seq: int, body: bytes, sent_at: str) -> 
 
 
 def verify_server_chain(server_id: str, rows: list[dict], start_prev: bytes | None = None,
-                        start_seq: int = 1) -> dict:
+                        start_seq: int = 1, acknowledged: dict | None = None) -> dict:
     """rows: dicts with server_seq, canonical, entry_hash, prev_hash (bytes), ordered by seq.
-    Returns {"ok": bool, "checked": n, "broken_at": seq|None, "reason": str|None}."""
+    acknowledged: {seq: break} from the collector's recorded integrity.chain_break events. A
+    prev_hash mismatch is allowed only where a recorded break names exactly this seq, the
+    expected prev (hash of seq-1), the actual prev and this entry's hash, and was recorded
+    before the entry was stored (when ingest_seq is known).
+    Returns {"ok": bool, "checked": n, "broken_at": seq|None, "reason": str|None,
+    "acknowledged_breaks": [...]}."""
     prev = start_prev if start_prev is not None else server_genesis(server_id)
     expect = start_seq
+    acked: list[dict] = []
     for i, r in enumerate(rows):
         seq = r["server_seq"]
         if seq != expect:
-            return {"ok": False, "checked": i, "broken_at": expect, "reason": "gap"}
-        if bytes(r["prev_hash"]) != prev:
-            return {"ok": False, "checked": i, "broken_at": seq, "reason": "prev_hash mismatch"}
+            return {"ok": False, "checked": i, "broken_at": expect, "reason": "gap", "acknowledged_breaks": acked}
         h = entry_hash(r["canonical"])
+        if bytes(r["prev_hash"]) != prev:
+            b = (acknowledged or {}).get(seq)
+            ok = (b is not None and b["server_id"] == server_id and b["seq"] == seq
+                  and b["expected_prev_hash"] == prev.hex() and b["actual_prev_hash"] == bytes(r["prev_hash"]).hex()
+                  and b["entry_hash"] == h.hex() and h == bytes(r["entry_hash"])
+                  and (r.get("ingest_seq") is None or b.get("ack_ingest_seq") is None
+                       or b["ack_ingest_seq"] < r["ingest_seq"]))
+            if not ok:
+                return {"ok": False, "checked": i, "broken_at": seq, "reason": "prev_hash mismatch",
+                        "acknowledged_breaks": acked}
+            acked.append({"seq": seq, "expected_prev_hash": b["expected_prev_hash"],
+                          "actual_prev_hash": b["actual_prev_hash"], "entry_hash": b["entry_hash"],
+                          "reason": b.get("reason"), "auth_id": b.get("auth_id"),
+                          "ack_ingest_seq": b.get("ack_ingest_seq"), "status": "recorded and acknowledged"})
         if h != bytes(r["entry_hash"]):
-            return {"ok": False, "checked": i, "broken_at": seq, "reason": "entry_hash mismatch (edited)"}
+            return {"ok": False, "checked": i, "broken_at": seq, "reason": "entry_hash mismatch (edited)",
+                    "acknowledged_breaks": acked}
         prev = h
         expect += 1
-    return {"ok": True, "checked": len(rows), "broken_at": None, "reason": None, "head": prev.hex()}
+    return {"ok": True, "checked": len(rows), "broken_at": None, "reason": None, "head": prev.hex(),
+            "acknowledged_breaks": acked}
 
 
 def verify_central_chain(rows: list[dict], start_prev: bytes | None = None, start_seq: int = 1) -> dict:

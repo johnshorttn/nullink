@@ -17,6 +17,11 @@ from nullaudit.canon import canonicalize
 from nullaudit.event import is_high_priority, now_utc, uuid7
 from nullaudit.keys import SigningKey
 
+
+class SpoolStateError(RuntimeError):
+    """The spool's recorded chain head disagrees with its newest outbox row. Appends stop
+    (fail closed) instead of linking a new entry to the wrong prev_hash or to genesis."""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS outbox (
   server_seq   INTEGER PRIMARY KEY,
@@ -53,25 +58,54 @@ class Spool:
         self._pressure_emitted = False
 
     # ---- state ----
+    # One sqlite3 connection is shared by the main loop (sources, ship, prune) and the socket
+    # thread (producer submits). sqlite3 connections are not safe for concurrent use: on
+    # 2026-12-12 a ship-side read raced an append, the append's read of last_hash came back
+    # empty and seq 84547 was linked to the genesis hash. Every statement now runs under
+    # self._lock, and the head used for linking is read from the outbox inside the append's
+    # write transaction.
     def _get(self, k: str, default=None):
-        row = self.db.execute("SELECT v FROM agent_state WHERE k=?", (k,)).fetchone()
+        with self._lock:
+            row = self.db.execute("SELECT v FROM agent_state WHERE k=?", (k,)).fetchone()
         return json.loads(row[0]) if row else default
 
     def _set(self, k: str, v) -> None:
-        self.db.execute("INSERT INTO agent_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                        (k, json.dumps(v)))
+        with self._lock:
+            self.db.execute("INSERT INTO agent_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                            (k, json.dumps(v)))
+
+    def _head_locked(self) -> tuple[int, bytes]:
+        """Chain head for linking. Caller holds self._lock (and, for an append, the write txn).
+
+        The newest outbox row is authoritative (prune always keeps it). agent_state must agree
+        with it; any disagreement - including a missing value - raises SpoolStateError. Genesis
+        is used only when the spool has never held an entry."""
+        row = self.db.execute("SELECT server_seq, entry_hash FROM outbox ORDER BY server_seq DESC LIMIT 1").fetchone()
+        st_seq = self._get("last_seq")
+        st_hash = self._get("last_hash")
+        if row is None:
+            if st_seq in (None, 0) and st_hash is None:
+                return 0, chain.server_genesis(self.server_id)
+            if isinstance(st_seq, int) and st_seq > 0 and isinstance(st_hash, str) and len(st_hash) == 64:
+                return st_seq, bytes.fromhex(st_hash)  # outbox emptied by hand; state still knows the head
+            raise SpoolStateError("spool has no outbox rows and no usable chain head")
+        seq, h = int(row[0]), bytes(row[1])
+        if st_seq != seq or st_hash != h.hex():
+            raise SpoolStateError(f"spool head mismatch: outbox seq {seq}, state seq {st_seq!r}")
+        return seq, h
 
     def head(self) -> tuple[int, bytes]:
-        seq = self._get("last_seq", 0)
-        h = self._get("last_hash")
-        return seq, (bytes.fromhex(h) if h else chain.server_genesis(self.server_id))
+        with self._lock:
+            return self._head_locked()
 
     def size_bytes(self) -> int:
-        row = self.db.execute("SELECT COALESCE(SUM(LENGTH(canonical)),0) FROM outbox WHERE state='pending'").fetchone()
+        with self._lock:
+            row = self.db.execute("SELECT COALESCE(SUM(LENGTH(canonical)),0) FROM outbox WHERE state='pending'").fetchone()
         return int(row[0])
 
     def depth(self) -> int:
-        return int(self.db.execute("SELECT COUNT(*) FROM outbox WHERE state='pending'").fetchone()[0])
+        with self._lock:
+            return int(self.db.execute("SELECT COUNT(*) FROM outbox WHERE state='pending'").fetchone()[0])
 
     # ---- append ----
     def append(self, core: dict, host: dict) -> dict | None:
@@ -110,31 +144,32 @@ class Spool:
                                  "tags": ["spool-overflow", "gap"]}, host)
 
     def _append_locked(self, core: dict, host: dict) -> dict:
-        seq, prev = self.head()
-        seq += 1
-        entry = dict(core)
-        entry.update(event_id=core.get("event_id") or uuid7(), server_id=self.server_id,
-                     server_seq=seq, prev_hash=prev.hex(), host=host)
-        entry = {k: v for k, v in entry.items() if v is not None}
-        canonical = canonicalize(entry)
-        h = chain.entry_hash(canonical)
-        sig = self.key.sign(h)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            seq, prev = self._head_locked()
+            seq += 1
+            entry = dict(core)
+            entry.update(event_id=core.get("event_id") or uuid7(), server_id=self.server_id,
+                         server_seq=seq, prev_hash=prev.hex(), host=host)
+            entry = {k: v for k, v in entry.items() if v is not None}
+            canonical = canonicalize(entry)
+            h = chain.entry_hash(canonical)
+            sig = self.key.sign(h)
             self.db.execute("INSERT INTO outbox(server_seq,event_id,canonical,prev_hash,entry_hash,source_sig,created_at)"
                             " VALUES(?,?,?,?,?,?,?)", (seq, entry["event_id"], canonical, prev, h, sig, now_utc()))
             self._set("last_seq", seq)
             self._set("last_hash", h.hex())
             self.db.execute("COMMIT")
-        except Exception:
+        except BaseException:
             self.db.execute("ROLLBACK")
             raise
         return {"event_id": entry["event_id"], "server_seq": seq, "entry_hash": h.hex()}
 
     # ---- shipping ----
     def pending(self, from_seq: int, limit: int = 500, max_bytes: int = 512 * 1024) -> list[dict]:
-        rows = self.db.execute("SELECT server_seq, canonical, entry_hash, prev_hash, source_sig FROM outbox"
-                               " WHERE server_seq>=? ORDER BY server_seq LIMIT ?", (from_seq, limit)).fetchall()
+        with self._lock:
+            rows = self.db.execute("SELECT server_seq, canonical, entry_hash, prev_hash, source_sig FROM outbox"
+                                   " WHERE server_seq>=? ORDER BY server_seq LIMIT ?", (from_seq, limit)).fetchall()
         out, size = [], 0
         for r in rows:
             size += len(r[1])
@@ -165,7 +200,11 @@ class Spool:
         return int(self._get("last_acked_seq", 0))
 
     def state(self) -> dict:
-        seq, h = self.head()
+        with self._lock:
+            return self._state_locked()
+
+    def _state_locked(self) -> dict:
+        seq, h = self._head_locked()
         return {"last_seq": seq, "last_hash": h.hex(), "last_acked_seq": self.last_acked(),
                 "pending": self.depth(), "pending_bytes": self.size_bytes(),
                 "last_ack_central_head": self._get("last_ack_central_head")}
