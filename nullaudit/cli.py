@@ -20,13 +20,16 @@ from nullaudit import chain, keys
 
 
 def verify_store(store, checkpoint_pubkey: bytes | None = None, server_pubkeys: dict | None = None,
-                 collector_id: str = "collector") -> dict:
+                 collector_id: str = "collector", collector_pubkey: bytes | None = None) -> dict:
     """Full verification: central chain, every server chain, entry signatures, latest checkpoint.
 
-    A server-chain link break passes only when the collector's own (verified) chain holds a
-    recorded integrity.chain_break event for exactly that break; it is then listed under
-    acknowledged_breaks. Any other break fails as before."""
-    from nullaudit.collector.breaks import recorded_breaks
+    A server-chain link break passes only when (1) a TRUSTED collector public key is given,
+    (2) the collector's own chain verifies, and (3) it holds an integrity.chain_break
+    acknowledgment for exactly that break whose signature verifies under the trusted key and
+    whose ingest_seq is lower than the broken entry's. Such breaks are reported as "degraded
+    but accounted for". Without a trusted key, acknowledgments are not honoured (fail closed).
+    An acknowledgment whose target entry is not stored yet is "acknowledged but not yet ingested"."""
+    from nullaudit.collector.breaks import ack_shaped_count, recorded_breaks
 
     rows = store.chain_rows(1)
     central = chain.verify_central_chain(rows)
@@ -43,21 +46,35 @@ def verify_store(store, checkpoint_pubkey: bytes | None = None, server_pubkeys: 
             bad = [r["server_seq"] for r in rs if not keys.verify(pub, r["source_sig"], r["entry_hash"])]
             if bad:
                 res = {"ok": False, "broken_at": bad[0], "reason": "bad source signature", "checked": len(rs),
-                       "acknowledged_breaks": res.get("acknowledged_breaks", [])}
+                       "acknowledged_breaks": []}
         return res
 
     servers = {}
     acks: dict[str, dict] = {}
-    if collector_id in by_server:
-        servers[collector_id] = _verify(collector_id, by_server[collector_id])
-        if servers[collector_id]["ok"]:  # breaks count only when the collector's own chain is intact
-            for b in recorded_breaks(by_server[collector_id], collector_id):
-                if b["server_id"] != collector_id:
-                    acks.setdefault(b["server_id"], {}).setdefault(b["seq"], b)
+    recs: list[dict] = []
+    crows = by_server.get(collector_id, [])
+    shaped = ack_shaped_count(crows, collector_id)
+    notes = []
+    if crows:
+        servers[collector_id] = _verify(collector_id, crows)
+        if servers[collector_id]["ok"] and collector_pubkey:
+            recs = recorded_breaks(crows, collector_id, collector_pubkey)
+            for b in recs:
+                acks.setdefault(b["server_id"], {})[b["seq"]] = b
+        if shaped and not collector_pubkey:
+            notes.append(f"{shaped} acknowledgment(s) not honoured: no trusted collector public key given")
+        elif shaped > len(recs):
+            notes.append(f"{shaped - len(recs)} acknowledgment(s) not honoured: bad signature, duplicate or malformed")
     for sid, rs in by_server.items():
         if sid != collector_id:
             servers[sid] = _verify(sid, rs, acks.get(sid))
     acknowledged = [{"server_id": sid, **b} for sid, s in servers.items() for b in s.get("acknowledged_breaks", [])]
+    pending = []
+    for b in recs:
+        stored = by_server.get(b["server_id"], [])
+        if not any(r["server_seq"] == b["seq"] for r in stored):
+            pending.append({"server_id": b["server_id"], "seq": b["seq"], "ack_ingest_seq": b["ack_ingest_seq"],
+                            "auth_id": b.get("auth_id"), "status": "acknowledged but not yet ingested"})
     cp = store.latest_checkpoint()
     cp_res = None
     if cp:
@@ -74,12 +91,17 @@ def verify_store(store, checkpoint_pubkey: bytes | None = None, server_pubkeys: 
     ok = central["ok"] and all(s["ok"] for s in servers.values()) and (not cp_res or (
         cp_res["log_matches_checkpoint"] and cp_res["signature_ok"] is not False and not cp_res["truncated_since_checkpoint"]))
     if ok:
-        summary = "chain ok" + (f" ({len(acknowledged)} acknowledged break{'s' if len(acknowledged) != 1 else ''})"
-                                if acknowledged else "")
+        summary = "chain ok"
+        if acknowledged:
+            n = len(acknowledged)
+            summary += f", degraded but accounted for ({n} acknowledged break{'s' if n != 1 else ''})"
+        if pending:
+            summary += f"; {len(pending)} acknowledged but not yet ingested"
     else:
         summary = f"chain broken: {central.get('reason') or 'see servers'}"
-    return {"ok": ok, "summary": summary, "central": central, "servers": servers, "checkpoint": cp_res,
-            "acknowledged_breaks": acknowledged}
+    return {"ok": ok, "degraded": bool(acknowledged), "summary": summary, "central": central, "servers": servers,
+            "checkpoint": cp_res, "acknowledged_breaks": acknowledged, "acknowledged_not_ingested": pending,
+            "collector_key": "trusted key given" if collector_pubkey else "missing", "notes": notes}
 
 
 def spool_break(spool_path: str, seq: int) -> dict:
@@ -141,6 +163,8 @@ def main(argv=None) -> int:
     v.add_argument("--checkpoint-pubkey")
     v.add_argument("--record", action="store_true", help="record the result as an integrity.verify event")
     v.add_argument("--collector-id", default="collector")
+    v.add_argument("--collector-pubkey", help="trusted collector public key (hex or file, e.g. /etc/nullaudit/collector.pub);"
+                   " required for acknowledged chain breaks to count")
     b = sub.add_parser("authorize-chain-break", help="root only: allow one recorded, acknowledged chain break")
     b.add_argument("--server-id", required=True)
     b.add_argument("--seq", type=int, required=True)
@@ -151,6 +175,12 @@ def main(argv=None) -> int:
     b.add_argument("--spool", help="agent spool to cross-check the hashes against (read-only)")
     b.add_argument("--dir", default=None)
     b.add_argument("--ttl-minutes", type=int, default=60)
+    b.add_argument("--no-db", action="store_true", help="skip the audit.chain_break_authorizations row (SQLite only)")
+    b.add_argument("--owner-dsn-file", help="superuser/owner DSN file (default: runuser -u postgres psql)")
+    ra = sub.add_parser("record-chain-break-authority",
+                        help="root only: record an existing authorization file's authority row in Postgres")
+    ra.add_argument("--file", required=True)
+    ra.add_argument("--owner-dsn-file")
     a = ap.parse_args(argv)
     if a.cmd == "authorize-chain-break":
         from nullaudit.collector import breaks
@@ -160,13 +190,36 @@ def main(argv=None) -> int:
             if found != given:
                 print(json.dumps({"error": "hashes do not match the spool", "spool": found}), file=sys.stderr)
                 return 2
+        d = a.dir or breaks.DEFAULT_AUTH_DIR
         try:
-            doc = breaks.write_authorization(a.dir or breaks.DEFAULT_AUTH_DIR, a.server_id, a.seq, a.expected_prev,
+            doc = breaks.write_authorization(d, a.server_id, a.seq, a.expected_prev,
                                              a.actual_prev, a.entry_hash, a.reason, ttl_minutes=a.ttl_minutes)
         except (breaks.AuthorizationError, FileExistsError) as exc:
             print(json.dumps({"error": str(exc) or type(exc).__name__}), file=sys.stderr)
             return 2
+        if not a.no_db:
+            try:
+                breaks.record_authority(doc, owner_dsn=Path(a.owner_dsn_file).read_text().strip() if a.owner_dsn_file else None)
+            except Exception as exc:  # no authority row -> remove the file so nothing half-authorized remains
+                breaks.auth_path(d, a.server_id, a.seq).unlink()
+                print(json.dumps({"error": f"authority row not recorded: {type(exc).__name__}"}), file=sys.stderr)
+                return 2
         print(json.dumps(doc, indent=1))
+        return 0
+    if a.cmd == "record-chain-break-authority":
+        import os as _os
+        from nullaudit.collector import breaks
+        if _os.geteuid() != 0:
+            print(json.dumps({"error": "must run as root"}), file=sys.stderr)
+            return 2
+        doc = json.loads(Path(a.file).read_text())
+        try:
+            breaks.validate_document(doc, check_expiry=False)
+            breaks.record_authority(doc, owner_dsn=Path(a.owner_dsn_file).read_text().strip() if a.owner_dsn_file else None)
+        except Exception as exc:
+            print(json.dumps({"error": f"{type(exc).__name__}: {str(exc)[:200]}"}), file=sys.stderr)
+            return 2
+        print(json.dumps({"recorded": doc["auth_id"], "server_id": doc["server_id"], "seq": doc["seq"]}))
         return 0
     if a.cmd == "keygen":
         key = keys.SigningKey.load_or_create(a.out)
@@ -177,7 +230,8 @@ def main(argv=None) -> int:
         return 0
     from nullaudit.collector.store import PostgresStore, SQLiteStore
     store = SQLiteStore(a.sqlite) if a.sqlite else PostgresStore(Path(a.dsn_file).read_text().strip())
-    res = verify_store(store, _pubkey_arg(a.checkpoint_pubkey), collector_id=a.collector_id)
+    res = verify_store(store, _pubkey_arg(a.checkpoint_pubkey), collector_id=a.collector_id,
+                       collector_pubkey=_pubkey_arg(a.collector_pubkey))
     print(json.dumps(res, indent=1, default=str))
     if a.record:
         from nullaudit.client import submit

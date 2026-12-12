@@ -54,6 +54,7 @@ class Collector:
         self.internal = None  # an Agent for the collector's own chain (set by service.py)
         self.break_auth_dir: str | None = None  # root-owned chain-break authorizations (service.py)
         self.break_auth_owner_uid = 0
+        self.break_auth_trusted_from = "/"
 
     @property
     def collector_id(self) -> str:
@@ -112,6 +113,8 @@ class Collector:
                 sig = b""
             if not keys.verify(srv["agent_pubkey"], sig, h):
                 raise IngestError(401, "bad_entry_signature", seq=expect_seq)
+            if core.get("action") == breaks.BREAK_ACTION and server_id != breaks.DEFAULT_COLLECTOR_ID:
+                raise IngestError(400, "reserved_action", seq=expect_seq)
             if (core.get("host") or {}).get("server_id") not in (None, server_id):
                 raise IngestError(400, "host_mismatch", seq=expect_seq)
             parsed.append((expect_seq, canonical, core, h, bytes.fromhex(core["prev_hash"]), sig))
@@ -160,15 +163,25 @@ class Collector:
     # ---- acknowledged chain breaks (explicit, one-shot; see collector/breaks.py) ----
     def _acknowledged_break(self, server_id: str, seq: int, expected: bytes, actual: bytes, entry: bytes) -> bool:
         """True only when this exact break is (or, with a valid root authorization, has just been)
-        recorded as a chained integrity.chain_break event in the collector's own chain."""
+        recorded as a signed, chained integrity.chain_break event in the collector's own chain.
+
+        Only the primary collector chain ("collector") records acknowledgments; the DB guard trusts
+        no other. Crash-safe: an acknowledgment that is already in the internal spool (written
+        but not yet shipped) is shipped, never written twice. Concurrent batches serialize on
+        self._lock; a second collector process is stopped by the DB guard (one ack per server/seq)."""
         cid = self.collector_id
-        if server_id == cid or self.internal is None:
+        if cid != breaks.DEFAULT_COLLECTOR_ID or server_id == cid or self.internal is None:
             return False
-        recs = breaks.recorded_breaks(self.store.chain_break_rows(cid), cid)
+        pub = self.internal.key.public_bytes
+
+        def recorded():
+            return breaks.recorded_breaks(self.store.chain_break_rows(cid), cid, pub)
+        recs = recorded()
         for b in recs:
             if b["server_id"] == server_id and b["seq"] == int(seq):
                 return breaks.matches(b, server_id, seq, expected, actual, entry)
-        auth = breaks.load_authorization(self.break_auth_dir, server_id, seq, owner_uid=self.break_auth_owner_uid)
+        auth = breaks.load_authorization(self.break_auth_dir, server_id, seq, owner_uid=self.break_auth_owner_uid,
+                                         trusted_from=self.break_auth_trusted_from)
         if auth is None:
             return False
         if not breaks.matches(auth, server_id, seq, expected, actual, entry):
@@ -177,22 +190,37 @@ class Collector:
         if any(b.get("auth_id") == auth["auth_id"] for b in recs):
             log.warning("chain-break authorization %s was already used; refused", auth["auth_id"])
             return False
-        details = breaks.break_details(auth)
-        self.internal.submit({
-            "action": breaks.BREAK_ACTION, "actor_id": breaks.BREAK_ACTOR, "actor_kind": "system",
-            "identity_source": "agent", "category": "audit_meta", "result": "ok",
-            "target_type": "server", "target": server_id,
-            "summary": (f"Acknowledged chain break on {server_id} at seq {seq} (authorized by "
-                        f"{details.get('authorized_by')}): {details['reason']}"),
-            "details": details, "tags": ["chain-break", "acknowledged"]})
+        queued = self._queued_ack(server_id, seq)
+        if queued is not None and queued.get("auth_id") != auth["auth_id"]:
+            log.warning("a different acknowledgment for %s #%s is already queued; refused", server_id, seq)
+            return False
+        if queued is None:
+            details = breaks.break_details(auth)
+            self.internal.submit({
+                "action": breaks.BREAK_ACTION, "actor_id": breaks.BREAK_ACTOR, "actor_kind": "system",
+                "identity_source": "agent", "category": "audit_meta", "result": "ok",
+                "target_type": "server", "target": server_id,
+                "summary": (f"Acknowledged chain break on {server_id} at seq {seq} (authorized by "
+                            f"{details.get('authorized_by')}): {details['reason']}"),
+                "details": details, "tags": ["chain-break", "acknowledged"]})
         try:
             self.internal.ship_once()
         except Exception as exc:
             log.error("could not record chain break for %s #%s: %s", server_id, seq, type(exc).__name__)
             return False
-        recs = breaks.recorded_breaks(self.store.chain_break_rows(cid), cid)
         return any(b.get("auth_id") == auth["auth_id"] and breaks.matches(b, server_id, seq, expected, actual, entry)
-                   for b in recs)
+                   for b in recorded())
+
+    def _queued_ack(self, server_id: str, seq: int) -> dict | None:
+        """An integrity.chain_break for server_id/seq still pending in the collector's own spool."""
+        for e in self.internal.spool.pending(1, limit=100000, max_bytes=1 << 30):
+            if breaks.BREAK_ACTION not in e["canonical"]:
+                continue
+            core = json.loads(e["canonical"])
+            d = core.get("details") or {}
+            if core.get("action") == breaks.BREAK_ACTION and d.get("server_id") == server_id and d.get("seq") == int(seq):
+                return d
+        return None
 
     def _tagger(self, row: dict) -> list[str]:
         extra = []
