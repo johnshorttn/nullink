@@ -319,6 +319,11 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("::-webkit-scrollbar", css)
         self.assertIn("scrollbar-width:auto", css)
 
+    def test_page_loads_its_script(self):
+        html = (server.STATIC / "job-progress.html").read_text()
+        self.assertIn('<script src="/job-progress.js"></script>', html)
+        self.assertNotIn("<\\/", html)  # an escaped close tag swallows the rest of the page
+
     def test_units_are_least_privilege(self):
         base = Path(server.BASE) / "deploy"
         u = (base / "nullink-job-progress.service").read_text()
