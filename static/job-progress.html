@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>Job progress · Nullink</title>
+<link rel="stylesheet" href="/job-progress.css">
+</head>
+<body>
+<header class="top">
+  <a class="back" href="/">&larr; Nullink</a>
+  <h1><span id="project-name">Project</span> job progress</h1>
+  <div class="meta">
+    <span id="refresh-state" aria-live="polite">Loading&hellip;</span>
+    <button id="refresh-now" type="button">Refresh now</button>
+  </div>
+</header>
+<main>
+  <div id="banner" class="banner" hidden></div>
+  <section aria-labelledby="active-h">
+    <h2 id="active-h">Now</h2>
+    <div id="active"></div>
+  </section>
+  <section aria-labelledby="recent-h">
+    <h2 id="recent-h">Recent jobs</h2>
+    <div class="hscroll" tabindex="0" aria-label="Recent jobs table, scrolls sideways">
+      <table id="recent">
+        <thead><tr><th>Job</th><th>Result</th><th>Started</th><th>Duration</th><th>Last stage</th><th>Tests</th><th>Commands</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+  <p class="foot">Updates every 30 seconds. Stages are shown only when the job's own event stream shows them; nothing here is estimated. No logs, prompts or command text are shown. Times are in <span id="tz">your time zone</span>.</p>
+</main>
+<script src="/job-progress.js"><\/script>
+</body>
+</html>

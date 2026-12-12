@@ -1,0 +1,56 @@
+# Live job progress view: read-only, sanitizing feed. See job_progress_service.py.
+# Runs with the master worker's EXISTING identity (nullink-codex / nullink-master) so no account
+# gains new access to the worker socket or the jobs database; it calls only the worker's read tools
+# (agent_task_status, master_audit) and serves labels, counts and timestamps, never raw output.
+# Worker privileges, the NWIS wrapper and ACLs are untouched. Rollback: systemctl disable --now
+# nullink-job-progress.socket nullink-job-progress.service && rm the two unit files.
+[Unit]
+Description=Nullink live job progress feed (read-only, sanitized; NBiS)
+Requires=nullink-job-progress.socket
+After=nullink-job-progress.socket nullink-master-worker.service
+
+[Service]
+Type=simple
+User=nullink-codex
+Group=nullink-master
+WorkingDirectory=/opt/nullink
+ExecStart=/usr/bin/python3 -I /opt/nullink/job_progress_service.py
+Environment=JOB_PROGRESS_PROJECTS=nbis
+Environment=MASTER_SOCKET=/run/nullink-master/worker.sock
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=nullink-job-progress
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
