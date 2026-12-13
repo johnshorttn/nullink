@@ -261,7 +261,23 @@ class OobRouteTests(S3Base):
         self.assertIn(st, (400, 401, 403))
 
 
+def _root_without_cap_setuid():
+    """True when root cannot change uid: systemd drops CAP_SETUID for User=root services that combine
+    NoNewPrivileges= with MemoryDenyWriteExecute= (the Nullink deploy hook). A root sshd then cannot
+    drop to its privsep user, so every login is reset before authentication."""
+    if os.geteuid() != 0:
+        return False
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("CapEff:"):
+                return not int(line.split()[1], 16) & (1 << 7)  # CAP_SETUID
+    except (OSError, ValueError, IndexError):
+        return False
+    return False
+
+
 @unittest.skipUnless(shutil.which("sshd") or os.path.exists("/usr/sbin/sshd"), "sshd not installed")
+@unittest.skipIf(_root_without_cap_setuid(), "root without CAP_SETUID: a real sshd cannot drop to its privsep user here")
 class RealSshdTests(TestCase):
     """The exact line nulldo builds, parsed and enforced by a real OpenSSH sshd (as this user, on 127.0.0.1)."""
 
