@@ -7,6 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+import nullvault
 import server
 from tests.test_auth import AuthBase, totp_code
 
@@ -137,6 +138,76 @@ class NullchatGateTests(AuthBase):
             status, *_ = self.req("/nullchat/api/v1/rooms", cookie="__Host-nullink_session=guesttok")
         self.assertEqual(status, 403)
         self.assertEqual(len(SEEN), before)
+
+    def _seed_device(self, token, device_id="dev_0123456789abcdef", kind="register", reason=None):
+        nullvault.server = server
+        reg = server.DATA / "nullvault" / "devices.jsonl"
+        if kind == "register" and reg.exists():
+            reg.unlink()
+        fields = {"device_id": device_id}
+        if kind == "register":
+            fields.update(token_sha256=nullvault.sha256_hex(token.encode()), install_id="install-1",
+                          pubkey_spki="AA", device={"name": "Pixel 9", "model": "Pixel 9"},
+                          attestation={"attested_ids": {}}, apk={}, state={}, assurance="full")
+        elif reason:
+            fields["reason"] = reason
+        nullvault.registry_append(kind, **fields)
+
+    def test_device_token_accepted_revoked_missing_and_not_a_global_credential(self):
+        token = "nvd_test-device-token-not-real"
+        self._seed_device(token)
+        with self._on():
+            status, *_ = self.req("/nullchat/api/v1/rooms", headers={"Authorization": "Bearer " + token})
+            self.assertEqual(status, 200)
+            self.assertEqual(SEEN[-1]["X-Nullchat-Kind"], "owner")
+            self.assertEqual(SEEN[-1]["X-Nullchat-User"], "dev_0123456789abcdef")
+            self.assertEqual(SEEN[-1]["X-Nullchat-Ref"], "device:dev_0123456789abcdef")
+            # The phone posts messages. It does not send a browser Origin.
+            status, *_ = self.req(
+                "/nullchat/api/v1/rooms/room_aabbccddeeff0011/messages", "POST",
+                body={"text": "hi from the phone"}, headers={"Authorization": "Bearer " + token},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(SEEN[-1]["method"], "POST")
+            # The same token is not a Nullink session for other routes.
+            seen = len(SEEN)
+            status, _, js, _ = self.req("/api/messages", headers={"Authorization": "Bearer " + token})
+            self.assertEqual(status, 401)
+            self.assertEqual(len(SEEN), seen)
+            # Unknown device.
+            seen = len(SEEN)
+            status, _, js, _ = self.req("/nullchat/api/v1/rooms", headers={"Authorization": "Bearer nvd_not-a-registered-device"})
+            self.assertEqual((status, js.get("error")), (401, "unauthorized"))
+            self.assertEqual(len(SEEN), seen)
+            # No credential at all.
+            status, _, js, _ = self.req("/nullchat/api/v1/cost")
+            self.assertEqual((status, js.get("error")), (401, "unauthorized"))
+        # Revoked after a real registration: the vault's revoke row, not a deleted file.
+        self._seed_device(token)
+        self._seed_device(token, kind="revoke")
+        with self._on():
+            seen = len(SEEN)
+            status, _, js, _ = self.req("/nullchat/api/v1/rooms", headers={"Authorization": "Bearer " + token})
+        self.assertEqual((status, js.get("error"), js.get("wipe")), (403, "revoked", True))
+        self.assertEqual(len(SEEN), seen)
+        # Flagged is not active either.
+        self._seed_device(token)
+        self._seed_device(token, kind="flag", reason="review")
+        with self._on():
+            seen = len(SEEN)
+            status, _, js, _ = self.req("/nullchat/api/v1/rooms", headers={"Authorization": "Bearer " + token})
+        self.assertEqual(status, 403)
+        self.assertEqual(js.get("error"), "flagged")
+        self.assertEqual(len(SEEN), seen)
+
+    def test_wrong_scope_bearer_is_still_refused(self):
+        rec = {"id": "tok2", "name": "Morc", "scopes": ["messages:read"], "sessions": []}
+        with self._on(), patch.object(server, "lookup_bearer_token", lambda t: rec if t == "bot-token" else None):
+            seen = len(SEEN)
+            status, _, js, _ = self.req("/nullchat/api/v1/rooms", headers={"Authorization": "Bearer bot-token"})
+        self.assertEqual(status, 403)
+        self.assertEqual(js.get("missing_scopes"), ["nullchat:use"])
+        self.assertEqual(len(SEEN), seen)
 
     def test_sse_is_proxied(self):
         _st, _js, cookie = self.login(totp_code())

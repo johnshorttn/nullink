@@ -42,12 +42,25 @@ versionCode, wrong signing cert or APK hash (reported or attested), `debuggable`
 | `NULLVAULT_DISCOVERY_CADDY` | `1` | `0` skips the Caddy admin API probe (then Caddyfile, then seed file) |
 | `NULLVAULT_DEVICE_CAP` | `2` | active (non-revoked) devices |
 | `NULLVAULT_PATCH_FLOOR` | `202401` | minimum attested OS patch (YYYYMM) |
+| `NULLVAULT_DEBUG_CERTS` | empty | **off.** Comma-separated debug signing certs. See below. Leave unset on the server John uses day to day |
 | `NULLVAULT_ALERTS` | `1` | `0` silences Slack alerts |
 | `NULLVAULT_STATUS_FETCH` | `1` | fetch Google's attestation revocation list (24 h cache in `data/nullvault/attestation_status.json`) |
 | credential `nullvault_lease_key` | — | Ed25519 seed (base64, 32 bytes) via systemd `LoadCredential`; `NULLVAULT_LEASE_KEY_FILE` for tests |
 
 Release pins: `data/nullvault/release_pins.json` (example: `deploy/nullvault/release_pins.example.json`), managed with
 `python3 nullvault.py pin-add --version-code N --cert-sha256 HEX --apk-sha256 HEX [--channel test]`.
+
+### Debug builds (`NULLVAULT_DEBUG_CERTS`, off by default)
+
+A debug APK is not a pinned release. Registration answers `apk_mismatch` for one of these, in order: the package is not the pinned package (`cloud.nullverse.nullvault` today; Nullchat is `cloud.nullverse.nullchat`), the versionCode is not in `release_pins.json`, the signing cert or APK hash does not match that pin, or `debuggable` is true. A hardware attestation whose app id disagrees is `apk_mismatch:attested_*`. TOTP, the Google attestation chain, and the device-key signature are still required either way.
+
+John's own test installs (Pixel 9, Galaxy Tab A) need the debug keystore's signing-cert SHA-256 on the allowlist, bound to the app's package, and only while he is installing debug builds:
+
+```
+NULLVAULT_DEBUG_CERTS=cloud.nullverse.nullchat:<64 hex sha256 of the debug signing cert>
+```
+
+A bare `<64 hex>` (no package) applies only to the package in `release_pins.json`. While that variable is set, a build whose reported cert is on the list is accepted only if the attestation's `signature_digests` are that same cert and the attested package matches. The APK hash pin and the `debuggable` refusal are skipped for that cert, because a debug APK changes every compile. An explicitly revoked versionCode is still refused. Frida, a debugger in the process, and every other tamper finding are still refused. Unset the variable to restore the release rules. Do not put a release cert in this list: that would skip the hash pin for anything signed with it.
 Pinned Google roots: `nullvault_roots/google_roots.crt` (RSA root f92009e853b6b045 and "Key Attestation CA1"; matched by public key).
 
 Library note: X.509 parsing, ECDSA and Ed25519 use `cryptography`, already a server dependency (vault AES-GCM).
