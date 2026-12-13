@@ -101,6 +101,20 @@ CREATE TABLE IF NOT EXISTS reservations (
 
 CREATE INDEX IF NOT EXISTS idx_res_month ON reservations(month_key, status);
 CREATE INDEX IF NOT EXISTS idx_res_room_day ON reservations(room_id, day_key, status);
+
+CREATE TABLE IF NOT EXISTS slack_threads (
+  room_id TEXT PRIMARY KEY,
+  channel TEXT NOT NULL,
+  thread_ts TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS slack_cursors (
+  room_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  last_message_id INTEGER NOT NULL,
+  PRIMARY KEY (room_id, bot_id)
+);
 """
 
 
@@ -122,6 +136,13 @@ def connect(path: str) -> sqlite3.Connection:
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    if "slack_ts" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN slack_ts TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_slack ON messages(room_id, slack_ts) "
+        "WHERE slack_ts IS NOT NULL"
+    )
 
 
 class Clock:

@@ -10,9 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from nullchat_hub.adapters.anthropic import AnthropicAdapter
-from nullchat_hub.adapters.base import SlackNotReady
 from nullchat_hub.adapters.openai_compat import OpenAICompatAdapter
 from nullchat_hub.adapters.slack import SlackAgentAdapter
+from nullchat_hub.slack_api import SlackClient, render_prompt
 from nullchat_hub.config import DEFAULT_URLS
 from nullchat_hub.context import TurnContext
 from nullchat_hub.http_json import ProviderError
@@ -170,15 +170,32 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("sk-ant", text)
             self.assertEqual(repr(keys), "KeyStore(present=['claude'])")
 
-    def test_slack_stub_documents_milestone_2_and_does_not_connect(self):
-        adapter = SlackAgentAdapter("morc")
-        doc = adapter.__class__.__doc__ or ""
-        self.assertIn("per-room Slack thread", doc)
+    def test_slack_post_mentions_the_agent_and_scrubs_the_token(self):
+        doc = SlackAgentAdapter.__doc__ or ""
+        self.assertIn("Slack thread", doc)
         self.assertIn("signed Slack event", doc)
-        before = len(self.httpd.seen)
-        with self.assertRaises(SlackNotReady):
-            adapter.send(self.ctx())
-        self.assertEqual(len(self.httpd.seen), before)
+        token = "xoxb-test-not-a-real-slack-token"
+        self.httpd.payload = {"ok": True, "ts": "100.1"}
+        client = SlackClient(self.base + "/api")
+        text = render_prompt(
+            room_id="room_abc", chain_id="chain_1", turn_id=3, user_id="UMORC",
+            lines=[("John", "hello")],
+        )
+        ts = client.post_message(token, "C0TEST", text, thread_ts=None)
+        self.assertEqual(ts, "100.1")
+        body = self.httpd.seen[-1]["body"]
+        self.assertIn("nullchat:v1", body["text"])
+        self.assertIn("<@UMORC>", body["text"])
+        self.assertIn("John: hello", body["text"])
+        self.assertNotIn("thread_ts", body)
+        self.httpd.mode = "ok"
+        self.httpd.payload = {"ok": False, "error": token}
+        try:
+            client.post_message(token, "C0TEST", "x", thread_ts="100.1")
+        except Exception as exc:
+            self.assertNotIn(token, str(exc))
+        else:
+            self.fail("expected slack error")
 
 
 if __name__ == "__main__":

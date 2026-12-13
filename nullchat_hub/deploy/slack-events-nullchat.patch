@@ -1,0 +1,123 @@
+--- a/slack_events.py	2026-12-12 22:20:34.985196195 +0000
++++ b/slack_events.py	2026-12-12 22:21:00.869103667 +0000
+@@ -220,6 +220,8 @@
+             CREATE TABLE IF NOT EXISTS jobs (request_key TEXT PRIMARY KEY, bot TEXT, runtime_id TEXT, ref TEXT,
+                                              channel TEXT, thread_ts TEXT, thread_key TEXT, corr TEXT, hop INTEGER,
+                                              expires_at REAL, state TEXT, created REAL, updated REAL, error TEXT);
++            CREATE TABLE IF NOT EXISTS nullchat_threads (bot TEXT, channel TEXT, thread_ts TEXT, room_id TEXT,
++                                                         chain_id TEXT, turn_id TEXT, updated REAL, PRIMARY KEY (bot, channel, thread_ts));
+         """)
+         hcols = [r[1] for r in con.execute("PRAGMA table_info(handoffs)")]
+         if "jobs" not in hcols:
+@@ -1515,6 +1517,100 @@
+                      ev.get("actor_id") or "?")
+ 
+ 
++
++def _nullchat_meta(text: str) -> dict | None:
++    """First line `nullchat:v1 room=… chain=… turn=…` is the hub's prompt, not an agent reply."""
++    first = (text or "").split("\n", 1)[0].strip()
++    if not first.startswith("nullchat:v1"):
++        return None
++    fields = {}
++    for part in first.split()[1:]:
++        if "=" in part:
++            key, value = part.split("=", 1)
++            fields[key] = value
++    return fields if fields.get("room") else None
++
++
++def _nullchat_remember(bot_id: str, channel: str, thread_ts: str, meta: dict) -> None:
++    with _state_lock:
++        con = db()
++        try:
++            con.execute(
++                "INSERT INTO nullchat_threads (bot, channel, thread_ts, room_id, chain_id, turn_id, updated) "
++                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bot, channel, thread_ts) DO UPDATE SET "
++                "room_id=excluded.room_id, chain_id=excluded.chain_id, turn_id=excluded.turn_id, updated=excluded.updated",
++                (bot_id, channel, thread_ts, meta.get("room"), meta.get("chain") or "", meta.get("turn") or "", time.time()),
++            )
++        finally:
++            con.close()
++
++
++def _nullchat_lookup(bot_id: str, channel: str, thread_ts: str) -> dict | None:
++    with _state_lock:
++        con = db()
++        try:
++            con.row_factory = sqlite3.Row
++            row = con.execute(
++                "SELECT * FROM nullchat_threads WHERE bot=? AND channel=? AND thread_ts=?",
++                (bot_id, channel, thread_ts),
++            ).fetchone()
++            return dict(row) if row else None
++        finally:
++            con.close()
++
++
++def _nullchat_forward(bot: dict, mapped: dict, channel: str, thread_ts: str, ts: str, text: str) -> None:
++    """Signed loopback POST. Does not log the hook secret or the bot token."""
++    url = os.environ.get("NULLCHAT_SLACK_HOOK", "http://127.0.0.1:8792/api/v1/slack/reply")
++    if not (url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
++        log.warning("nullchat hook refused: not loopback")
++        return
++    try:
++        secret = Path("/etc/nullink/slack/nullchat-hook.secret").read_text(encoding="utf-8").strip()
++    except OSError:
++        log.warning("%s: nullchat hook secret missing", bot.get("id"))
++        return
++    if not secret:
++        return
++    body = json.dumps({
++        "bot_id": bot["id"], "channel": channel, "thread_ts": thread_ts, "ts": ts, "text": text,
++        "room_id": mapped.get("room_id") or "", "chain_id": mapped.get("chain_id") or "",
++    }, ensure_ascii=False).encode("utf-8")
++    stamp = str(int(time.time()))
++    sig = "v0=" + hmac.new(secret.encode(), b"v0:" + stamp.encode() + b":" + body, hashlib.sha256).hexdigest()
++    req = urllib.request.Request(url, data=body, method="POST", headers={
++        "Content-Type": "application/json",
++        "X-Nullchat-Slack-Timestamp": stamp,
++        "X-Nullchat-Slack-Signature": sig,
++    })
++    try:
++        with urllib.request.urlopen(req, timeout=10) as resp:
++            resp.read()
++    except Exception as exc:
++        log.warning("%s: nullchat forward failed: %s", bot.get("id"), type(exc).__name__)
++
++
++def _nullchat_own_message(bot: dict, channel: str, ts: str, thread_ts: str, text: str) -> bool:
++    """Hub prompt: remember the thread and wake the agent. Later own-message: forward the reply.
++
++    Returns True when this own-message was a Nullchat prompt or reply. The caller still
++    returns afterwards, so an ordinary own-message is not turned into a new mention.
++    """
++    meta = _nullchat_meta(text)
++    if meta:
++        _nullchat_remember(bot["id"], channel, thread_ts, meta)
++        rec = {"ref": f"nullchat:{bot['id']}:{channel}:{ts}", "channel": channel, "ts": ts,
++               "reply_thread_ts": thread_ts, "text": text, "user_name": "nullchat", "handoff": None}
++        wake_enqueue(bot, rec, "nullchat", "queued")
++        _wake_kick.set()
++        return True
++    mapped = _nullchat_lookup(bot["id"], channel, thread_ts)
++    if mapped:
++        _nullchat_forward(bot, mapped, channel, thread_ts, ts, text)
++        return True
++    return False
++
++
+ def handle_event(bot: dict, payload: dict, event_key: str = "") -> None:
+     """Only called for signature-verified payloads."""
+     ev = payload.get("event") or {}
+@@ -1554,7 +1650,9 @@
+     me = bot.get("bot_user_id")
+     author = msg.get("user") or ""
+     if (me and author == me) or (msg.get("bot_id") and msg.get("bot_id") == bot.get("bot_id")):
+-        return  # our own message
++        reply_ts = msg.get("thread_ts") or ts
++        _nullchat_own_message(bot, channel, ts, reply_ts, msg.get("text") or "")
++        return  # our own message (nullchat prompt/reply handled above; still not a new mention)
+     reply_ts = msg.get("thread_ts") or ts
+     thread_key = f"{channel}:{reply_ts}"
+     handoff = None

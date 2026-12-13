@@ -19,6 +19,7 @@ from nullchat_hub.db import Clock, Store, iso, messages_after, public_message
 from nullchat_hub.ledger import Ledger
 from nullchat_hub.mentions import parse_mentions
 from nullchat_hub.money import estimate_input_tokens, et_keys, format_dollars, format_micros, parse_usd_micros, worst_case_micros
+from nullchat_hub.slack_api import NULLCHAT_MARK, SlackClient, SlackError, render_prompt
 
 log = logging.getLogger("nullchat")
 
@@ -63,13 +64,14 @@ def _members(conn, room_id: str) -> list[str]:
     return [row["bot_id"] for row in rows]
 
 
-def _insert_message(conn, *, room_id, speaker, kind, text, created, chain_id=None, idempotency_key=None, meta=None) -> dict:
+def _insert_message(conn, *, room_id, speaker, kind, text, created, chain_id=None, idempotency_key=None,
+                    meta=None, slack_ts=None) -> dict:
     cur = conn.execute(
         """
-        INSERT INTO messages (room_id, speaker, speaker_kind, text, created_at, idempotency_key, chain_id, meta_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (room_id, speaker, speaker_kind, text, created_at, idempotency_key, chain_id, meta_json, slack_ts)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (room_id, speaker, kind, text, created, idempotency_key, chain_id, json.dumps(meta or {})),
+        (room_id, speaker, kind, text, created, idempotency_key, chain_id, json.dumps(meta or {}), slack_ts),
     )
     row = conn.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone()
     return dict(row)
@@ -116,10 +118,13 @@ def _close_chain(conn, chain_id: str, reason: str, stamp: str) -> None:
 
 
 class Hub:
-    def __init__(self, settings, keys, adapters, *, clock=None, autostart: bool = False, gate_secret: str = ""):
+    def __init__(self, settings, keys, adapters, *, clock=None, autostart: bool = False, gate_secret: str = "",
+                 slack_tokens=None, slack_client=None):
         self.settings = settings
         self.keys = keys
         self.adapters = adapters
+        self.slack_tokens = slack_tokens
+        self.slack = slack_client or SlackClient(getattr(settings, "slack_api_base", "https://slack.com/api"))
         self.clock = clock or Clock()
         self.store = Store(settings.db_path, self.clock)
         self.ledger = Ledger(settings.db_path, settings.monthly_cap_micros)
@@ -471,7 +476,7 @@ class Hub:
                     UPDATE chains SET status='closed', close_reason=COALESCE(close_reason, 'idle'), updated_at=?
                     WHERE status='open'
                     AND NOT EXISTS (
-                        SELECT 1 FROM turns t WHERE t.chain_id = chains.id AND t.status IN ('pending', 'running')
+                        SELECT 1 FROM turns t WHERE t.chain_id = chains.id AND t.status IN ('pending', 'running', 'awaiting')
                     )
                     """,
                     (stamp,),
@@ -526,14 +531,18 @@ class Hub:
         count = conn.execute(
             """
             SELECT COUNT(*) AS n FROM turns
-            WHERE bot_id=? AND status IN ('running', 'done', 'error') AND started_at>=?
+            WHERE bot_id=? AND status IN ('running', 'awaiting', 'done', 'error') AND started_at>=?
             """,
             (bot.id, since),
         ).fetchone()["n"]
         if count >= bot.turns_per_hour:
             return "rate_limit"
         if bot.kind == "slack":
-            return "slack_pending_m2"
+            if not self.settings.slack_channel:
+                return "missing_slack_channel"
+            if self.slack_tokens is None or not self.slack_tokens.present(bot.id):
+                return "missing_slack_token"
+            return None
         if self.settings.price_for(bot.model) is None:
             return "unknown_model"
         if not self.keys.present(bot.id):
@@ -545,6 +554,9 @@ class Hub:
         room = self.store.read(lambda conn: conn.execute("SELECT * FROM rooms WHERE id=?", (turn["room_id"],)).fetchone())
         if room is None or room["status"] != "active":
             self._mark(turn["id"], "skipped", "room_paused")
+            return
+        if bot.kind == "slack":
+            self._post_slack(turn, bot, dict(room))
             return
         ctx = self._context(turn, bot, dict(room))
         adapter = self.adapters[bot.id]
@@ -625,7 +637,7 @@ class Hub:
             max_output_tokens=min(bot.max_output_tokens, self.settings.reply_max_tokens),
         )
 
-    def _record_reply(self, turn: dict, text: str, reservation_id: int) -> None:
+    def _record_reply(self, turn: dict, text: str, reservation_id: int | None, slack_ts: str | None = None) -> None:
         text = text.replace("\x00", "").strip()
         if len(text) > 16000:
             text = text[:16000]
@@ -638,7 +650,7 @@ class Hub:
             room = conn.execute("SELECT * FROM rooms WHERE id=?", (turn["room_id"],)).fetchone()
             _insert_message(
                 conn, room_id=turn["room_id"], speaker=bot.id, kind="bot", text=text or "(no text)",
-                created=stamp, chain_id=turn["chain_id"],
+                created=stamp, chain_id=turn["chain_id"], slack_ts=slack_ts,
             )
             bot_turns = int(chain["bot_turns"]) + 1
             consecutive = int(chain["consecutive_b2b"]) + 1 if turn["cause"] == "bot" else 0
@@ -702,6 +714,140 @@ class Hub:
 
         self.store.transaction(fn)
         self._wake.set()
+
+    def _post_slack(self, turn: dict, bot, room: dict) -> None:
+        """Post only the lines since this agent last spoke. No budget reservation."""
+        token = self.slack_tokens.reveal(bot.id) if self.slack_tokens else None
+        if not token or not self.settings.slack_channel:
+            self._mark(turn["id"], "skipped", "missing_slack_token")
+            return
+        lines, last_id = self.store.read(lambda conn: self._slack_delta(conn, room["id"], bot.id))
+        text = render_prompt(
+            room_id=room["id"], chain_id=turn["chain_id"], turn_id=int(turn["id"]),
+            user_id=self.settings.slack_user_id(bot.id),
+            lines=[(self._speaker(row["speaker"], row["speaker_kind"]), row["text"]) for row in lines],
+        )
+        thread = self.store.read(lambda conn: self._slack_thread(conn, room["id"]))
+        try:
+            ts = self.slack.post_message(token, self.settings.slack_channel, text, thread_ts=thread)
+        except SlackError as exc:
+            log.warning("slack post failed: %s", self.slack_tokens.redact(str(exc)))
+            self._mark(turn["id"], "skipped", "slack_post_failed")
+            return
+
+        def fn(conn):
+            if not thread:
+                conn.execute(
+                    """
+                    INSERT INTO slack_threads (room_id, channel, thread_ts, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(room_id) DO NOTHING
+                    """,
+                    (room["id"], self.settings.slack_channel, ts, iso(self.clock.now())),
+                )
+            conn.execute(
+                """
+                INSERT INTO slack_cursors (room_id, bot_id, last_message_id) VALUES (?, ?, ?)
+                ON CONFLICT(room_id, bot_id) DO UPDATE SET last_message_id=excluded.last_message_id
+                """,
+                (room["id"], bot.id, int(last_id)),
+            )
+            conn.execute(
+                "UPDATE turns SET status='awaiting', finished_at=NULL WHERE id=? AND status='running'",
+                (turn["id"],),
+            )
+
+        self.store.transaction(fn)
+
+    def _slack_thread(self, conn, room_id: str) -> str | None:
+        row = conn.execute("SELECT thread_ts FROM slack_threads WHERE room_id=?", (room_id,)).fetchone()
+        return row["thread_ts"] if row else None
+
+    def _slack_delta(self, conn, room_id: str, bot_id: str) -> tuple[list, int]:
+        """Messages after this agent last spoke, and after the last prompt we already posted."""
+        spoke = conn.execute(
+            """
+            SELECT id FROM messages
+            WHERE room_id=? AND speaker=? AND speaker_kind='bot'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (room_id, bot_id),
+        ).fetchone()
+        cursor = conn.execute(
+            "SELECT last_message_id FROM slack_cursors WHERE room_id=? AND bot_id=?",
+            (room_id, bot_id),
+        ).fetchone()
+        after = max(int(spoke["id"]) if spoke else 0, int(cursor["last_message_id"]) if cursor else 0)
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE room_id=? AND id>? ORDER BY id",
+            (room_id, after),
+        ).fetchall()
+        rows = [dict(row) for row in rows][-self.settings.history_messages:]
+        last_id = rows[-1]["id"] if rows else after
+        return rows, last_id
+
+    def ingest_slack_reply(self, *, bot_id: str, channel: str, thread_ts: str, ts: str, text: str) -> dict:
+        """A router-forwarded reply. Stored even when the chain has expired; it cannot open a new chain."""
+        bot = self.settings.bot(bot_id)
+        if bot is None or bot.kind != "slack":
+            raise HubError("unknown_bot", 404)
+        text = (text or "").replace("\x00", "").strip()
+        if not ts or not thread_ts or not channel:
+            raise HubError("bad_request")
+        if text.startswith(NULLCHAT_MARK):
+            return {"ignored": "prompt_echo"}
+
+        def lookup(conn):
+            room = conn.execute(
+                "SELECT room_id FROM slack_threads WHERE channel=? AND thread_ts=?",
+                (channel, thread_ts),
+            ).fetchone()
+            if room is None:
+                return None
+            existing = conn.execute(
+                "SELECT * FROM messages WHERE room_id=? AND slack_ts=?",
+                (room["room_id"], ts),
+            ).fetchone()
+            turn = conn.execute(
+                """
+                SELECT * FROM turns
+                WHERE room_id=? AND bot_id=? AND status='awaiting'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (room["room_id"], bot_id),
+            ).fetchone()
+            return room["room_id"], (dict(existing) if existing else None), (dict(turn) if turn else None)
+
+        found = self.store.read(lookup)
+        if found is None:
+            raise HubError("unknown_thread", 404)
+        room_id, existing, turn = found
+        if existing:
+            return {"replay": True, "message_id": existing["id"]}
+        if not text:
+            raise HubError("empty_message")
+        if turn is None:
+            stamp = iso(self.clock.now())
+
+            def orphan(conn):
+                row = _insert_message(
+                    conn, room_id=room_id, speaker=bot.id, kind="bot", text=text[:16000],
+                    created=stamp, slack_ts=ts,
+                )
+                return row["id"]
+
+            try:
+                message_id = self.store.transaction(orphan)
+            except sqlite3.IntegrityError:
+                return {"replay": True}
+            self._wake.set()
+            return {"ok": True, "message_id": message_id, "continued": False}
+        self._record_reply(turn, text, None, slack_ts=ts)
+        chain = self.store.read(lambda conn: conn.execute(
+            "SELECT status, close_reason FROM chains WHERE id=?", (turn["chain_id"],)
+        ).fetchone())
+        continued = bool(chain and chain["status"] == "open")
+        return {"ok": True, "continued": continued, "close_reason": None if chain is None else chain["close_reason"]}
 
     def _record_error(self, turn: dict, reservation_id: int, name: str) -> None:
         stamp = iso(self.clock.now())

@@ -14,6 +14,28 @@
   "slack_turns_per_hour": 3,
   "history_messages": 40,
   "history_chars": 12000,
+  "slack": {
+    "channel": "C0C71BCR3GV",
+    "api_base": "https://slack.com/api",
+    "hook_secret_file": "/etc/nullchat/slack-hook.secret",
+    "tokens": {
+      "morc": {
+        "token_file": "/etc/nullchat/keys/slack-morc",
+        "token_file_env": "NULLCHAT_SLACK_TOKEN_FILE_MORC",
+        "user_id": "U0C81P6TG8Y"
+      },
+      "opie": {
+        "token_file": "/etc/nullchat/keys/slack-opie",
+        "token_file_env": "NULLCHAT_SLACK_TOKEN_FILE_OPIE",
+        "user_id": ""
+      },
+      "forge": {
+        "token_file": "/etc/nullchat/keys/slack-forge",
+        "token_file_env": "NULLCHAT_SLACK_TOKEN_FILE_FORGE",
+        "user_id": ""
+      }
+    }
+  },
   "prices": {
     "claude-sonnet-4-5": {"in": "3.00", "out": "15.00"},
     "gpt-4o-mini": {"in": "0.15", "out": "0.60"},

@@ -1,0 +1,62 @@
+{
+  "_metadata": {
+    "major_version": 1,
+    "minor_version": 1
+  },
+  "display_information": {
+    "name": "Forge",
+    "description": "Nullverse builder guild",
+    "background_color": "#2A1A10",
+    "long_description": "Hi, I'm Forge, the Nullverse builder guild. I take building work: making and changing things in the verse. Mention @Forge in a thread and I'll pick it up. I never post as John, and I never share secrets."
+  },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": {
+      "display_name": "Forge",
+      "always_online": true
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "app_mentions:read",
+        "chat:write",
+        "chat:write.public",
+        "channels:join",
+        "channels:read",
+        "channels:history",
+        "groups:read",
+        "groups:history",
+        "im:write",
+        "im:history",
+        "mpim:history",
+        "users:read",
+        "reactions:write"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "request_url": "https://nullink.nullverse.cloud/slack/events/forge",
+      "bot_events": [
+        "app_mention",
+        "message.im",
+        "message.channels",
+        "message.groups",
+        "member_joined_channel",
+        "member_left_channel",
+        "channel_left",
+        "group_left",
+        "channel_created",
+        "channel_unarchive"
+      ]
+    },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}
