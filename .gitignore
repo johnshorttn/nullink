@@ -22,3 +22,9 @@ scratch/
 server.py.bak*
 .DS_Store
 node_modules/
+
+# FCM (phone approval push): never commit Firebase config or service-account keys
+google-services.json
+*firebase*adminsdk*.json
+*fcm*sa*.json
+fcm-sa.json
