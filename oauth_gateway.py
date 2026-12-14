@@ -12,6 +12,30 @@ from urllib.parse import parse_qs, urlsplit
 
 import master_gateway as master
 from oauth_store import Store, OAuthError, SCOPE, load_config
+from oauth_passkey import Passkeys, PasskeyError
+
+PASSKEY_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
+               "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+PASSKEY_LIMITS = {'page': 60, 'approve/options': 20, 'approve/verify': 10, 'enroll/options': 6, 'enroll/verify': 6}
+FAILURE_LIMIT, FAILURE_WINDOW = 5, 600
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'oauth_passkey_static')
+
+
+def et_time(ts):
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return datetime.fromtimestamp(ts, ZoneInfo('America/New_York')).strftime('%I:%M %p ET').lstrip('0')
+    except Exception:  # noqa: BLE001
+        return time.strftime('%H:%M UTC', time.gmtime(ts))
+
+
+def page(title, body, data=None):
+    attrs = ''.join(' data-' + k + '="' + html.escape(str(v), quote=True) + '"' for k, v in (data or {}).items())
+    return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<meta name="referrer" content="no-referrer"><title>' + html.escape(title) + '</title>'
+            '<link rel="stylesheet" href="app.css"><body' + attrs + '><main>' + body + '</main>'
+            '<script src="app.js"></script></body></html>')
 
 
 def fields(raw):
@@ -38,7 +62,7 @@ class Handler(master.MasterHandler):
             headers['WWW_Authenticate'] = 'Bearer resource_metadata="' + self.server.metadata_url + '", scope="' + SCOPE + '"'
         super()._send_empty(status, **headers)
 
-    def reply(self, status, data, content_type='application/json', headers=None):
+    def reply(self, status, data, content_type='application/json', headers=None, csp=None):
         body = json.dumps(data).encode() if content_type == 'application/json' else data.encode()
         self.send_response(status)
         for key, value in (headers or {}).items(): self.send_header(key, value)
@@ -48,7 +72,7 @@ class Handler(master.MasterHandler):
         self.send_header('Pragma', 'no-cache')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header('Content-Security-Policy', csp or "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -81,6 +105,7 @@ class Handler(master.MasterHandler):
             elif url.path == self.server.auth_path + '/authorize':
                 if self.limited('authorize', 30): return
                 request, browser = oauth.authorize(fields(url.query))
+                self.alert_owner(request)
                 cookie = '__Secure-nullink-oauth=' + browser + '; Secure; HttpOnly; SameSite=Lax; Max-Age=600; Path=' + self.server.auth_path
                 self.redirect(self.server.auth_path + '/pending?request=' + request, cookie)
             elif url.path == self.server.auth_path + '/pending':
@@ -99,17 +124,106 @@ class Handler(master.MasterHandler):
                             '<p>On your VPS root console, inspect the pending request and approve this exact ID:</p><pre>'
                             + html.escape(request) + '</pre><p>Run <code>python3 /opt/nullink-master/oauth_store.py pending</code>, then '
                             '<code>python3 /opt/nullink-master/oauth_store.py approve REQUEST_ID</code>.</p>'
-                            '<p>Approve only a connection you initiated. Do not send the request ID to an AI agent. This page returns to ChatGPT after approval.</p></html>')
+                            '<p>Approve only a connection you initiated. Do not send the request ID to an AI agent. This page returns to ChatGPT after approval.</p>'
+                            + ('<p><a href="passkey/approve?request=' + html.escape(request) + '">Approve or deny with your passkey (fingerprint)</a></p>'
+                               if self.server.passkeys.credentials() else '') + '</html>')
                     self.reply(200, page, 'text/html; charset=utf-8')
+            elif url.path.startswith(self.server.auth_path + '/passkey/'):
+                self.passkey_get(url.path[len(self.server.auth_path + '/passkey/'):], url.query)
             else:
                 super().do_GET()
         except (OAuthError, ValueError, TypeError, UnicodeError):
             self.reply(400, {'error': 'invalid_request'})
 
+    # ------------------------------------------------------------------ passkey approval
+    def alert_owner(self, request):
+        keys = self.server.passkeys
+        if not keys.credentials(): return  # nothing enrolled: console-only flow, unchanged
+        row = self.server.oauth.pending_request(request) or {}
+        host = urlsplit(row.get('redirect', '')).hostname or ''
+        threading.Thread(target=keys.notify, args=('approval',), kwargs={'request': request, 'redirect_host': host},
+                         daemon=True).start()
+
+    def passkey_get(self, name, query):
+        if self.limited('passkey/page', PASSKEY_LIMITS['page']): return
+        if name in ('app.js', 'app.css'):
+            with open(os.path.join(STATIC, name), encoding='utf-8') as fh: body = fh.read()
+            kind = 'text/javascript; charset=utf-8' if name.endswith('.js') else 'text/css; charset=utf-8'
+            return self.reply(200, body, kind, csp=PASSKEY_CSP)
+        keys = self.server.passkeys
+        if name == 'enroll':
+            body = ('<h1>Enroll your Nullink passkey</h1><p>This registers a passkey on this phone for approving Nullink '
+                    'connections. Only continue if you just ran <code>enroll-passkey</code> on your root console.</p>'
+                    '<button id="enroll" class="approve">Create passkey</button><p id="status" role="status"></p>')
+            return self.reply(200, page('Enroll Nullink passkey', body, {'mode': 'enroll'}), 'text/html; charset=utf-8', csp=PASSKEY_CSP)
+        if name != 'approve': return self.reply(404, {'error': 'not_found'})
+        request = fields(query).get('request', '') if query else ''
+        row = self.server.oauth.pending_request(request)
+        if not row:
+            body = '<h1>Nothing to approve</h1><p>This connection request is no longer pending (approved, denied or expired).</p>'
+            return self.reply(200, page('Nullink connection', body), 'text/html; charset=utf-8', csp=PASSKEY_CSP)
+        redirect = urlsplit(row['redirect'])
+        host = redirect.hostname or ''
+        warn = host != 'chatgpt.com'
+        left = max(0, int((row['expires'] - time.time()) // 60))
+        body = ('<h1>Approve Nullink connection?</h1>'
+                '<p class="danger">Scope: <strong>full admin</strong> (nullink:admin). This grants full server administration through Codex.</p>'
+                '<dl><dt>Returns to</dt><dd class="' + ('warn' if warn else 'host') + '">' + html.escape(host)
+                + (' &mdash; NOT chatgpt.com, deny unless you expected this' if warn else '') + '</dd>'
+                '<dt>Redirect</dt><dd class="small">' + html.escape(row['redirect']) + '</dd>'
+                '<dt>Client id</dt><dd class="small">' + html.escape(row['client']) + '</dd>'
+                '<dt>Request</dt><dd class="small">' + html.escape(row['id']) + '</dd>'
+                '<dt>Expires</dt><dd>' + html.escape(et_time(row['expires'])) + ' (in ' + str(left) + ' min)</dd></dl>')
+        if not keys.credentials():
+            body += ('<p>No passkey is enrolled yet. Approve from the root console with '
+                     '<code>oauth_store.py approve</code>, or enroll a passkey first.</p>')
+        elif not keys.available:
+            body += '<p>Passkey support is not installed on the server. Use the root console.</p>'
+        else:
+            body += ('<p>Approve only a connection you started yourself.</p>'
+                     '<div class="buttons"><button id="approve" class="approve">Approve with fingerprint</button>'
+                     '<button id="deny" class="deny">Deny</button></div><p id="status" role="status"></p>')
+        return self.reply(200, page('Approve Nullink connection', body, {'mode': 'approve', 'request': row['id']}),
+                          'text/html; charset=utf-8', csp=PASSKEY_CSP)
+
+    def passkey_failures(self, add=False):
+        with self.server.rate_lock:
+            now = time.monotonic()
+            bucket = self.server.passkey_failed
+            while bucket and bucket[0] < now - FAILURE_WINDOW: bucket.popleft()
+            if add: bucket.append(now)
+            return len(bucket)
+
+    def passkey_post(self, name):
+        if name not in PASSKEY_LIMITS or name == 'page': return self.reply(404, {'error': 'not_found'})
+        if self.limited('passkey/' + name, PASSKEY_LIMITS[name]): return
+        # Browser-only endpoints: same-origin fetch from the passkey page, JSON body.
+        if self.headers.get('Origin') != self.server.passkeys.origin: return self.reply(403, {'error': 'origin'})
+        if name.endswith('/verify') and self.passkey_failures() >= FAILURE_LIMIT:
+            return self.reply(429, {'error': 'too_many_failures'}, headers={'Retry-After': str(FAILURE_WINDOW)})
+        size = int(self.headers.get('Content-Length', '0'))
+        if not 0 < size <= 32768 or self.headers.get('Transfer-Encoding'): return self.reply(400, {'error': 'invalid_request'})
+        if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
+            return self.reply(415, {'error': 'invalid_request'})
+        args = json.loads(self.rfile.read(size))
+        if not isinstance(args, dict): raise OAuthError('invalid_request')
+        keys = self.server.passkeys
+        try:
+            if name == 'approve/options': result = keys.approval_options(args.get('request'), args.get('decision'))
+            elif name == 'approve/verify': result = keys.approval_verify(args.get('request'), args.get('decision'), args.get('credential'))
+            elif name == 'enroll/options': result = keys.enrollment_options(args.get('token'))
+            else: result = keys.enrollment_verify(args.get('token'), args.get('credential'))
+        except PasskeyError as exc:
+            if name.endswith('/verify') or exc.code == 'enrollment_invalid': self.passkey_failures(add=True)
+            return self.reply(exc.status, {'error': exc.code})
+        return self.reply(200, result)
+
     def do_POST(self):
         try:
             path = self.route().path
             oauth = self.server.oauth
+            if path.startswith(self.server.auth_path + '/passkey/'):
+                return self.passkey_post(path[len(self.server.auth_path + '/passkey/'):])
             if path not in [self.server.auth_path + suffix for suffix in ['/register', '/token', '/revoke']]:
                 return super().do_POST()
             if self.limited(path, 120): return
@@ -137,10 +251,12 @@ class Handler(master.MasterHandler):
             self.reply(400, {'error': 'invalid_request'})
 
 
-def configure(server, oauth):
+def configure(server, oauth, passkeys=None):
     server.oauth = oauth
+    server.passkeys = passkeys or Passkeys(oauth)
     server.rate_lock = threading.Lock()
     server.rates = {}
+    server.passkey_failed = deque()
     issuer, resource = urlsplit(oauth.issuer), urlsplit(oauth.resource)
     server.auth_path = issuer.path
     origin = issuer.scheme + '://' + issuer.netloc
@@ -155,7 +271,7 @@ def configure(server, oauth):
 
 def main():
     os.umask(0o077)
-    oauth = Store(load_config())
+    oauth = Store({'audit_to_stderr': True, **load_config()})
     master.transport.MCP_PATH = urlsplit(oauth.resource).path
     old_call = master.transport.adapter.tool_call
     names = {t['name'] for t in master.TOOLS}

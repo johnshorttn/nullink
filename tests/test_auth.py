@@ -481,6 +481,40 @@ class LocalhostTests(AuthBase):
                 else:
                     self.assertEqual((st, js.get("error")), (403, "localhost_only"), (path, hdr))
 
+    def test_oauth_alert_local_only_fixed_formats(self):
+        sent = []
+        with patch.object(server, "_slack_dm_channel", return_value="D1"), \
+                patch.object(server, "slack_call", side_effect=lambda m, p: sent.append((m, p)) or {"ok": True}):
+            server._OAUTH_ALERTS.clear()
+            st, _, js, _ = self.req("/api/admin/oauth-alert", "POST",
+                                    {"kind": "approval", "request": "a" * 32, "redirect_host": "chatgpt.com"},
+                                    headers={"X-Forwarded-For": "127.0.0.1"}, host="127.0.0.1", xff=None, proto=None)
+            self.assertEqual((st, js.get("error")), (403, "localhost_only"))
+            for bad in ({"kind": "approval", "request": "x", "redirect_host": "chatgpt.com"},
+                        {"kind": "approval", "request": "a" * 32, "redirect_host": "evil.example/<x>"},
+                        {"kind": "passkey_enrolled", "code": "zz"}, {"kind": "other"}):
+                st, _, _, _ = self.req("/api/admin/oauth-alert", "POST", bad, host="127.0.0.1", xff=None, proto=None)
+                self.assertEqual(st, 400, bad)
+            st, _, _, _ = self.req("/api/admin/oauth-alert", "POST",
+                                   {"kind": "approval", "request": "b" * 32, "redirect_host": "evil.example"},
+                                   host="127.0.0.1", xff=None, proto=None)
+            self.assertEqual(st, 202)
+            deadline = time.time() + 3
+            while not sent and time.time() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(sent[0][0], "chat.postMessage")
+        text = sent[0][1]["text"]
+        self.assertIn(server.OAUTH_APPROVE_URL + "?request=" + "b" * 32, text)
+        self.assertIn("not chatgpt.com", text)
+        server._OAUTH_ALERTS.clear()
+
+    def test_oauth_alert_rate_limited(self):
+        server._OAUTH_ALERTS.clear()
+        now = time.time()
+        self.assertTrue(all(server._oauth_alert_allowed(now) for _ in range(20)))
+        self.assertFalse(server._oauth_alert_allowed(now))
+        server._OAUTH_ALERTS.clear()
+
     def test_admin_set_otp_local_sets_single_use_pin_no_cleartext(self):
         st, _, js, _ = self.req("/api/admin/set-otp", "POST", {"pin": "616161", "ttl_sec": 3600},
                                 host="127.0.0.1", xff=None, proto=None)
