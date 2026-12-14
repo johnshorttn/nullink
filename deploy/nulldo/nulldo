@@ -39,6 +39,14 @@ docs/OOB-SSH-INSTALL.md). ONE implementation shared by both callers:
                          ACTION in low|medium|hard. Lines are built from OOB_TEMPLATE here, never from caller text.
   Callers: nvoob may run reboot-* only; oob-key-* is root or nullink only.
 
+2026-12-14 (John 1:45 PM ET "Add ssh connection to nullvault app and push the code to it"; docs/TERM-SSH.md).
+NullVault SSH console key for John's own login (TERM_USER), root or nullink only, no caller text in the line:
+  term-key-status        fingerprints/expiry of the console key line(s) in TERM_USER's authorized_keys (public data)
+  term-key-add           install the phone's pending pubkey (TERM_PENDING, written by Nullink only after John's
+                         fingerprint-signed stage + fingerprint-signed confirm) from TERM_TEMPLATE; replaces an older
+                         console line; every other line is kept byte for byte; previous file backed up root-only
+  term-key-revoke        remove every console line (other lines kept)
+
 2026-11-30 PROPOSAL (John 1:48 PM ET "Add them"; docs/HEALTH-PRIVILEGED-INSTALL-PLAN.md). Read-only, no arguments,
 sanitized JSON summaries only, cached root-side (/var/lib/nulldo/health/), root or nullink callers only:
   health-journal         per-unit counts of `journalctl -p err --since -1h` + one short scrubbed message each
@@ -55,6 +63,7 @@ ALLOWED_CALLERS = {"nullink", "root", "nvoob"}
 # nvoob (NullVault direct SSH, forced command /usr/local/sbin/nvoob-action) may only run these
 CALLER_ACTIONS = {"nvoob": {"reboot-low", "reboot-medium", "reboot-hard"}}
 ROOT_OR_NULLINK = {"oob-key-status", "oob-key-add", "oob-key-retire", "oob-key-rollback", "oob-key-revoke",
+                   "term-key-status", "term-key-add", "term-key-revoke",
                    "health-journal", "health-docker", "health-smart", "health-users", "health-logins"}
 
 # ---- reboot tiers: the ONLY copy of the Medium list (quick actions and direct SSH both land here).
@@ -90,6 +99,18 @@ OOB_TEMPLATE = ('restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-f
 PUBKEY_RE = re.compile(r"ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43})")  # 51-byte blob = 68 chars
 LINE_RE = re.compile(r'^restrict,.*command="/usr/local/sbin/nvoob-action (low|medium|hard) ([1-9][0-9]{0,3})" '
                      r'ssh-ed25519 (\S+) nullvault-oob-\1-g\2$')
+# ---- NullVault SSH console (interactive PTY login for John's own account; sudo there still asks his password)
+TERM_USER = "xcn5617"
+TERM_PENDING = "/opt/nullink/data/nullvault/term/pending.pub"   # written by Nullink (confirm route)
+TERM_BACKUPS = "/var/backups/nullvault-term"                     # root 0700: previous authorized_keys copies
+TERM_FROM = "100.64.0.0/10"                                      # tailnet only (same as the direct-SSH fallback)
+TERM_EXPIRY_DAYS = 365
+TERM_TEMPLATE = ('from="{frm}",expiry-time="{exp}",no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc '
+                 'ssh-ed25519 {key} nullvault-term-{tag}')
+TERM_LINE_RE = re.compile(r'^from="[0-9./]+",expiry-time="([0-9]{8})",no-agent-forwarding,no-port-forwarding,'
+                          r'no-X11-forwarding,no-user-rc ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}) '
+                          r'nullvault-term-([0-9]{8}T[0-9]{6}Z)$')
+TERM_COMMENT_RE = re.compile(r'\snullvault-term-\S*$')
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
 CRED_FILES = {
     "vault-data-key": "/etc/nullink/vault/data.key",
@@ -202,7 +223,7 @@ def a_actions(args):
         raise ValueError("actions takes no arguments")
     print("status | restart | health | journal [1-200] | cred-check " + "|".join(sorted(CRED_FILES)) + " | actions"
           " | reboot-low|reboot-medium|reboot-hard [check] | oob-key-status | oob-key-add|oob-key-retire|oob-key-rollback|"
-          "oob-key-revoke low|medium|hard | health-journal|health-docker|health-smart|health-users|health-logins")
+          "oob-key-revoke low|medium|hard | term-key-status|term-key-add|term-key-revoke | health-journal|health-docker|health-smart|health-users|health-logins")
     return 0, "ok"
 
 
@@ -488,6 +509,159 @@ _SCRUB = [
     (re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b"), "[ip6]"),
     (re.compile(r"\b[A-Za-z0-9+/_\-]{32,}={0,2}"), "[blob]"),
 ]
+
+
+# ---------------------------------------------------------------- NullVault SSH console key (TERM_USER)
+def _term_ssh_dir(create=False):
+    """(dir fd of TERM_USER's ~/.ssh, passwd entry). Never follows a symlink; refuses a dir not owned by the user."""
+    pw = pwd.getpwnam(TERM_USER)
+    home = os.open(pw.pw_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(home)
+        if st.st_uid != pw.pw_uid:
+            raise ValueError("home of " + TERM_USER + " is not owned by it")
+        try:
+            fd = os.open(".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home)
+        except FileNotFoundError:
+            if not create:
+                return None, pw
+            os.mkdir(".ssh", 0o700, dir_fd=home)
+            fd = os.open(".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home)
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(home)
+    st = os.fstat(fd)
+    if st.st_uid != pw.pw_uid or st.st_mode & 0o022:
+        os.close(fd)
+        raise ValueError("~/.ssh of " + TERM_USER + " has unexpected owner or mode")
+    return fd, pw
+
+
+def _term_read(dfd, pw):
+    try:
+        fd = os.open("authorized_keys", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    except FileNotFoundError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (pw.pw_uid, 0) or st.st_size > 262144:
+            raise ValueError("authorized_keys of " + TERM_USER + " is not a small regular file owned by it")
+        data = b""
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+        return data.decode("utf-8", "strict")
+    finally:
+        os.close(fd)
+
+
+def _term_write(dfd, pw, old, new):
+    os.makedirs(TERM_BACKUPS, mode=0o700, exist_ok=True)
+    os.chmod(TERM_BACKUPS, 0o700)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    _atomic_write(os.path.join(TERM_BACKUPS, "authorized_keys." + stamp), old, 0o600)
+    tmp = ".authorized_keys.nvterm.tmp"
+    try:
+        os.unlink(tmp, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    try:
+        os.write(fd, new.encode())
+        os.fchown(fd, pw.pw_uid, pw.pw_gid)
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, "authorized_keys", src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def _term_split(text):
+    """(other lines kept verbatim, console lines parsed as (expiry, key, tag))."""
+    keep, mine = [], []
+    for l in text.splitlines():
+        m = TERM_LINE_RE.match(l)
+        if m:
+            mine.append(m.groups())
+        elif TERM_COMMENT_RE.search(l):
+            mine.append((None, None, None))     # a hand-edited console line: dropped on add/revoke, never kept
+        else:
+            keep.append(l)
+    return keep, mine
+
+
+def term_line(key_b64, now=None):
+    now = time.time() if now is None else now
+    exp = time.strftime("%Y%m%d", time.gmtime(now + TERM_EXPIRY_DAYS * 86400))
+    tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+    return TERM_TEMPLATE.format(frm=TERM_FROM, exp=exp, key=key_b64, tag=tag)
+
+
+def a_term_status(args):
+    if args:
+        raise ValueError("term-key-status takes no arguments")
+    dfd, pw = _term_ssh_dir()
+    text = ""
+    if dfd is not None:
+        try:
+            text = _term_read(dfd, pw)
+        finally:
+            os.close(dfd)
+    _keep, mine = _term_split(text)
+    keys = [{"fingerprint": _fp(k), "expires": e, "tag": t} for e, k, t in mine if k]
+    print(json.dumps({"user": TERM_USER, "from": TERM_FROM, "keys": keys}, sort_keys=True))
+    return 0, f"term_keys_{len(keys)}"
+
+
+def a_term_add(args):
+    if args:
+        raise ValueError("term-key-add takes no arguments")
+    fd = os.open(TERM_PENDING, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 200 or pwd.getpwuid(st.st_uid).pw_name not in ("nullink", "root"):
+            raise ValueError("pending key file must be a small regular file owned by nullink")
+        raw = os.read(fd, 201).decode("ascii", "strict").strip()
+    finally:
+        os.close(fd)
+    m = PUBKEY_RE.fullmatch(raw)
+    if not m or len(base64.b64decode(m.group(1))) != 51:
+        raise ValueError("pending key must be exactly 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5...'")
+    key = m.group(1)
+    dfd, pw = _term_ssh_dir(create=True)
+    try:
+        old = _term_read(dfd, pw)
+        keep, mine = _term_split(old)
+        if any(key in l for l in keep):
+            raise ValueError("that key is already in authorized_keys as a different line")
+        line = term_line(key)
+        _term_write(dfd, pw, old, "".join(l + "\n" for l in keep) + line + "\n")
+    finally:
+        os.close(dfd)
+    os.unlink(TERM_PENDING)
+    print(json.dumps({"user": TERM_USER, "fingerprint": _fp(key), "replaced": len(mine), "from": TERM_FROM}, sort_keys=True))
+    return 0, f"term_added_replaced_{len(mine)}"
+
+
+def a_term_revoke(args):
+    if args:
+        raise ValueError("term-key-revoke takes no arguments")
+    dfd, pw = _term_ssh_dir()
+    if dfd is None:
+        print(json.dumps({"user": TERM_USER, "removed": 0}))
+        return 0, "term_removed_0"
+    try:
+        old = _term_read(dfd, pw)
+        keep, mine = _term_split(old)
+        if mine:
+            _term_write(dfd, pw, old, "".join(l + "\n" for l in keep))
+    finally:
+        os.close(dfd)
+    print(json.dumps({"user": TERM_USER, "removed": len(mine)}, sort_keys=True))
+    return 0, f"term_removed_{len(mine)}"
 
 
 def scrub(text, n=160):
@@ -889,7 +1063,8 @@ ACTIONS = {"status": a_status, "restart": a_restart, "health": a_health, "journa
            "cred-check": a_cred_check, "actions": a_actions,
            "reboot-low": a_reboot_low, "reboot-medium": a_reboot_medium, "reboot-hard": a_reboot_hard,
            "oob-key-status": a_oob_status, "oob-key-add": a_oob_add, "oob-key-retire": a_oob_retire,
-           "oob-key-rollback": a_oob_rollback, "oob-key-revoke": a_oob_revoke, **HEALTH_VERBS}
+           "oob-key-rollback": a_oob_rollback, "oob-key-revoke": a_oob_revoke,
+           "term-key-status": a_term_status, "term-key-add": a_term_add, "term-key-revoke": a_term_revoke, **HEALTH_VERBS}
 
 
 def main() -> int:

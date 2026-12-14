@@ -29,6 +29,9 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGE
 REBOOT = {"reboot-low": "reboot-low", "reboot-medium": "reboot-medium", "reboot-hard": "reboot-hard"}
 KEYS = {f"oob-key-{v}-{a}": ["oob-key-" + v, a] for v in ("add", "retire", "rollback", "revoke") for a in ("low", "medium", "hard")}
 KEYS["oob-key-status"] = ["oob-key-status"]
+# 2026-12-14 NullVault SSH console key (docs/TERM-SSH.md): no arguments; Nullink calls add only after the owner's
+# fingerprint-signed confirm of the pending key.
+KEYS.update({op: [op] for op in ("term-key-status", "term-key-add", "term-key-revoke")})
 # 2026-11-30 PROPOSAL (docs/HEALTH-PRIVILEGED-INSTALL-PLAN.md): read-only health summaries, no arguments, synchronous.
 HEALTH = {op: [op] for op in ("health-journal", "health-docker", "health-smart", "health-users", "health-logins")}
 HEALTH_TIMEOUT_S = 45
