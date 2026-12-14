@@ -2003,7 +2003,8 @@ def oauth_alert_text(body: dict) -> str | None:
         warn = "" if host == "chatgpt.com" else " :warning: *not chatgpt.com*"
         return (f":lock: *Nullink connection request* (full admin) returning to `{host}`{warn}.\n"
                 f"Approve or deny with your fingerprint: {OAUTH_APPROVE_URL}?request={rid}\n"
-                "Expires in 10 minutes. Didn't start this? Tap Deny.")
+                "Expires in 10 minutes. Didn't start this? Tap Deny.\n"
+                "Or run the approve command from NullVault › Terminal › Pushed (you type APPROVE yourself).")
     if kind in ("passkey_enrolled", "passkey_removed"):
         code = str(body.get("code") or "")
         if not re.fullmatch(r"[0-9A-F]{6}", code):
@@ -2013,6 +2014,21 @@ def oauth_alert_text(body: dict) -> str | None:
                 "If this wasn't you, check `sudo python3 /opt/nullink-master/oauth_store.py passkeys` "
                 "and `... audit` from a root console.")
     return None
+
+
+def _oauth_term_push(body: dict) -> bool:
+    """NullVault 0.17: also queue the approve command for the phone's SSH console (suggestion only; never run here)."""
+    try:
+        import nullvault as _nv
+        import nullvault_term as _nvt
+        _nvt.bind(_nv, _sys.modules[__name__])
+        if not _nvt.enabled():
+            return False
+        return _nvt.push("oauth-approve", {"request": str(body.get("request") or ""),
+                                            "redirect_host": str(body.get("redirect_host") or "")}, source="oauth-gateway") is not None
+    except Exception as e:  # noqa: BLE001 - the Slack DM must still go out
+        print(f"[term-push] failed: {type(e).__name__}", flush=True)
+        return False
 
 
 def _slack_dm_channel() -> str | None:
@@ -4799,6 +4815,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._admin_reply()
         if path == "/api/admin/oauth-alert":
             return self._admin_oauth_alert()
+        if path == "/api/admin/term-push":
+            import nullvault as _nv
+            import nullvault_term as _nvt
+            _nvt.bind(_nv, _sys.modules[__name__])
+            return _nvt.admin_push(self)
 
         if path == "/api/labels":
             return self._label_create()
@@ -6801,6 +6822,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "invalid"})
         if not _oauth_alert_allowed():
             return self._json(429, {"error": "rate_limited"})
+        if body.get("kind") == "approval":
+            _oauth_term_push(body)
 
         def run():
             ch = _slack_dm_channel()
