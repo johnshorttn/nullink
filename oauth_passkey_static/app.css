@@ -1,0 +1,15 @@
+body{font:17px/1.45 system-ui,-apple-system,Roboto,sans-serif;margin:0;background:#0f1115;color:#e8e8ea}
+main{max-width:34rem;margin:0 auto;padding:1.2rem}
+h1{font-size:1.35rem;margin:.2rem 0 1rem}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.35rem .8rem;margin:1rem 0}
+dt{color:#9aa0a6}dd{margin:0;overflow-wrap:anywhere}
+.small{font-size:.85rem;font-family:ui-monospace,monospace}
+.host{color:#8ee08e;font-weight:600}
+.warn{color:#111;background:#ffb020;padding:.15rem .4rem;border-radius:4px;font-weight:700}
+.danger{background:#3a1616;border:1px solid #a33;padding:.6rem .7rem;border-radius:6px}
+.buttons{display:flex;gap:.8rem;margin:1.2rem 0}
+button{flex:1;font-size:1.1rem;padding:1rem;border-radius:10px;border:0;font-weight:700}
+button:disabled{opacity:.5}
+.approve{background:#2e7d32;color:#fff}.deny{background:#444;color:#fff}
+.good{color:#8ee08e}.bad{color:#ff8a80}
+code{font-size:.9em}

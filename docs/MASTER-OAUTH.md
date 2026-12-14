@@ -137,3 +137,33 @@ when all grants should be invalidated. No application/repository reset is needed
 Production gates: review this custom auth implementation, run the real browser
 flow through HTTPS, confirm callback/resource behavior with the actual connector,
 then verify a tool call. Automated tests do not substitute for those steps.
+
+## Passkey approval
+
+Optional second approval path (the console `approve` path is unchanged). Files: `oauth_passkey.py`,
+`oauth_passkey_static/`, small changes in `oauth_store.py` / `oauth_gateway.py`, and a localhost-only
+owner alert endpoint in `server.py` (`POST /api/admin/oauth-alert`).
+
+- WebAuthn via py_webauthn 2.7.1 (+ cbor2 5.9.0), pinned by sha256 and installed root-owned into
+  `/opt/nullink-master/vendor` by `deploy/install-oauth-passkey.sh` (system `cryptography` 46 and
+  `python3-openssl` 25.3 are used). Without the library the passkey endpoints answer 503 and the
+  console path still works. The vendor dir is ignored unless root owns it and nobody else can write it.
+- RP ID = issuer host (`nullink.216.158.238.236.sslip.io`), origin = issuer origin. Override with
+  `passkey_rp_id` in oauth.json only if the host changes; passkeys are bound to the RP ID, so a new host
+  means re-enrolling. `nullink.nullverse.cloud` is a different origin and cannot use these passkeys
+  (fine: Eastman blocks nullverse.cloud anyway, and approvals happen on the phone via the sslip.io host).
+  The flow depends on sslip.io DNS; if it is down, use the console path.
+- Endpoints (under `/connect/oauth/passkey/`, already proxied by Caddy's `/connect/*` handler):
+  `GET approve?request=ID`, `GET enroll` (token in the URL fragment, so it never reaches access logs),
+  `POST approve/options|approve/verify|enroll/options|enroll/verify` (JSON, same Origin required).
+- Challenges: 32 bytes = 16 random + 16-byte SHA-256 binding of (request id, decision). Stored server-side,
+  single-use (burned before verification), expire after 120 s or with the request. User verification required.
+- Trusted credentials: `/etc/nullink-master/passkeys.json` (root:nullink-master 0640, public keys only). The
+  gateway can read but not write it (ProtectSystem=strict, not root). Only the root CLI adds/removes entries,
+  after typed `ENROLL` + `CONFIRM` with matching codes on phone and console.
+- Audit: `audit` table in the OAuth SQLite DB, hash-chained, UPDATE/DELETE blocked by triggers; the gateway also
+  writes each record to the journal (`journalctl -u nullink-oauth-gateway | grep nullink-oauth-audit`).
+- Limits: page 60/min, options 20/min, verify 10/min, enroll 6/min (per process); 5 failed verifications in
+  10 minutes lock the verify endpoints for 10 minutes. Owner alerts: 20/hour.
+- Alert: on each new authorization request (only once a passkey is enrolled) the gateway asks Nullink
+  (localhost) to Slack-DM the owner with the fixed approval link; enrollment/removal also DM the owner.

@@ -1978,6 +1978,43 @@ def slack_call(method: str, params: dict) -> dict:
         return {"ok": False, "error": type(e).__name__}
 
 
+OAUTH_APPROVE_URL = os.environ.get("NULLINK_OAUTH_APPROVE_URL",
+                                   "https://nullink.216.158.238.236.sslip.io/connect/oauth/passkey/approve")
+_OAUTH_ALERTS: list = []
+_OAUTH_ALERT_LIMIT = (20, 3600)
+
+
+def _oauth_alert_allowed(now: float | None = None) -> bool:
+    now = time.time() if now is None else now
+    with _lock:
+        _OAUTH_ALERTS[:] = [t for t in _OAUTH_ALERTS if t > now - _OAUTH_ALERT_LIMIT[1]]
+        if len(_OAUTH_ALERTS) >= _OAUTH_ALERT_LIMIT[0]:
+            return False
+        _OAUTH_ALERTS.append(now)
+        return True
+
+
+def oauth_alert_text(body: dict) -> str | None:
+    kind = body.get("kind")
+    if kind == "approval":
+        rid, host = str(body.get("request") or ""), str(body.get("redirect_host") or "")
+        if not re.fullmatch(r"[0-9a-f]{32}", rid) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+            return None
+        warn = "" if host == "chatgpt.com" else " :warning: *not chatgpt.com*"
+        return (f":lock: *Nullink connection request* (full admin) returning to `{host}`{warn}.\n"
+                f"Approve or deny with your fingerprint: {OAUTH_APPROVE_URL}?request={rid}\n"
+                "Expires in 10 minutes. Didn't start this? Tap Deny.")
+    if kind in ("passkey_enrolled", "passkey_removed"):
+        code = str(body.get("code") or "")
+        if not re.fullmatch(r"[0-9A-F]{6}", code):
+            return None
+        verb = "enrolled" if kind == "passkey_enrolled" else "removed"
+        return (f":key: A Nullink approval passkey was *{verb}* (code {code}) at {_et_time(time.time())}. "
+                "If this wasn't you, check `sudo python3 /opt/nullink-master/oauth_store.py passkeys` "
+                "and `... audit` from a root console.")
+    return None
+
+
 def _slack_dm_channel() -> str | None:
     r = slack_call("conversations.open", {"users": SLACK_OWNER_UID})
     return ((r.get("channel") or {}).get("id")) if r.get("ok") else None
@@ -4760,6 +4797,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._admin_a2a_post()
         if path == "/api/admin/reply":
             return self._admin_reply()
+        if path == "/api/admin/oauth-alert":
+            return self._admin_oauth_alert()
 
         if path == "/api/labels":
             return self._label_create()
@@ -6750,6 +6789,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "too_long"})
         msg = append_message("agent", f"[{agent}] {text}", session_id="council")
         return self._json(200, {"ok": True, "message": msg})
+
+    def _admin_oauth_alert(self) -> None:
+        """Localhost-only: DM the owner on Slack about a Nullink OAuth passkey event (oauth_gateway / root CLI).
+        Fixed message formats; the link always points at the fixed approval page, never at caller-supplied URLs."""
+        if not is_localhost(self):
+            return self._json(403, {"error": "localhost_only"})
+        body = self._read_json()
+        text = oauth_alert_text(body if isinstance(body, dict) else {})
+        if not text:
+            return self._json(400, {"error": "invalid"})
+        if not _oauth_alert_allowed():
+            return self._json(429, {"error": "rate_limited"})
+
+        def run():
+            ch = _slack_dm_channel()
+            if ch:
+                slack_call("chat.postMessage", {"channel": ch, "text": text, "mrkdwn": True})
+        threading.Thread(target=run, daemon=True).start()
+        return self._json(202, {"ok": True})
 
     def _admin_reply(self) -> None:
         if not is_localhost(self):

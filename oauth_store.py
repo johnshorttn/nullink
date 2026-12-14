@@ -6,11 +6,28 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlencode
 
 SCOPE = 'nullink:admin'
+TTY_ACTIONS = ('approve', 'enroll-passkey', 'remove-passkey')
+
+AUDIT_SCHEMA = '''
+  CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, event TEXT, method TEXT,
+    request TEXT, client TEXT, redirect TEXT, credential TEXT, detail TEXT, prev TEXT, hash TEXT);
+  CREATE TRIGGER IF NOT EXISTS audit_append_only_update BEFORE UPDATE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS audit_append_only_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+  CREATE TABLE IF NOT EXISTS passkey_challenges(challenge TEXT PRIMARY KEY, purpose TEXT, subject TEXT,
+    decision TEXT, expires REAL, used INTEGER DEFAULT 0, created REAL);
+  CREATE TABLE IF NOT EXISTS passkey_enrollments(id TEXT PRIMARY KEY, token TEXT UNIQUE, expires REAL,
+    state TEXT, credential TEXT, created REAL);
+  CREATE TABLE IF NOT EXISTS passkey_counters(credential TEXT PRIMARY KEY, count INTEGER);
+'''
+AUDIT_FIELDS = ('ts', 'event', 'method', 'request', 'client', 'redirect', 'credential', 'detail')
 
 
 def digest(value):
@@ -58,6 +75,7 @@ class Store:
               CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, family TEXT, kind TEXT,
                 expires REAL, used INTEGER DEFAULT 0);
             ''')
+            db.executescript(AUDIT_SCHEMA)
             bound = db.execute("SELECT * FROM binding").fetchone()
             if bound and (bound["issuer"], bound["resource"]) != (self.issuer, self.resource):
                 raise ValueError("Database is bound to a different issuer/resource")
@@ -135,11 +153,51 @@ class Store:
         with self.db() as db:
             return [dict(r) for r in db.execute('SELECT id,client,redirect,expires,decision FROM requests WHERE expires>? AND decision=?', (time.time(), 'pending'))]
 
-    def decide(self, request, approve):
+    def pending_request(self, request):
+        """The live pending request with this id, or None."""
+        if not isinstance(request, str) or not re.fullmatch(r'[0-9a-f]{32}', request): return None
         with self.db() as db:
+            row = db.execute("SELECT id,client,redirect,expires,created,decision FROM requests WHERE id=? AND decision='pending' AND expires>?",
+                             (request, time.time())).fetchone()
+            return dict(row) if row else None
+
+    def decide(self, request, approve, method='cli', credential=None):
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT client,redirect FROM requests WHERE id=? AND decision='pending' AND expires>?",
+                             (request, time.time())).fetchone()
             result = db.execute("UPDATE requests SET decision=? WHERE id=? AND decision='pending' AND expires>?",
                                 ('approved' if approve else 'denied', request, time.time()))
-            if result.rowcount != 1: raise OAuthError('invalid_request')
+            if not row or result.rowcount != 1: raise OAuthError('invalid_request')
+            self.audit(db, 'approve' if approve else 'deny', method, request=request, client=row['client'],
+                       redirect=row['redirect'], credential=credential)
+
+    def audit(self, db, event, method, request=None, client=None, redirect=None, credential=None, detail=None):
+        """Append one hash-chained record. SQLite triggers refuse UPDATE/DELETE on this table."""
+        last = db.execute('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').fetchone()
+        prev = last['hash'] if last else ''
+        record = {'ts': time.time(), 'event': event, 'method': method, 'request': request, 'client': client,
+                  'redirect': redirect, 'credential': credential, 'detail': detail}
+        entry = hashlib.sha256((prev + json.dumps(record, sort_keys=True)).encode()).hexdigest()
+        db.execute('INSERT INTO audit(ts,event,method,request,client,redirect,credential,detail,prev,hash) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                   tuple(record[k] for k in AUDIT_FIELDS) + (prev, entry))
+        if self.config.get('audit_to_stderr'):
+            print('nullink-oauth-audit ' + json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
+
+    def audit_log(self, limit=50):
+        with self.db() as db:
+            rows = db.execute('SELECT * FROM audit ORDER BY seq DESC LIMIT ?', (limit,)).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    def audit_chain_ok(self):
+        with self.db() as db:
+            prev = ''
+            for row in db.execute('SELECT * FROM audit ORDER BY seq'):
+                record = {k: row[k] for k in AUDIT_FIELDS}
+                want = hashlib.sha256((prev + json.dumps(record, sort_keys=True)).encode()).hexdigest()
+                if row['prev'] != prev or row['hash'] != want: return False
+                prev = row['hash']
+        return True
 
     def poll(self, request, browser):
         with self.db() as db:
@@ -224,18 +282,85 @@ def load_config():
         return json.load(f)
 
 
+def require_terminal(action, stdin=None, stdout=None):
+    """Owner-consent commands must be typed by a person at a console, never piped or scripted."""
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    if action in TTY_ACTIONS and not (stdin.isatty() and stdout.isatty()):
+        raise SystemExit('oauth_store.py ' + action + ': refused, stdin/stdout is not a terminal. '
+                         'Run it yourself from an interactive root console; piped or scripted input is not accepted.')
+
+
+def _et(ts):
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return datetime.fromtimestamp(ts, ZoneInfo('America/New_York')).strftime('%Y-%m-%d %I:%M:%S %p ET')
+    except Exception:  # noqa: BLE001
+        return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(ts))
+
+
+def enroll_passkey(store, keys):
+    print('Passkey enrollment for Nullink OAuth approvals.')
+    print('An enrolled passkey can approve FULL ADMIN connections. Enroll only your own phone.')
+    if input('Type ENROLL to create a one-time enrollment link (valid 10 minutes): ') != 'ENROLL':
+        raise SystemExit('Enrollment cancelled')
+    enrollment, link = keys.start_enrollment()
+    print('\nOpen this link on your phone (one use, expires in 10 minutes). Do not send it to anyone or any AI:\n')
+    print('  ' + link + '\n')
+    print('Waiting for your phone to register the passkey... (Ctrl-C cancels)')
+    try:
+        row = keys.wait_registered(enrollment)
+    except KeyboardInterrupt:
+        keys.cancel_enrollment(enrollment)
+        raise SystemExit('\nEnrollment cancelled')
+    if not row:
+        keys.cancel_enrollment(enrollment)
+        raise SystemExit('Enrollment link expired before a passkey was registered')
+    code = row['code']
+    print('\nA passkey was registered. Your phone should now show code: ' + code)
+    if input('Type CONFIRM if your phone shows code ' + code + ': ') != 'CONFIRM':
+        keys.cancel_enrollment(enrollment)
+        raise SystemExit('Enrollment not confirmed; the passkey was NOT trusted')
+    name = input('Name for this passkey [Pixel 9]: ').strip()[:40] or 'Pixel 9'
+    keys.confirm_enrollment(enrollment, name)
+    print('Passkey ' + code + ' (' + name + ') enrolled. Pending requests can now be approved from your phone.')
+
+
 def main():
     import argparse
     import os
     parser = argparse.ArgumentParser(description='Owner console for Nullink OAuth. Never share approval requests or credentials in AI chat.')
-    parser.add_argument('action', choices=['pending', 'approve', 'deny', 'revoke-all'])
+    parser.add_argument('action', choices=['pending', 'approve', 'deny', 'revoke-all', 'enroll-passkey', 'passkeys',
+                                           'remove-passkey', 'audit'])
     parser.add_argument('request', nargs='?')
     args = parser.parse_args()
+    require_terminal(args.action)
     if os.geteuid() != 0: parser.error('Owner approval requires the root VPS console')
     os.umask(0o077)
     store = Store(load_config())
     if args.action == 'pending': print(json.dumps(store.pending(), indent=2))
     elif args.action == 'revoke-all': store.revoke_all(); print('All OAuth grants revoked.')
+    elif args.action in ('enroll-passkey', 'passkeys', 'remove-passkey'):
+        import oauth_passkey
+        keys = oauth_passkey.Passkeys(store)
+        if args.action == 'enroll-passkey': enroll_passkey(store, keys)
+        elif args.action == 'passkeys':
+            for c in keys.credentials():
+                print(c['code'] + '  ' + c.get('name', '') + '  enrolled ' + _et(c.get('created', 0)))
+            if not keys.credentials(): print('No passkeys enrolled.')
+        else:
+            if not args.request: parser.error('passkey code required (see: oauth_store.py passkeys)')
+            match = [c for c in keys.credentials() if c['code'] == args.request.upper()]
+            if not match: parser.error('No passkey with that code')
+            if input('Type REMOVE to delete passkey ' + match[0]['code'] + ' (' + match[0].get('name', '') + '): ') != 'REMOVE':
+                parser.error('Removal cancelled')
+            keys.remove(match[0]['code'])
+            print('Passkey removed.')
+    elif args.action == 'audit':
+        for r in store.audit_log():
+            print(' '.join(str(x) for x in (_et(r['ts']), r['event'], r['method'], r['request'] or '-',
+                                              r['redirect'] or '-', r['credential'] or '-', r['detail'] or '')))
+        print('audit chain: ' + ('ok' if store.audit_chain_ok() else 'BROKEN'))
     else:
         if not args.request: parser.error('request ID required')
         rows = [r for r in store.pending() if r['id'] == args.request]
@@ -245,7 +370,7 @@ def main():
             print('This grants FULL ADMIN tools for the displayed client and redirect.')
             if input('Type APPROVE to authorize your own connection: ') != 'APPROVE':
                 parser.error('Approval cancelled')
-        store.decide(args.request, args.action == 'approve')
+        store.decide(args.request, args.action == 'approve', method='cli')
         print('Decision saved; return to your browser.')
 
 
