@@ -12,9 +12,10 @@ StandardError=journal
 User=root
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectHome=yes
+# 0.17 term keys: home is read-only (not hidden) so nulldo can reach /home/xcn5617/.ssh; only that dir is writable.
+ProtectHome=read-only
 ProtectSystem=strict
 StateDirectory=nulldo-bridge
-ReadWritePaths=/var/log/nulldo.log -/var/lib/nulldo -/var/lib/nvoob/.ssh -/etc/nullvault-oob -/opt/nullink/data/nullvault/oob
+ReadWritePaths=/var/log/nulldo.log -/var/lib/nulldo -/var/lib/nvoob/.ssh -/etc/nullvault-oob -/opt/nullink/data/nullvault/oob -/home/xcn5617/.ssh -/var/backups/nullvault-term
 TimeoutStopSec=30
 RuntimeMaxSec=1800
