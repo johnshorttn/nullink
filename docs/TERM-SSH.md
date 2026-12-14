@@ -36,4 +36,4 @@ Flag: NULLVAULT_TERM=0 turns the term routes off.
 ## Deploy
 
 nullink code deploys with the normal webhook. /usr/local/sbin/nulldo and /usr/local/sbin/nulldo-bridge are installed by
-root (0755) after a backup; the bridge is socket-activated per call, so no restart is needed. No sudoers change.
+root (0755) after a backup; the bridge is socket-activated per call, so no restart is needed. No sudoers change. nulldo-bridge@.service: ProtectHome=read-only (was yes) and ReadWritePaths adds -/home/xcn5617/.ssh and -/var/backups/nullvault-term (create it root 0700 first); then systemctl daemon-reload (socket-activated, no restart).
