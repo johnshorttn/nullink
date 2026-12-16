@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS role_bindings(
   project TEXT NOT NULL,
   scope_kind TEXT NOT NULL CHECK(scope_kind IN ('project','module','worker')),
   scope_value TEXT NOT NULL DEFAULT '',
-  role TEXT NOT NULL CHECK(role IN ('owner','project_lead','supervisor','backup','worker','reviewer','security')),
+  role TEXT NOT NULL CHECK(role IN ('owner','project_lead','supervisor','co_lead','backup','worker','reviewer','security')),
   principal_id TEXT NOT NULL REFERENCES principals(id),
   version INTEGER NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('active','superseded','revoked')),

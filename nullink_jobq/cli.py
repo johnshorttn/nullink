@@ -9,6 +9,9 @@ Signed commands use YOUR OWN key: --as <principal> (default $NULLINK_JOBQ_ID or 
   nullink-jobq review <job> approve          reviewer / John
   nullink-jobq record-approval <job> --evidence-file F   Morc only: John's own chat approval
   nullink-jobq health | progress | digest    operator views (no key needed; socket group)
+  nullink-jobq submit --worker codex|cursor (--prompt-file F | --prompt-stdin) [--request-key K]
+                                             project leads only (Jinx, Morc): queue an NBiS job for Codex or Cursor
+  nullink-jobq status <job>                  project leads: queue state + master state + result output tail
 Root/maintenance (direct DB as the service user): bootstrap, verify-audit.
 """
 from __future__ import annotations
@@ -106,6 +109,14 @@ def main(argv=None):
     ra.add_argument("job"); ra.add_argument("--approver", default="john")
     ra.add_argument("--evidence-file", required=True, help="file holding John's exact words + chat reference (only its sha256 is sent)")
     sd = sub.add_parser("send"); sd.add_argument("type"); sd.add_argument("payload", nargs="?", default="{}")
+    sm = sub.add_parser("submit", help="project leads only: queue an NBiS job for codex or cursor")
+    sm.add_argument("--worker", choices=("codex", "cursor"), default="codex")
+    sm.add_argument("--project", default="nbis")
+    g2 = sm.add_mutually_exclusive_group(required=True)
+    g2.add_argument("--prompt-file"); g2.add_argument("--prompt-stdin", action="store_true")
+    sm.add_argument("--request-key", help="reuse only to retry the identical submission (default: random)")
+    st = sub.add_parser("status", help="project leads: queue + master state and result tail")
+    st.add_argument("job")
     bs = sub.add_parser("bootstrap"); bs.add_argument("file")
     va = sub.add_parser("verify-audit"); va.add_argument("--dsn", default="dbname=nullink_jobq host=/run/postgresql")
     a = p.parse_args(argv)
@@ -121,6 +132,19 @@ def main(argv=None):
         if a.cmd == "verify-audit":
             return cmd_verify_audit(a)
         c = _client(a)
+        if a.cmd == "submit":
+            import hashlib, uuid
+            prompt = sys.stdin.read() if a.prompt_stdin else open(a.prompt_file, encoding="utf-8").read()
+            payload = {"project": a.project, "worker": a.worker,
+                       "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest(),
+                       "request_key": a.request_key or uuid.uuid4().hex}
+            resp = c.request({"op": "submit", "envelope": c.envelope("job.submit", payload), "prompt": prompt})
+            _print(resp)
+            sys.exit(0 if resp.get("ok") else 2)
+        if a.cmd == "status":
+            resp = c.request({"op": "job_status", "envelope": c.envelope("job.status", {"job_id": a.job})})
+            _print(resp)
+            sys.exit(0 if resp.get("ok") else 2)
         if a.cmd == "inbox":
             return _print(c.send("inbox.list", {}))
         if a.cmd == "get":

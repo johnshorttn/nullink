@@ -73,3 +73,27 @@ python3 -m unittest tests.test_jobq_integration
 * Claude, Cursor and Gemini have no CLI on the VPS (council relay host nullwin1 is offline), so their
   seats complete test jobs only; a real job handed to them escalates to Morc/John.
 * ChatGPT (Jinx) cannot be woken directly; Jinx gets a council-room post and the hourly digest.
+
+## Lead job submission: Codex and Cursor workers (2026-12-15)
+
+John, 11:00 PM ET: "I do want you to be able to post to codex"; 11:03 PM ET: "Cursor will work the same
+way as codex. Either you or jinx can send jobs to it."; 11:04 PM ET: "You two are the project leads currently."
+
+* **Roles.** New role `co_lead`: a second project-lead slot with exactly the `project_lead` powers (enqueue,
+  edit pre-start, add dependency, pause/resume/cancel/requeue, bind worker/backup/reviewer). NBiS: Jinx
+  `project_lead`, Morc `co_lead` (replaces Morc's `supervisor` binding). Council posts never create jobs.
+* **Submit.** `nullink-jobq submit --worker codex|cursor --prompt-stdin` sends `{"op":"submit"}` with a signed
+  `job.submit` envelope (project, worker, prompt_hash, request_key) plus the prompt. The queue verifies the
+  signature, requires project_lead/co_lead (others get `not_lead`, audited `job.submit_denied`), checks the
+  prompt hash, then relays to the master worker (`jobq_lead_submit`, accepted only from the nullink-jobq uid).
+  The master worker creates the job held, and the intake records `requested_by` = the submitting lead.
+  Config `/etc/nullink-jobq/submit.json`: `enabled`, `workers.codex`, `workers.cursor`.
+* **Cursor worker.** Cursor jobs use module `cursor`, where `cursor` holds the worker role, so they are
+  dispatched to `cursor`; `nullink-jobq-cursor.service` (user nullink-codex, executor master) releases them.
+  The master worker runs `cursor-dispatch` -> `nwis-cursor-job`: same NWIS sandbox, same exclusive NBiS
+  workspace lock/lease, Council post as `cursor-runner`. Cursor is wired but **disabled** until John provides
+  a working Cursor CLI sign-in/API key (the installed login reports OK in `status` but `-p` says
+  "Authentication required").
+* **Status.** `nullink-jobq status <job>` (leads only) returns queue state plus master state and, once
+  finished, the last 6000 chars of output.
+* From the box: `/workspace/server/morc-codex-job.sh submit codex|cursor <prompt-file>` and `... status <job>`.

@@ -59,6 +59,11 @@ class Worker:
           CREATE TABLE IF NOT EXISTS audit (
             id INTEGER PRIMARY KEY, at REAL, action TEXT, job TEXT);
         ''')
+        cols = {r[1] for r in self.db.execute('PRAGMA table_info(jobs)')}
+        if 'runner' not in cols:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN runner TEXT NOT NULL DEFAULT 'codex'")
+        if 'submitted_by' not in cols:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN submitted_by TEXT NOT NULL DEFAULT ''")
         self.db.execute("UPDATE jobs SET state='interrupted', updated=? WHERE state IN ('running','cancelling')", (time.time(),))
         self.db.commit()
 
@@ -113,7 +118,7 @@ class Worker:
     def public(row):
         return {k: v for k, v in row.items() if k not in ('prompt', 'request_key')}
 
-    def submit(self, args, parent=None):
+    def submit(self, args, parent=None, lead=None):
         prompt = args.get('prompt')
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 24000:
             raise ValueError('prompt must contain 1-24000 characters')
@@ -130,26 +135,37 @@ class Worker:
             raise ValueError('request_key is required (1-128 characters)')
         existing = self.db.execute('SELECT * FROM jobs WHERE request_key=?', (key,)).fetchone()
         if existing:
-            if (existing['prompt'], existing['project'], existing['parent']) != (prompt, project, parent):
+            if (existing['prompt'], existing['project'], existing['parent']) != (prompt, project, parent) or \
+                    (lead is not None and (existing['runner'], existing['submitted_by']) != lead):
                 raise ValueError('request_key already used for a different task')
             return self.public(dict(existing))
         if self.db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','held','running','cancelling')").fetchone()[0] >= 20:
             raise ValueError('Job queue is full')
+        runner, submitted_by = 'codex', ''
+        if lead is not None:
+            runner, submitted_by = lead
+            if runner not in ('codex', 'cursor'):
+                raise ValueError('runner must be codex or cursor')
+            if project != 'nbis':
+                raise ValueError('lead submission is only for the nbis project')
         job = uuid.uuid4().hex
         now = time.time()
         state, mode = 'queued', self.gate_mode(project)
+        if lead is not None and mode != 'queue':
+            raise ValueError('lead submission needs the NBiS queue gate in queue mode')
         if mode != 'direct':
             test = 'e2e' if key.startswith('jobq-test-e2e-') else ('simulate_limit' if key.startswith('jobq-test-limit-') else '')
             r = self.queue_call({'op': 'intake', 'master_job_id': job, 'project': project, 'mode': mode,
                                  'title': _title(job, prompt), 'prompt_hash': hashlib.sha256(prompt.encode()).hexdigest(),
-                                 'test_kind': test, 'via': 'master-gateway'})
+                                 'test_kind': test, 'via': 'lead-submit' if lead is not None else 'master-gateway',
+                                 'submitted_by': submitted_by, 'runner': runner})
             if mode == 'queue':
                 if r.get('ok'):
                     state = 'held'
                 else:
                     self.audit('queue_intake_failed_direct', job)
-        self.db.execute('INSERT INTO jobs(id,project,prompt,parent,state,created,updated,session,request_key) VALUES(?,?,?,?,?,?,?,?,?)',
-                        (job, project, prompt, parent, state, now, now, session, key))
+        self.db.execute('INSERT INTO jobs(id,project,prompt,parent,state,created,updated,session,request_key,runner,submitted_by) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                        (job, project, prompt, parent, state, now, now, session, key, runner, submitted_by))
         self.audit('submit', job)
         if state == 'held':
             self.audit('queue_hold', job)
@@ -159,6 +175,20 @@ class Worker:
     def call(self, name, args, peer_uid=None):
         if not isinstance(args, dict):
             raise ValueError('arguments must be an object')
+        if name == 'jobq_lead_submit':
+            # Only the job queue service may relay a lead submission (peer uid check).
+            import pwd
+            try:
+                q_uid = pwd.getpwnam(self.config.get('jobq_user', 'nullink-jobq')).pw_uid
+            except KeyError:
+                q_uid = None
+            if peer_uid is None or q_uid is None or peer_uid != q_uid:
+                raise ValueError('jobq_lead_submit is only for the job queue service')
+            sub, runner = args.get('submitted_by'), args.get('runner', 'codex')
+            if not isinstance(sub, str) or not re.fullmatch(r'[a-z0-9_.-]{1,64}', sub or ''):
+                raise ValueError('submitted_by is required')
+            with self.lock:
+                return self.submit(args, None, (runner, sub))
         if name in ('queue_release', 'queue_release_all'):
             # Only this worker's own uid (the Codex queue adapter runs as nullink-codex) may release.
             if peer_uid is None or peer_uid != os.getuid():
@@ -242,6 +272,9 @@ class Worker:
             return {'exit_code': proc.returncode, 'output': bytes(output[:32768]).decode(errors='replace')}
 
     def argv(self, job):
+        if job.get('runner') == 'cursor':
+            # Cursor runner (wired; the launcher refuses while cursor is disabled in submit.json)
+            return [self.config.get('cursor_bin', '/usr/local/lib/nwis/cursor-dispatch')]
         argv = [self.config['codex_bin'], '--sandbox', self.config.get('sandbox', 'workspace-write'),
                 '--ask-for-approval', 'never', 'exec']
         if job['parent']:

@@ -218,6 +218,10 @@ SCHEMAS = {
     "approval.record": {"job_id": "s", "expected_revision": "i", "approver": "s", "channel": "s", "evidence_hash": "s"},
     "job.get": {"job_id": "s"},
     "inbox.subscribe": {},
+    # lead submission (op "submit" / "job_status" on the socket; the prompt travels beside the
+    # envelope and is bound to it by prompt_hash)
+    "job.submit": {"project": "s", "worker": "s", "prompt_hash": "s", "request_key": "s"},
+    "job.status": {"job_id": "s"},
 }
 MAX_PAYLOAD_BYTES = 8192
 MAX_STR = 400
