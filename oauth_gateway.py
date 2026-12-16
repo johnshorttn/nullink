@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import master_gateway as master
 from oauth_store import Store, OAuthError, SCOPE, load_config
-from oauth_passkey import Passkeys, PasskeyError
+from oauth_passkey import Passkeys, PasskeyError, live_owner_alert, is_production_store, log_alert_skip
 
 PASSKEY_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
                "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -137,9 +137,20 @@ class Handler(master.MasterHandler):
 
     # ------------------------------------------------------------------ passkey approval
     def alert_owner(self, request):
+        """Tell the owner a connection is waiting. Never approves it.
+
+        Fail closed: skip unless this request is still pending in this store, and never
+        POST the live owner URL from any database other than the production OAuth DB.
+        """
         keys = self.server.passkeys
         if not keys.credentials(): return  # nothing enrolled: console-only flow, unchanged
-        row = self.server.oauth.pending_request(request) or {}
+        row = self.server.oauth.pending_request(request)
+        if not row:
+            log_alert_skip('request is not pending in this store')
+            return
+        if live_owner_alert(keys.alert_url) and not is_production_store(self.server.oauth):
+            log_alert_skip('store is not the production oauth database')
+            return
         host = urlsplit(row.get('redirect', '')).hostname or ''
         threading.Thread(target=keys.notify, args=('approval',), kwargs={'request': request, 'redirect_host': host},
                          daemon=True).start()

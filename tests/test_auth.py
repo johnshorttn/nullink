@@ -483,22 +483,35 @@ class LocalhostTests(AuthBase):
 
     def test_oauth_alert_local_only_fixed_formats(self):
         sent = []
+        pushed = []
         with patch.object(server, "_slack_dm_channel", return_value="D1"), \
-                patch.object(server, "slack_call", side_effect=lambda m, p: sent.append((m, p)) or {"ok": True}):
+                patch.object(server, "slack_call", side_effect=lambda m, p: sent.append((m, p)) or {"ok": True}), \
+                patch.object(server, "_oauth_term_push", side_effect=lambda body: pushed.append(body) or False):
             server._OAUTH_ALERTS.clear()
             st, _, js, _ = self.req("/api/admin/oauth-alert", "POST",
                                     {"kind": "approval", "request": "a" * 32, "redirect_host": "chatgpt.com"},
                                     headers={"X-Forwarded-For": "127.0.0.1"}, host="127.0.0.1", xff=None, proto=None)
             self.assertEqual((st, js.get("error")), (403, "localhost_only"))
-            for bad in ({"kind": "approval", "request": "x", "redirect_host": "chatgpt.com"},
+            for bad in ({}, {"kind": "approval"}, {"kind": "approval", "request": "a" * 32},
+                        {"kind": "approval", "request": "x", "redirect_host": "chatgpt.com"},
                         {"kind": "approval", "request": "a" * 32, "redirect_host": "evil.example/<x>"},
-                        {"kind": "passkey_enrolled", "code": "zz"}, {"kind": "other"}):
+                        {"kind": "approval", "request": 1, "redirect_host": "chatgpt.com"},
+                        {"kind": "passkey_enrolled", "code": "zz"}, {"kind": "passkey_removed"},
+                        {"kind": "other"}, ["approval"], None):
                 st, _, _, _ = self.req("/api/admin/oauth-alert", "POST", bad, host="127.0.0.1", xff=None, proto=None)
                 self.assertEqual(st, 400, bad)
+            for raw in (b"{", b"null", b"[]", b'"approval"'):
+                conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)
+                conn.request("POST", "/api/admin/oauth-alert", body=raw, headers={
+                    "Host": "127.0.0.1", "Content-Type": "application/json"})
+                self.assertEqual(conn.getresponse().status, 400, raw)
+                conn.close()
+            self.assertEqual((sent, pushed), ([], []))
             st, _, _, _ = self.req("/api/admin/oauth-alert", "POST",
                                    {"kind": "approval", "request": "b" * 32, "redirect_host": "evil.example"},
                                    host="127.0.0.1", xff=None, proto=None)
             self.assertEqual(st, 202)
+            self.assertEqual(pushed, [{"kind": "approval", "request": "b" * 32, "redirect_host": "evil.example"}])
             deadline = time.time() + 3
             while not sent and time.time() < deadline:
                 time.sleep(0.02)

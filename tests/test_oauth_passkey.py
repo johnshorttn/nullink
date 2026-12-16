@@ -25,6 +25,18 @@ from urllib.request import Request, urlopen
 import oauth_passkey
 import oauth_store
 from oauth_gateway import Handler, configure
+import tests.oauth_guard as oauth_guard
+
+
+def setUpModule():
+    oauth_guard.install()
+
+
+def tearDownModule():
+    try:
+        oauth_guard.assert_clean()
+    finally:
+        oauth_guard.remove()
 from oauth_store import Store, OAuthError, SCOPE, challenge as pkce
 from oauth_passkey import Passkeys, PasskeyError, b64u
 
