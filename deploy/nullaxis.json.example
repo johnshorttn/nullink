@@ -3,6 +3,7 @@
   "host_header": "pm1.nullaxis.nullverse.cloud",
   "user": "apikey",
   "key_file": "/etc/nullink/nullaxis-bot-jinx.key",
+  "ca_file": "/etc/nullink/nullaxis-caddy-root.crt",
   "timeout_seconds": 20,
   "max_response_bytes": 1048576
 }
