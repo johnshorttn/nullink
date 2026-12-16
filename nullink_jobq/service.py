@@ -291,8 +291,6 @@ class Service:
                 time.sleep(2)
 
 
-class Handler(socketserver.StreamRequestHandler):
-
     # ------------------------------------------------------------------ lead job submission (2026-12-15)
     # John 11:00 PM ET "I do want you to be able to post to codex"; 11:03 PM ET Cursor works the same way;
     # 11:04 PM ET "You two are the project leads currently." Only project leads (project_lead / co_lead)
@@ -428,6 +426,9 @@ class Handler(socketserver.StreamRequestHandler):
         except ValidationError:
             pass
         return {"ok": True, "result": out}
+
+
+class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         svc: Service = self.server.svc
