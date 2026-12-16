@@ -1,0 +1,8 @@
+{
+  "base_url": "https://174.138.181.196:8443/api/v3",
+  "host_header": "pm1.nullaxis.nullverse.cloud",
+  "user": "apikey",
+  "key_file": "/etc/nullink/nullaxis-bot-jinx.key",
+  "timeout_seconds": 20,
+  "max_response_bytes": 1048576
+}
