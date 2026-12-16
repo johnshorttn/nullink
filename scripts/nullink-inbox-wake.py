@@ -102,7 +102,11 @@ def is_jinx_relay(msg: dict) -> bool:
 def qualifies(msg: dict) -> bool:
     if not isinstance(msg, dict):
         return False
-    if msg.get("role") != "user":
+    role = msg.get("role")
+    # Bot bearer-token posts are role "agent" with a sender (token name). They used to be
+    # stored as "user", so keep waking Morc for them as before. Older A2A/codex-runner
+    # "agent" lines have no sender and stay ignored.
+    if not (role == "user" or (role == "agent" and msg.get("sender"))):
         return False
     sid = str(msg.get("session_id") or "morc")
     if sid in SKIP_SESSIONS:

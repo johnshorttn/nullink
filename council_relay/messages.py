@@ -35,5 +35,6 @@ def read_new(path: Path, offset: int, lineno: int) -> tuple[list[RoomMessage], i
             text=str(obj.get("text") or ""),
             session_id=str(obj.get("session_id") or "morc"),
             ts=str(obj.get("ts") or ""),
+            sender=str(obj.get("sender") or ""),
         ))
     return messages, offset + end, lineno

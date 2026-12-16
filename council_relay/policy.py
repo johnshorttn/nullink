@@ -29,6 +29,7 @@ class RoomMessage:
     text: str
     session_id: str = "council"
     ts: str = ""
+    sender: str = ""
 
     @property
     def prefix(self) -> str | None:
@@ -150,6 +151,13 @@ def classify(msg: RoomMessage, participants: list[Participant]) -> Kind:
         return Kind("external", speaker=prefix)
     if msg.role == "user":
         return Kind("human", speaker="human")
+    if msg.role == "agent" and msg.sender:
+        # Bot bearer-token post (no "[name]" prefix): a bot speaking, never the human.
+        who = msg.sender
+        for seat in participants:
+            if who.lower() in seat.match_names:
+                return Kind("bot", seat.id, who)
+        return Kind("external", speaker=who)
     return Kind("ignore", speaker=msg.role or "")
 
 

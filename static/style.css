@@ -2795,3 +2795,7 @@ body.is-guest #guest-audit-btn { display: none !important; }
 .vault-report-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .vault-report-tags .chip { font-size: .75rem; padding: 1px 6px; }
 .vault-reports-batch { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+/* Bot/agent posts (role "agent"): left side like assistant replies, marked with a thin accent edge. */
+.bubble-row.agent .bubble { border-left: 3px solid var(--accent, #7c6cff); }
+.bubble-row.agent .meta { font-style: italic; }
