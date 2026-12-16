@@ -1,0 +1,8 @@
+{
+ "enabled": true,
+ "url": "http://127.0.0.1:8775/a2a",
+ "token_file": "/etc/nullink/a2a/tokens/codex-runner.token",
+ "projects": ["nbis"],
+ "max_chars": 1800,
+ "timeout_s": 10
+}

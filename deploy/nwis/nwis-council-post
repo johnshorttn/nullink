@@ -1,0 +1,28 @@
+#!/usr/bin/python3 -I
+# Council relay helper, called by nwis-codex-job after an NBiS job ends (dispatcher side, root).
+# usage: nwis-council-post --job <id> --project nbis --rc <n> --killed <0|1> --seconds <s> --capture <file>
+# Always exits 0: Council posting must never change a job's outcome. Logs one journal line (no token).
+import importlib.util, os, sys, syslog
+
+def arg(name, default=None):
+    a = sys.argv[1:]
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+
+def main():
+    syslog.openlog("nwis-council-post", syslog.LOG_PID, syslog.LOG_AUTHPRIV)
+    if os.geteuid() != 0:
+        syslog.syslog(syslog.LOG_WARNING, "refused: not root"); return 0
+    job = arg("--job", "?"); project = arg("--project", "?")
+    try:
+        rc_s = arg("--rc", ""); rc = int(rc_s) if rc_s not in ("", "none") else None
+        killed = arg("--killed", "0") == "1"; secs = float(arg("--seconds", "0") or 0)
+        spec = importlib.util.spec_from_file_location("nwis_council_post", "/usr/local/lib/nwis/nwis_council_post.py")
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        res = mod.relay(job, project, rc, killed, secs, arg("--capture", "/nonexistent"))
+    except Exception as e:
+        res = "failed: %s" % type(e).__name__
+    syslog.syslog(syslog.LOG_NOTICE, "job %s project %s: %s" % (job, project, res))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

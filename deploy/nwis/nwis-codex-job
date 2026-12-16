@@ -1,0 +1,223 @@
+#!/usr/bin/python3 -I
+# NWIS NBiS Codex job launcher (root via sudo from nullink-codex only). Installed 2026-12-11.
+# - accepts only the exact Codex argv shapes nullink-master-worker builds
+# - syncs the Codex ChatGPT login in (and back only if Codex refreshed it, same account)
+# - runs Codex in nwis-wrap (scope limits, bwrap, seccomp, OpenAI-only egress)
+# - kills the job if the worker-side dispatcher dies (cancel / timeout / worker stop)
+# - 2026-12-12 (John approved NBiS workspace lock, 8:12 PM ET Dec 11): holds the exclusive NBiS
+#   workspace lock (flock on /run/nwis/locks/nbis.lock, OUTSIDE the sandbox) for the job's whole life
+#   and writes a lease (/run/nwis/leases/nbis.json, fencing token) that nwis-wrap bind-mounts READ-ONLY
+#   into the sandbox at /nwis/lease.json. Busy -> fail closed (exit 75). The kernel drops the lock when
+#   this process exits or is killed, so a lock can never go stale; a leftover lease file is replaced.
+# - 2026-12-15 (John approved 9:00 PM ET: dispatcher posts to Council on the runner's behalf): tees the
+#   job output (stdout+stderr, unchanged for the master worker) to a root-only capture file and, after the
+#   job ends, runs nwis-council-post, which posts the runner's final message + status to Council through
+#   the A2A gateway as codex-runner. The sandbox gets no token and no Council network access.
+import atexit, fcntl, json, os, pwd, re, select, signal, sqlite3, stat, subprocess, sys, syslog, tempfile, time, uuid
+def die(msg, code=97):
+    print("NWIS FAIL-CLOSED: " + msg, file=sys.stderr, flush=True); sys.exit(code)
+if os.geteuid() != 0: die("not root")
+if os.environ.get("SUDO_USER") != "nullink-codex": die("caller")
+CODEX = "/opt/codex/current/bin/codex"; MANIFEST = "/etc/nwis/nbis.json"
+WORKER_AUTH = "/var/lib/nullink-codex/.codex/auth.json"; NBIS = pwd.getpwnam("nullink-nbis")
+CHOME = "/var/lib/nullink-nbis/codex"; JAUTH = CHOME + "/auth.json"
+syslog.openlog("nwis-lock", syslog.LOG_PID, syslog.LOG_AUTHPRIV)
+def log(msg):
+    syslog.syslog(syslog.LOG_NOTICE, msg)  # journal first: stderr may already be closed on cancel
+    try: print("NWIS-LOCK: " + msg, file=sys.stderr, flush=True)
+    except Exception: pass
+a = sys.argv[1:]
+UU = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+base = ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "exec"]
+ok = a == base + ["--json", "-"] or (len(a) == 9 and a[:6] == base + ["resume"] and a[6] == "--json" and bool(UU.match(a[7])) and a[8] == "-")
+if not ok: die("argv not allowed")
+def ppid_of(pid):
+    return int(open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[1])
+disp = ppid_of(os.getppid())  # parent of sudo = worker-side dispatcher
+st = open("/proc/%d/status" % disp).read()
+if re.search(r"^Uid:\s+(\d+)", st, re.M).group(1) != str(pwd.getpwnam("nullink-codex").pw_uid): die("dispatcher uid")
+try: pidfd = os.pidfd_open(disp)
+except OSError: die("dispatcher gone")
+def load(p):
+    try: return json.load(open(p))
+    except Exception: return None
+def acct(d):
+    try: return (d.get("auth_mode"), d["tokens"]["account_id"])
+    except Exception: return None
+w = load(WORKER_AUTH)
+if not w or not acct(w): die("worker codex login missing")
+# ---- NBiS workspace lock + read-only lease (NVDAP-04) ----
+LOCKDIR = "/run/nwis/locks"; LEASEDIR = "/run/nwis/leases"; FENCEDIR = "/var/lib/nwis"
+LOCK = LOCKDIR + "/nbis.lock"; LEASE = LEASEDIR + "/nbis.json"; FENCE = FENCEDIR + "/nbis.fence"
+def rootdir(p, mode):
+    os.makedirs(p, mode=mode, exist_ok=True); s = os.lstat(p)
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0: die("lock dir not a root-owned directory: " + p)
+    os.chmod(p, mode)
+rootdir("/run/nwis", 0o711); rootdir(LOCKDIR, 0o700); rootdir(LEASEDIR, 0o755); rootdir(FENCEDIR, 0o700)
+unit = "nwis-nbis-" + uuid.uuid4().hex[:12]
+lfd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+try: fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    h = load(LEASE) or {}
+    log("BUSY: NBiS workspace lock held (lease job %s, token %s, holder pid %s); refusing %s" % (h.get("job_id"), h.get("fencing_token"), (h.get("holder") or {}).get("pid"), unit))
+    die("workspace busy: NBiS workspace lock is held by another writer (job %s); not started" % h.get("job_id"), 75)
+def live_scopes():
+    r = subprocess.run(["systemctl", "list-units", "--type=scope", "--state=active", "--plain", "--no-legend", "--no-pager", "nwis-nbis-*"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return [x for x in r.stdout.split() if x.startswith("nwis-nbis-") and x.endswith(".scope")]
+for _ in range(20):  # a just-killed job's scope can take a moment to be collected
+    orphans = live_scopes()
+    if not orphans: break
+    time.sleep(0.5)
+if orphans:
+    log("BUSY: lock free but NBiS sandbox scope(s) still running: %s; refusing %s" % (" ".join(orphans), unit))
+    die("workspace busy: an earlier NBiS sandbox is still running (%s); not started" % " ".join(orphans), 75)
+old = load(LEASE)
+if old is not None:
+    log("stale lease from job %s (token %s, holder pid %s) found with the lock free: previous launcher exited without cleanup; replacing" % (old.get("job_id"), old.get("fencing_token"), (old.get("holder") or {}).get("pid")))
+try: token = int((open(FENCE).read().strip() or "0"))
+except FileNotFoundError: token = 0
+token += 1
+fd, tmp = tempfile.mkstemp(dir=FENCEDIR); os.write(fd, b"%d\n" % token); os.fsync(fd); os.close(fd); os.chmod(tmp, 0o600); os.replace(tmp, FENCE)
+jid = None
+try:
+    c = sqlite3.connect("file:/var/lib/nullink-master/jobs.sqlite3?mode=ro", uri=True, timeout=2)
+    rows = c.execute("SELECT id FROM jobs WHERE state='running' AND project='nbis'").fetchall(); c.close()
+    if len(rows) == 1: jid = rows[0][0]
+except Exception: pass
+if not jid: jid = "direct-" + unit
+def git(*args):
+    try:
+        r = subprocess.run(["git", "-c", "safe.directory=/opt/nbis", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", "/opt/nbis"] + list(args),
+            env={"PATH": "/usr/bin:/bin", "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": "/nonexistent"},
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
+        return r.stdout if r.returncode == 0 else None
+    except Exception: return None
+head = (git("rev-parse", "HEAD") or "").strip() or None
+branch = (git("rev-parse", "--abbrev-ref", "HEAD") or "").strip() or None
+porc = git("status", "--porcelain")
+tmo = int((load(MANIFEST) or {}).get("limits", {}).get("timeout_s", 1800))
+iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+now = time.time()
+lease = {"nwis_lease_version": 1, "project": "nbis", "root": "/opt/nbis", "job_id": jid, "unit": unit,
+    "worker_id": "codex@nullink-master-worker", "uid": NBIS.pw_uid, "fencing_token": token,
+    "git_head": head, "git_branch": branch, "git_dirty_lines_at_start": None if porc is None else len([l for l in porc.splitlines() if l.strip()]),
+    "started_at": iso(now), "expires_at": iso(now + tmo + 60),
+    "holder": {"pid": os.getpid(), "lock": LOCK + " (flock LOCK_EX, held outside the sandbox by nwis-codex-job)"},
+    "guarantee": "While this lease is unexpired and its job_id equals $NWIS_JOB_ID, the NWIS launcher outside the sandbox holds the exclusive NBiS workspace lock. All coordinated NBiS writers must hold that lock: master-worker Codex jobs (single slot) via nwis-codex-job, human/maintenance edits via nwis-lock. So no other coordinated writer can be modifying /opt/nbis during this job. The sandbox cannot see, take or release the lock. Limit: an uncoordinated root/admin edit that bypasses nwis-lock is not prevented.",
+    "verify": "/usr/local/lib/nwis/nwis-lease-check (exit 0 = lease valid for this job)"}
+fd, tmp = tempfile.mkstemp(dir=LEASEDIR); os.write(fd, (json.dumps(lease, indent=1) + "\n").encode()); os.fchmod(fd, 0o644); os.close(fd); os.replace(tmp, LEASE)
+log("ACQUIRED NBiS workspace lock: job %s unit %s token %d head %s" % (jid, unit, token, (head or "?")[:12]))
+def release():
+    try: subprocess.run(["systemctl", "kill", "--signal=KILL", unit + ".scope"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # never leave a sandbox running unlocked
+    except Exception: pass
+    try:
+        if (load(LEASE) or {}).get("fencing_token") == token: os.unlink(LEASE)
+    except OSError: pass
+    log("RELEASED NBiS workspace lock: job %s token %d" % (jid, token))
+atexit.register(release)
+# ---- end lock ----
+os.makedirs(CHOME, mode=0o700, exist_ok=True); os.chown(CHOME, NBIS.pw_uid, NBIS.pw_gid)
+fd, tmp = tempfile.mkstemp(dir=CHOME); os.write(fd, open(WORKER_AUTH, "rb").read()); os.fchmod(fd, 0o600); os.fchown(fd, NBIS.pw_uid, NBIS.pw_gid); os.close(fd)
+os.replace(tmp, JAUTH)
+env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "NWIS_UNIT": unit, "LANG": "C.UTF-8",
+       "NWIS_LEASE_FILE": LEASE, "NWIS_JOB_ID": jid, "NWIS_LEASE_TOKEN": str(token)}
+# ---- Council relay capture (dispatcher side) ----
+COUNCIL_HELPER = "/usr/local/lib/nwis/nwis-council-post"
+CAPDIR = "/run/nwis/council"; CAP_LIMIT = 4 << 20
+cap_fd = None; cap_path = None; cap_size = 0
+try:
+    os.makedirs(CAPDIR, mode=0o700, exist_ok=True); _cs = os.lstat(CAPDIR)
+    if stat.S_ISDIR(_cs.st_mode) and _cs.st_uid == 0:
+        os.chmod(CAPDIR, 0o700)
+        cap_fd, cap_path = tempfile.mkstemp(prefix="job-", suffix=".out", dir=CAPDIR); os.fchmod(cap_fd, 0o600)
+except OSError:
+    cap_fd = None; cap_path = None
+job_t0 = time.time()
+council_state = {"reported": False, "killed": False, "signal": False}
+def forward(chunk):
+    global cap_size
+    view = memoryview(chunk)
+    while view:
+        try: n = os.write(1, view)
+        except InterruptedError: continue
+        except OSError: break  # worker side closed the pipe; keep draining the job
+        view = view[n:]
+    if cap_fd is not None and cap_size < CAP_LIMIT:
+        try:
+            part = bytes(chunk[:CAP_LIMIT - cap_size]); os.write(cap_fd, part); cap_size += len(part)
+        except OSError: pass
+def drain(outfd, block_s):
+    while True:
+        r, _, _ = select.select([outfd], [], [], block_s)
+        if not r: return True
+        try: chunk = os.read(outfd, 65536)
+        except BlockingIOError: return True
+        except OSError: return False
+        if not chunk: return False
+        forward(chunk)
+        block_s = 0
+def council_report(rc):
+    if council_state["reported"]: return
+    council_state["reported"] = True
+    if cap_fd is not None:
+        try: os.close(cap_fd)
+        except OSError: pass
+    try:
+        if cap_path and os.path.exists(COUNCIL_HELPER):
+            subprocess.run([COUNCIL_HELPER, "--job", str(jid), "--project", "nbis",
+                            "--rc", "none" if rc is None else str(rc),
+                            "--killed", "1" if council_state["killed"] else "0",
+                            "--seconds", "%.1f" % (time.time() - job_t0), "--capture", cap_path],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=30, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    except Exception as e:
+        try: log("council relay not completed: %s" % type(e).__name__)
+        except Exception: pass
+    finally:
+        if cap_path:
+            try: os.unlink(cap_path)
+            except OSError: pass
+def _council_exit(rc):
+    council_report(rc)
+    sys.exit(rc)
+atexit.register(lambda: council_report(None if not council_state["signal"] else 143))
+# ---- end Council relay capture ----
+if cap_fd is not None:
+    p = subprocess.Popen(["/usr/local/lib/nwis/nwis-wrap.sh", MANIFEST, "--", CODEX] + a, env=env, close_fds=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    outfd = p.stdout.fileno()
+else:  # capture unavailable: run exactly as before, no Council post
+    p = subprocess.Popen(["/usr/local/lib/nwis/nwis-wrap.sh", MANIFEST, "--", CODEX] + a, env=env, close_fds=True)
+    outfd = None
+def kill_job():
+    subprocess.run(["systemctl", "kill", "--signal=KILL", unit + ".scope"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def on_sig(*_):
+    council_state["killed"] = True; council_state["signal"] = True
+    kill_job(); sys.exit(143)
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(s, on_sig)
+rc = None
+eof = outfd is None
+while rc is None:
+    watch = [pidfd] + ([] if eof else [outfd])
+    r, _, _ = select.select(watch, [], [], 1.0)
+    if outfd is not None and outfd in r:
+        try: chunk = os.read(outfd, 65536)
+        except BlockingIOError: chunk = None
+        except OSError: chunk = b""
+        if chunk: forward(chunk)
+        elif chunk == b"": eof = True
+    if pidfd in r:  # dispatcher died (worker cancel/timeout/stop): kill the sandbox scope
+        council_state["killed"] = True
+        kill_job(); p.wait(); rc = 137; break
+    rc = p.poll()
+if outfd is not None and not eof:
+    for _ in range(50):  # drain what is left, at most ~5 s
+        if not drain(outfd, 0.1): break
+n = load(JAUTH)
+if n and acct(n) == acct(w) and str(n.get("last_refresh", "")) > str(w.get("last_refresh", "")):
+    st_ = os.stat(WORKER_AUTH)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(WORKER_AUTH)); os.write(fd, open(JAUTH, "rb").read())
+    os.fchmod(fd, 0o600); os.fchown(fd, st_.st_uid, st_.st_gid); os.close(fd); os.replace(tmp, WORKER_AUTH)
+    print("NWIS: codex login refresh synced back", file=sys.stderr, flush=True)
+council_report(rc if rc >= 0 else 128 - rc)
+_council_exit(rc if rc >= 0 else 128 - rc)
