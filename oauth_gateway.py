@@ -57,6 +57,24 @@ class Handler(master.MasterHandler):
         value = self.headers.get('Authorization', '')
         return value.startswith('Bearer ') and self.server.oauth.valid(value[7:].strip())
 
+    def tool_sessions(self):
+        """NullAxis is only for Jinx: the OAuth client whose redirect host is chatgpt.com.
+
+        That client is the Nullink ``chatgpt`` session. Every other token, including
+        other OAuth clients and the master admin token, gets no session-scoped tools.
+        This does not grant, deny, or change an OAuth approval.
+        """
+        try:
+            raw = self.headers.get('Authorization', '')
+            if not raw.startswith('Bearer '):
+                return []
+            host = self.server.oauth.access_redirect_host(raw[7:].strip())
+        except Exception:
+            return []
+        if host == 'chatgpt.com':
+            return ['chatgpt']
+        return []
+
     def _send_empty(self, status, **headers):
         if status == HTTPStatus.UNAUTHORIZED:
             headers['WWW_Authenticate'] = 'Bearer resource_metadata="' + self.server.metadata_url + '", scope="' + SCOPE + '"'

@@ -265,6 +265,25 @@ class Store:
                 return bool(row)
         except (UnicodeError, ValueError): return False
 
+    def access_redirect_host(self, token):
+        """Hostname of the redirect URI registered for a live access token, or None.
+
+        Returns only the hostname. The token, client id, and full redirect URL stay in the database.
+        """
+        try:
+            if not isinstance(token, str) or not token:
+                return None
+            with self.db() as db:
+                row = db.execute(
+                    "SELECT c.redirect FROM tokens t JOIN families f ON f.id=t.family "
+                    "JOIN clients c ON c.id=f.client WHERE t.hash=? AND t.kind='access' AND t.expires>? AND f.revoked=0",
+                    (digest(token), time.time())).fetchone()
+            if not row: return None
+            host = urlsplit(row['redirect']).hostname
+            return host.rstrip('.').lower() if host else None
+        except (UnicodeError, ValueError, sqlite3.Error):
+            return None
+
     def revoke(self, token, client=None):
         with self.db() as db:
             row = db.execute('SELECT f.id,f.client FROM tokens t JOIN families f ON f.id=t.family WHERE t.hash=?', (digest(token),)).fetchone()

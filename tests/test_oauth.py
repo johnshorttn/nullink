@@ -246,7 +246,9 @@ class ProcessTests(OAuthFixture, unittest.TestCase):
         self.assertEqual(written['passkey_alert_url'], '')
         self.assertTrue(os.path.normpath(written['passkeys_file']).startswith(os.path.normpath(self.tmp.name)))
         env={k: v for k, v in os.environ.items() if k != 'NULLINK_URL'}
-        env.update({'MASTER_OAUTH_CONFIG':str(config_path),'MASTER_OAUTH_PORT':str(port)})
+        # A host NullAxis config must not change this count or be read from /etc.
+        env.update({'MASTER_OAUTH_CONFIG':str(config_path),'MASTER_OAUTH_PORT':str(port),
+                    'NULLAXIS_CONFIG':str(Path(self.tmp.name)/'nullaxis-absent.json')})
         proc=subprocess.Popen([sys.executable,'oauth_gateway.py'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         try:
             base='http://127.0.0.1:'+str(port)

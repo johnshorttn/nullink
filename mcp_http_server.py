@@ -15,11 +15,13 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import mcp_server as adapter
+import nullaxis_client
 
 
 HOST = os.environ.get("NULLINK_MCP_HOST", "127.0.0.1")
@@ -27,6 +29,40 @@ PORT = int(os.environ.get("NULLINK_MCP_PORT", "8767"))
 MCP_PATH = os.environ.get("NULLINK_MCP_PATH", "/mcp")
 MAX_BODY = int(os.environ.get("NULLINK_MCP_MAX_BODY", str(1024 * 1024)))
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
+_caller = threading.local()
+
+
+def bind_sessions(sessions) -> None:
+    """Bind the Nullink sessions for the MCP call on this thread. Empty for every token except chatgpt."""
+    if isinstance(sessions, (list, tuple)) and all(isinstance(item, str) for item in sessions):
+        _caller.sessions = tuple(sessions)
+    else:
+        _caller.sessions = ()
+
+
+def caller_sessions() -> tuple[str, ...]:
+    return tuple(getattr(_caller, "sessions", ()) or ())
+
+
+def visible_tools() -> list:
+    tools = list(adapter.TOOLS)
+    if not nullaxis_client.session_allowed(caller_sessions()):
+        return tools
+    extra = nullaxis_client.tools_if_configured()
+    if not extra:
+        return tools
+    schemes = next((tool.get("securitySchemes") for tool in tools if isinstance(tool, dict) and tool.get("securitySchemes")), None)
+    if schemes:
+        extra = [{**spec, "securitySchemes": list(schemes)} for spec in extra]
+    return tools + extra
+
+
+def call_tool(name: str, arguments: dict):
+    if nullaxis_client.is_nullaxis_tool(name):
+        if not nullaxis_client.session_allowed(caller_sessions()):
+            raise ValueError(f"Unknown tool: {name}")
+        return nullaxis_client.call_tool(name, arguments)
+    return adapter.tool_call(name, arguments)
 
 
 def jsonrpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -60,14 +96,14 @@ def handle_message(message: Any) -> dict[str, Any] | None:
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": adapter.TOOLS}
+        result = {"tools": visible_tools()}
     elif method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments") or {}
         if not isinstance(name, str) or not isinstance(arguments, dict):
             return jsonrpc_error(request_id, -32602, "Invalid params")
         try:
-            value = adapter.tool_call(name, arguments)
+            value = call_tool(name, arguments)
             result = {
                 "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, indent=2)}],
                 "isError": False,
@@ -93,6 +129,13 @@ def handle_payload(payload: Any) -> dict[str, Any] | list[dict[str, Any]] | None
 
 class MCPHandler(BaseHTTPRequestHandler):
     server_version = "NullinkMCP/1.1"
+
+    def tool_sessions(self) -> list[str]:
+        """Session-scoped tools are off on this static bearer gateway.
+
+        The OAuth gateway overrides this for the chatgpt.com connector only.
+        """
+        return []
 
     def _send_empty(self, status: HTTPStatus, **headers: str) -> None:
         self.send_response(status)
@@ -172,7 +215,11 @@ class MCPHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, jsonrpc_error(None, -32700, "Parse error"))
             return
 
-        response = handle_payload(payload)
+        bind_sessions(self.tool_sessions())
+        try:
+            response = handle_payload(payload)
+        finally:
+            bind_sessions(())
         if response is None:
             self._send_empty(HTTPStatus.ACCEPTED)
             return
