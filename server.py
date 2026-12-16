@@ -1994,26 +1994,48 @@ def _oauth_alert_allowed(now: float | None = None) -> bool:
         return True
 
 
-def oauth_alert_text(body: dict) -> str | None:
+def oauth_alert_fields(body: object) -> dict | None:
+    """Return the alert fields this process can check, or None when the body is unusable.
+
+    Required shape only. Proving the request id exists would mean reading the OAuth
+    database (mode 0600, user nullink-master) or /etc/nullink-master, which this
+    process cannot do and must not be granted. The gateway sends an approval alert
+    only after that request is pending in the production database.
+    """
+    if not isinstance(body, dict):
+        return None
     kind = body.get("kind")
     if kind == "approval":
-        rid, host = str(body.get("request") or ""), str(body.get("redirect_host") or "")
-        if not re.fullmatch(r"[0-9a-f]{32}", rid) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+        request, host = body.get("request"), body.get("redirect_host")
+        if not isinstance(request, str) or not isinstance(host, str):
             return None
+        if not re.fullmatch(r"[0-9a-f]{32}", request) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+            return None
+        return {"kind": kind, "request": request, "redirect_host": host}
+    if kind in ("passkey_enrolled", "passkey_removed"):
+        code = body.get("code")
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9A-F]{6}", code):
+            return None
+        return {"kind": kind, "code": code}
+    return None
+
+
+def oauth_alert_text(body: dict) -> str | None:
+    fields = oauth_alert_fields(body)
+    if not fields:
+        return None
+    if fields["kind"] == "approval":
+        rid, host = fields["request"], fields["redirect_host"]
         warn = "" if host == "chatgpt.com" else " :warning: *not chatgpt.com*"
         return (f":lock: *Nullink connection request* (full admin) returning to `{host}`{warn}.\n"
                 f"Approve or deny with your fingerprint: {OAUTH_APPROVE_URL}?request={rid}\n"
                 "Expires in 10 minutes. Didn't start this? Tap Deny.\n"
                 "Or run the approve command from NullVault › Terminal › Pushed (you type APPROVE yourself).")
-    if kind in ("passkey_enrolled", "passkey_removed"):
-        code = str(body.get("code") or "")
-        if not re.fullmatch(r"[0-9A-F]{6}", code):
-            return None
-        verb = "enrolled" if kind == "passkey_enrolled" else "removed"
-        return (f":key: A Nullink approval passkey was *{verb}* (code {code}) at {_et_time(time.time())}. "
-                "If this wasn't you, check `sudo python3 /opt/nullink-master/oauth_store.py passkeys` "
-                "and `... audit` from a root console.")
-    return None
+    code = fields["code"]
+    verb = "enrolled" if fields["kind"] == "passkey_enrolled" else "removed"
+    return (f":key: A Nullink approval passkey was *{verb}* (code {code}) at {_et_time(time.time())}. "
+            "If this wasn't you, check `sudo python3 /opt/nullink-master/oauth_store.py passkeys` "
+            "and `... audit` from a root console.")
 
 
 def _oauth_term_push(body: dict) -> bool:
@@ -6813,17 +6835,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _admin_oauth_alert(self) -> None:
         """Localhost-only: DM the owner on Slack about a Nullink OAuth passkey event (oauth_gateway / root CLI).
+        Malformed bodies and bodies missing required fields are rejected before any DM or pushed command.
         Fixed message formats; the link always points at the fixed approval page, never at caller-supplied URLs."""
         if not is_localhost(self):
             return self._json(403, {"error": "localhost_only"})
-        body = self._read_json()
-        text = oauth_alert_text(body if isinstance(body, dict) else {})
+        fields = oauth_alert_fields(self._read_json())
+        text = oauth_alert_text(fields) if fields else None
         if not text:
             return self._json(400, {"error": "invalid"})
         if not _oauth_alert_allowed():
             return self._json(429, {"error": "rate_limited"})
-        if body.get("kind") == "approval":
-            _oauth_term_push(body)
+        if fields["kind"] == "approval":
+            _oauth_term_push(fields)
 
         def run():
             ch = _slack_dm_channel()

@@ -1,18 +1,35 @@
+import base64
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode, parse_qs, urlsplit
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+import urllib.request
 from urllib.error import HTTPError
 
 from oauth_store import Store, OAuthError, challenge, SCOPE
 from oauth_gateway import Handler, configure
+from oauth_passkey import Passkeys, live_owner_alert, is_production_store, production_db_path, PRODUCTION_OAUTH_CONFIG
 from http.server import ThreadingHTTPServer
+import tests.oauth_guard as oauth_guard
+
+
+def setUpModule():
+    oauth_guard.install()
+
+
+def tearDownModule():
+    try:
+        oauth_guard.assert_clean()
+    finally:
+        oauth_guard.remove()
 
 
 class OAuthFixture:
@@ -21,7 +38,9 @@ class OAuthFixture:
         self.config = {'issuer':'https://nullink.example/connect/oauth',
                        'resource':'https://nullink.example/connect/mcp',
                        'redirect_uris':['https://chatgpt.com/connector_platform_oauth_redirect'],
-                       'database':str(Path(self.tmp.name)/'oauth.sqlite3')}
+                       'database':str(Path(self.tmp.name)/'oauth.sqlite3'),
+                       'passkeys_file':str(Path(self.tmp.name)/'passkeys.json'),
+                       'passkey_alert_url':''}
         self.store = Store(self.config)
         self.redirect = self.config['redirect_uris'][0]
         self.client = self.store.register({'redirect_uris':[self.redirect]})['client_id']
@@ -141,8 +160,13 @@ class OAuthTests(OAuthFixture, unittest.TestCase):
 class HTTPTests(OAuthFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.keys=Passkeys(self.store)
+        self.assertEqual(self.keys.alert_url, '')
+        self.assertEqual(os.path.normpath(str(self.keys.file)), os.path.normpath(self.config['passkeys_file']))
+        self.assertFalse(str(self.keys.file).startswith('/etc/nullink-master'))
         self.server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
-        configure(self.server,self.store)
+        configure(self.server,self.store,self.keys)
+        self.assertIs(self.server.passkeys, self.keys)
         self.thread=threading.Thread(target=self.server.serve_forever)
         self.thread.start()
         self.base='http://127.0.0.1:'+str(self.server.server_port)
@@ -218,7 +242,11 @@ class ProcessTests(OAuthFixture, unittest.TestCase):
             port=sock.getsockname()[1]
         config_path=Path(self.tmp.name)/'oauth.json'
         config_path.write_text(json.dumps(self.config))
-        env={**os.environ,'MASTER_OAUTH_CONFIG':str(config_path),'MASTER_OAUTH_PORT':str(port)}
+        written=json.loads(config_path.read_text())
+        self.assertEqual(written['passkey_alert_url'], '')
+        self.assertTrue(os.path.normpath(written['passkeys_file']).startswith(os.path.normpath(self.tmp.name)))
+        env={k: v for k, v in os.environ.items() if k != 'NULLINK_URL'}
+        env.update({'MASTER_OAUTH_CONFIG':str(config_path),'MASTER_OAUTH_PORT':str(port)})
         proc=subprocess.Popen([sys.executable,'oauth_gateway.py'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         try:
             base='http://127.0.0.1:'+str(port)
@@ -242,5 +270,136 @@ class ProcessTests(OAuthFixture, unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
             proc.stderr.close()
+
+
+class _InlineThread:
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+        self._target, self._args, self._kwargs = target, args, kwargs or {}
+    def start(self):
+        self._target(*self._args, **self._kwargs)
+
+
+class _FakeResponse:
+    status = 202
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+
+
+class AlertIsolationTests(OAuthFixture, unittest.TestCase):
+    """Owner alerts from a temp store must not touch the live passkey file or the live alert URL."""
+    LIVE = 'http://127.0.0.1:8766/api/admin/oauth-alert'
+
+    def enroll_fake(self):
+        raw = base64.urlsafe_b64encode(b'credential-id').rstrip(b'=').decode()
+        pub = base64.urlsafe_b64encode(b'public-key').rstrip(b'=').decode()
+        Path(self.config['passkeys_file']).write_text(json.dumps(
+            {'version': 1, 'credentials': [{'id': raw, 'public_key': pub}]}))
+
+    def handler(self, keys):
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(oauth=self.store, passkeys=keys)
+        return handler
+
+    def test_guard_is_armed_against_live_passkeys_and_ports(self):
+        oauth_guard.hits.clear()
+        self.assertIs(Path.read_text, oauth_guard._read_text)
+        self.assertIs(urllib.request.urlopen, oauth_guard._urlopen)
+        try:
+            Path(oauth_guard.LIVE_PASSKEYS).read_text()
+        except FileNotFoundError:
+            pass
+        else:
+            self.fail('guard did not stop a read of the live passkeys file')
+        try:
+            urllib.request.urlopen(self.LIVE)
+        except OSError:
+            pass
+        else:
+            self.fail('guard did not stop a call to the live alert port')
+        self.assertEqual([kind for kind, _ in oauth_guard.hits], ['passkeys', 'url'])
+        oauth_guard.hits.clear()
+
+    def test_passkey_defaults_are_live_but_this_fixture_is_not(self):
+        bare = {k: v for k, v in self.config.items() if k not in ('passkeys_file', 'passkey_alert_url')}
+        bare['database'] = str(Path(self.tmp.name) / 'bare.sqlite3')
+        env = {k: v for k, v in os.environ.items() if k != 'NULLINK_URL'}
+        with patch.dict(os.environ, env, clear=True):
+            keys = Passkeys(Store(bare))
+        self.assertEqual(os.path.normpath(str(keys.file)), oauth_guard.LIVE_PASSKEYS)
+        self.assertEqual(keys.alert_url, self.LIVE)
+        self.assertTrue(live_owner_alert(keys.alert_url))
+        isolated = Passkeys(self.store)
+        self.assertEqual(isolated.alert_url, '')
+        self.assertFalse(str(isolated.file).startswith('/etc/nullink-master'))
+
+    def test_live_alert_urls(self):
+        self.assertTrue(live_owner_alert(self.LIVE))
+        self.assertTrue(live_owner_alert('http://localhost:8775/api/admin/oauth-alert'))
+        self.assertTrue(live_owner_alert('http://[::1]:8766/api/admin/oauth-alert'))
+        self.assertFalse(live_owner_alert(''))
+        self.assertFalse(live_owner_alert('http://127.0.0.1:9/api/admin/oauth-alert'))
+        self.assertFalse(live_owner_alert('https://nullink.example/api/admin/oauth-alert'))
+
+    def test_production_db_path_fail_closed(self):
+        cfg = Path(self.tmp.name) / 'prod-oauth.json'
+        db = Path(self.tmp.name) / 'prod.sqlite3'
+        cfg.write_text(json.dumps({'database': str(db)}))
+        with patch('oauth_passkey.PRODUCTION_OAUTH_CONFIG', str(cfg)):
+            self.assertEqual(production_db_path(), os.path.realpath(db))
+            self.assertFalse(is_production_store(self.store))
+        with patch('oauth_passkey.PRODUCTION_OAUTH_CONFIG', str(Path(self.tmp.name) / 'missing.json')):
+            self.assertIsNone(production_db_path())
+            self.assertFalse(is_production_store(self.store))
+        with patch('oauth_passkey.production_db_path', return_value=os.path.realpath(self.store.path)):
+            self.assertTrue(is_production_store(self.store))
+
+    def test_alert_skipped_unless_pending_in_this_store(self):
+        self.enroll_fake()
+        keys = Passkeys(self.store)
+        keys.alert_url = self.LIVE
+        sent = []
+        handler = self.handler(keys)
+        request, _ = self.store.authorize(self.args())
+        # Production check would allow this store, so a missing pending-row check would notify.
+        with patch('oauth_passkey.production_db_path', return_value=os.path.realpath(self.store.path)), \
+                patch.object(Passkeys, 'notify', lambda *a, **k: sent.append((a, k)) or True), \
+                patch('oauth_gateway.threading.Thread', _InlineThread):
+            handler.alert_owner('ab' * 16)
+            self.store.decide(request, False)
+            handler.alert_owner(request)
+        self.assertEqual(sent, [])
+        self.assertEqual(oauth_guard.hits, [])
+
+    def test_live_url_skipped_for_temp_store_even_when_pending(self):
+        self.enroll_fake()
+        keys = Passkeys(self.store)
+        keys.alert_url = self.LIVE
+        request, _ = self.store.authorize(self.args())
+        sent = []
+        with patch('oauth_passkey.production_db_path', return_value='/var/lib/nullink-oauth/oauth.sqlite3'):
+            with patch.object(Passkeys, 'notify', lambda *a, **k: sent.append('called') or True), \
+                    patch('oauth_gateway.threading.Thread', _InlineThread):
+                self.handler(keys).alert_owner(request)
+            self.assertEqual(sent, [])
+            # notify() itself refuses too, if a caller reaches the send path directly.
+            self.assertFalse(keys.notify('approval', request=request, redirect_host='chatgpt.com'))
+        self.assertIsNotNone(self.store.pending_request(request))
+        self.assertEqual(oauth_guard.hits, [])
+
+    def test_production_store_may_alert_a_pending_request(self):
+        self.enroll_fake()
+        keys = Passkeys(self.store)
+        keys.alert_url = self.LIVE
+        request, _ = self.store.authorize(self.args())
+        sent = []
+        with patch('oauth_passkey.production_db_path', return_value=os.path.realpath(self.store.path)), \
+                patch.object(Passkeys, 'notify', lambda self, kind, **f: sent.append((kind, f)) or True), \
+                patch('oauth_gateway.threading.Thread', _InlineThread):
+            self.handler(keys).alert_owner(request)
+        self.assertEqual(sent, [('approval', {'request': request, 'redirect_host': 'chatgpt.com'})])
+        with patch('oauth_passkey.production_db_path', return_value=os.path.realpath(self.store.path)), \
+                patch('urllib.request.urlopen', return_value=_FakeResponse()):
+            self.assertTrue(keys.notify('passkey_enrolled', code='ABC123'))
+        self.assertEqual(oauth_guard.hits, [])
 
 if __name__=='__main__':unittest.main()

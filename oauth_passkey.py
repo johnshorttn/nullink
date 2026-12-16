@@ -24,6 +24,11 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+# The on-disk production config, not MASTER_OAUTH_CONFIG. Tests point that variable
+# at a temp file; approval alerts must still refuse the live owner URL from there.
+PRODUCTION_OAUTH_CONFIG = '/etc/nullink-master/oauth.json'
+LIVE_ALERT_PORTS = (8766, 8775)
+
 CHALLENGE_TTL = 120
 ENROLL_TTL = 600
 DECISIONS = ('approve', 'deny')
@@ -88,6 +93,51 @@ def credential_code(credential_id):
 
 def digest(value):
     return hashlib.sha256(value.encode('ascii')).hexdigest()
+
+
+def live_owner_alert(url):
+    """True for the production Nullink owner-alert endpoint on the local admin ports."""
+    if not isinstance(url, str) or not url:
+        return False
+    parts = urlsplit(url)
+    host = (parts.hostname or '').lower()
+    if host not in ('127.0.0.1', 'localhost', '::1'):
+        return False
+    if parts.port not in LIVE_ALERT_PORTS:
+        return False
+    return parts.path.rstrip('/') == '/api/admin/oauth-alert'
+
+
+def production_db_path():
+    """Database path named by the production OAuth config, or None if it cannot be read."""
+    try:
+        with open(PRODUCTION_OAUTH_CONFIG, encoding='utf-8') as fh:
+            cfg = json.load(fh)
+        path = cfg.get('database') if isinstance(cfg, dict) else None
+        if not isinstance(path, str) or not path or '\x00' in path:
+            return None
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+
+
+def is_production_store(store):
+    """True only when this store is the database configured for production OAuth."""
+    prod = production_db_path()
+    if not prod:
+        return False
+    try:
+        return os.path.realpath(store.path) == prod
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def log_alert_skip(reason):
+    """Log a refused owner alert without the request id, URL, or credential."""
+    try:
+        print('nullink-oauth-alert skipped: ' + reason, file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class Passkeys:
@@ -362,9 +412,16 @@ class Passkeys:
 
     # ------------------------------------------------------------------ owner alert (Slack DM through Nullink)
     def notify(self, kind, **fields):
-        """Best-effort, content-light alert via the Nullink localhost owner-DM endpoint. Never raises."""
+        """Best-effort, content-light alert via the Nullink localhost owner-DM endpoint. Never raises.
+
+        A non-production store (unit tests, a temp DB) must not POST to the live owner URL.
+        Fail closed: if the production database cannot be confirmed, skip the live URL.
+        """
         if not self.alert_url: return False
         try:
+            if live_owner_alert(self.alert_url) and not is_production_store(self.store):
+                log_alert_skip('store is not the production oauth database')
+                return False
             req = urllib.request.Request(self.alert_url, data=json.dumps({'kind': kind, **fields}).encode(),
                                          headers={'Content-Type': 'application/json'}, method='POST')
             with urllib.request.urlopen(req, timeout=5) as r:
