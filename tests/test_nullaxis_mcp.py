@@ -731,16 +731,35 @@ class TlsTests(NullAxisTest):
         self.assertNotIn("wrap_socket", text)
 
 
+def _key_usage(ca: bool) -> "x509.KeyUsage":
+    from cryptography import x509
+    if ca:
+        return x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False,
+            data_encipherment=False, key_agreement=False, key_cert_sign=True, crl_sign=True,
+            encipher_only=False, decipher_only=False)
+    return x509.KeyUsage(
+        digital_signature=True, content_commitment=False, key_encipherment=False,
+        data_encipherment=False, key_agreement=False, key_cert_sign=False, crl_sign=False,
+        encipher_only=False, decipher_only=False)
+
+
 def _pem_pair(directory: Path, hostname: str, label: str):
-    """Throwaway CA and leaf. Stays in the temp dir; does not touch /etc."""
+    """Throwaway CA and leaf that pass OpenSSL X509_STRICT (Python 3.14).
+
+    Strict verification rejects a CA without critical basicConstraints and
+    keyCertSign, and a leaf without a subject key identifier plus an authority
+    key identifier that matches the CA. Stays in the temp dir; does not touch /etc.
+    """
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
     now = datetime.datetime.now(datetime.timezone.utc)
     ca_key = ec.generate_private_key(ec.SECP256R1())
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
+    ca_ski = x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key())
     ca_cert = (
         x509.CertificateBuilder()
         .subject_name(ca_name)
@@ -750,10 +769,14 @@ def _pem_pair(directory: Path, hostname: str, label: str):
         .not_valid_before(now - datetime.timedelta(minutes=5))
         .not_valid_after(now + datetime.timedelta(days=2))
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(_key_usage(True), critical=True)
+        .add_extension(ca_ski, critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski), critical=False)
         .sign(ca_key, hashes.SHA256())
     )
     leaf_key = ec.generate_private_key(ec.SECP256R1())
     leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostname)])
+    leaf_ski = x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key())
     leaf = (
         x509.CertificateBuilder()
         .subject_name(leaf_name)
@@ -762,7 +785,12 @@ def _pem_pair(directory: Path, hostname: str, label: str):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
         .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(_key_usage(False), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False)
+        .add_extension(leaf_ski, critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski), critical=False)
         .sign(ca_key, hashes.SHA256())
     )
     ca_path = directory / (label.replace(" ", "-") + "-ca.pem")
@@ -846,7 +874,11 @@ class RealTlsTests(NullAxisTest):
 
         def spy(*args, **kwargs):
             seen.append(kwargs.get("cafile"))
-            return real_create(*args, **kwargs)
+            ctx = real_create(*args, **kwargs)
+            # Python 3.14's default context sets this. Older OpenSSL still
+            # accepts the flag; 3.14 rejects certs that omit AKI/SKI.
+            ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+            return ctx
 
         path = sample_config(
             self.dir,
@@ -861,6 +893,7 @@ class RealTlsTests(NullAxisTest):
             ctx = client.ssl_context()
             self.assertTrue(ctx.check_hostname)
             self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.verify_flags & ssl.VERIFY_X509_STRICT)
             status, payload = client._https("GET", "/projects", {}, None)
         self.assertTrue(seen)
         self.assertTrue(all(item == str(ca_path) for item in seen))
