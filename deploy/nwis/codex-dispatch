@@ -1,0 +1,10 @@
+#!/bin/sh
+# NWIS codex dispatcher (config.json codex_bin). Installed 2026-12-11 (John approved NBiS migration).
+# NBiS jobs (cwd /opt/nbis) run as nullink-nbis inside NWIS; every other project execs the real
+# Codex binary unchanged. NBiS fails closed: it never falls back to running unsandboxed.
+REAL=/opt/codex/current/bin/codex
+if [ "$(readlink /proc/self/cwd)" = "/opt/nbis" ]; then
+  sudo -n /usr/local/lib/nwis/nwis-codex-job "$@"
+  exit $?
+fi
+exec "$REAL" "$@"
