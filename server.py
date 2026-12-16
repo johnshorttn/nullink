@@ -2864,13 +2864,21 @@ def read_messages(after_id: int = 0) -> list[dict]:
     return out
 
 
-def append_message(role: str, text: str, session_id: str = "morc") -> dict:
+def _bearer_sender_name(auth: dict) -> str:
+    """Display name for a bot bearer token: its token name, cleaned; falls back to 'agent'."""
+    name = re.sub(r"[^A-Za-z0-9_. -]", "", str((auth or {}).get("name") or "")).strip()
+    return name[:64] or "agent"
+
+
+def append_message(role: str, text: str, session_id: str = "morc", sender: str | None = None) -> dict:
     msg = {
         "role": role,
         "text": text,
         "ts": iso_now(),
         "session_id": session_id,
     }
+    if sender:
+        msg["sender"] = sender
     with _lock:
         with MESSAGES_FILE.open("a", encoding="utf-8") as f:
             f.write(json.dumps(msg, ensure_ascii=False) + "\n")
@@ -6745,7 +6753,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if sid in OWNER_ONLY_SESSIONS and (get_session(self._cookie_token()) or {}).get("method") == "guest":
             return self._json(403, {"error": "guest_forbidden"})
-        msg = append_message("user", text, session_id=sid)
+        if auth.get("type") == "bearer":
+            # Bot/agent bearer token: tag as agent and name the token, so bot posts
+            # (e.g. Jinx via the ChatGPT MCP token) are not shown as the owner ("user").
+            msg = append_message("agent", text, session_id=sid, sender=_bearer_sender_name(auth))
+        else:
+            # Human web chat (cookie / PIN session) stays "user".
+            msg = append_message("user", text, session_id=sid)
         if sid not in BRIDGE_SESSIONS:
             write_pending("notify", {"preview": text[:200]})
             fire_webhook("message", text[:200])

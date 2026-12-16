@@ -2677,10 +2677,18 @@ btnSplit.addEventListener("click", () => {
   }
   function syncReplitStatus() { if (activeSession === "replit" && !replitStatusTimer) pollReplitStatus(); else if (activeSession !== "replit") { const el = replitStatusEl(); if (el) el.classList.add("hidden"); } }
 
+  /* Bot/agent posts (role "agent"): sender field from the bot's token, else "[name] " prefix (Council/A2A). */
+  function agentLabel(msg) {
+    if (msg.sender) return String(msg.sender);
+    if (msg.from) return String(msg.from);
+    const m = /^\[([A-Za-z0-9_.-]{1,64})\]\s/.exec(msg.text || "");
+    return m ? m[1] : "agent";
+  }
+
   function appendBubble(msg) {
     if (messagesEl.querySelector(`.bubble-row[data-id="${msg.id}"]`)) return;
     const row = document.createElement("div");
-    row.className = `bubble-row ${msg.role === "user" ? "user" : "assistant"}`;
+    row.className = `bubble-row ${msg.role === "user" ? "user" : "assistant"}${msg.role === "agent" ? " agent" : ""}`;
     row.dataset.id = msg.id;
     row.dataset.text = msg.text || "";
     const bubble = document.createElement("div");
@@ -2688,7 +2696,8 @@ btnSplit.addEventListener("click", () => {
     bubble.innerHTML = highlightText(msg.text || "", searchQuery.trim());
     const meta = document.createElement("div");
     meta.className = "meta";
-    meta.textContent = (msg.from && msg.role !== "user" ? msg.from + " · " : "") + formatTs(msg.ts);
+    const agentName = msg.role === "agent" ? agentLabel(msg) : "";
+    meta.textContent = (agentName ? agentName + " · " : (msg.from && msg.role !== "user" ? msg.from + " · " : "")) + formatTs(msg.ts);
     const wrap = document.createElement("div");
     wrap.appendChild(bubble);
     if (msg.replit) {

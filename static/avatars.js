@@ -31,6 +31,7 @@
   /* Who sent this message: explicit from, "[Agent] text" (Council/A2A), owner, or the room's bot. */
   function senderFor(msg, roomTitle) {
     if (msg.from) return String(msg.from);
+    if (msg.sender && msg.role !== "user") return String(msg.sender);
     const m = /^\[([A-Za-z0-9_.-]{1,64})\]\s/.exec(msg.text || "");
     if (m) return m[1];
     if (msg.role === "user") return "John";
