@@ -1,6 +1,12 @@
-"""NullAxis MCP tools. No network, no /etc, no production localhost ports."""
+"""NullAxis MCP tools.
+
+No reads under /etc. Connections to production ports 8766, 8770, 8775, and 8784
+are refused. Loopback on any other port is allowed so a throwaway TLS server can
+exercise the real SSL context.
+"""
 
 import base64
+import datetime
 import hashlib
 import io
 import json
@@ -8,6 +14,7 @@ import os
 import socket
 import ssl
 import tempfile
+import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -57,15 +64,32 @@ def _guard_read_bytes(self, *args, **kwargs):
     return _orig_read_bytes(self, *args, **kwargs)
 
 
+def _loopback_ok(address) -> bool:
+    if not isinstance(address, tuple) or len(address) < 2:
+        return False
+    host = str(address[0]).lower().strip("[]")
+    try:
+        port = int(address[1])
+    except (TypeError, ValueError):
+        return False
+    if port in LIVE_PORTS:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 def _guard_create(address, *args, **kwargs):
-    raise AssertionError(f"network call blocked: {address}")
+    if not _loopback_ok(address):
+        raise AssertionError(f"network call blocked: {address}")
+    return _orig_create(address, *args, **kwargs)
 
 
 def _guard_connect(self, address):
-    port = address[1] if isinstance(address, tuple) and len(address) > 1 else None
-    if port in LIVE_PORTS:
-        raise AssertionError(f"network call blocked to production port {port}")
-    raise AssertionError(f"network call blocked: {address}")
+    if not _loopback_ok(address):
+        port = address[1] if isinstance(address, tuple) and len(address) > 1 else None
+        if port in LIVE_PORTS:
+            raise AssertionError(f"network call blocked to production port {port}")
+        raise AssertionError(f"network call blocked: {address}")
+    return _orig_connect(self, address)
 
 
 def _guard_urlopen(*args, **kwargs):
@@ -691,6 +715,180 @@ class TlsTests(NullAxisTest):
         self.assertIn("size limit", str(caught.exception))
         self.assertEqual(nullaxis_client._read_limited(lambda size: b"", 100), b"")
 
+    def test_connection_error_names_the_exception_class_only(self):
+        client = self.client()
+
+        def boom(method, path, query, body):
+            raise AttributeError("wrap_socket missing " + SECRET)
+
+        client._transport = boom
+        with self.assertRaises(nullaxis_client.NullAxisError) as caught:
+            client.request("GET", "/projects")
+        text = str(caught.exception)
+        self.assertIn("AttributeError", text)
+        self.assertIn("NullAxis connection failed", text)
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn("wrap_socket", text)
+
+
+def _pem_pair(directory: Path, hostname: str, label: str):
+    """Throwaway CA and leaf. Stays in the temp dir; does not touch /etc."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=2))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostname)])
+    leaf = (
+        x509.CertificateBuilder()
+        .subject_name(leaf_name)
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_path = directory / (label.replace(" ", "-") + "-ca.pem")
+    leaf_path = directory / (label.replace(" ", "-") + "-leaf.pem")
+    key_path = directory / (label.replace(" ", "-") + "-leaf.key")
+    ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    leaf_path.write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(leaf_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    os.chmod(ca_path, 0o600)
+    os.chmod(leaf_path, 0o600)
+    os.chmod(key_path, 0o600)
+    return ca_path, leaf_path, key_path
+
+
+class _LocalTls:
+    """One-shot-or-more HTTPS server on 127.0.0.1 with a real SSLContext."""
+
+    def __init__(self, leaf_pem: Path, leaf_key: Path):
+        self._raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._raw.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._raw.bind(("127.0.0.1", 0))
+        self._raw.listen(5)
+        self.port = self._raw.getsockname()[1]
+        if self.port in LIVE_PORTS:
+            self._raw.close()
+            raise AssertionError("ephemeral port collided with a production port")
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._ctx.load_cert_chain(str(leaf_pem), str(leaf_key))
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _addr = self._raw.accept()
+            except OSError:
+                return
+            try:
+                tls = self._ctx.wrap_socket(conn, server_side=True)
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                    block = tls.recv(4096)
+                    if not block:
+                        break
+                    buf += block
+                body = b'{"name":"sandbox"}'
+                head = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode("ascii")
+                    + b"\r\nConnection: close\r\n\r\n"
+                )
+                tls.sendall(head + body)
+                tls.close()
+            except ssl.SSLError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        try:
+            self._raw.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
+class RealTlsTests(NullAxisTest):
+    def test_real_ssl_context_trusts_only_the_ca_file(self):
+        host = "pm1.nullaxis.test"
+        ca_path, leaf_path, key_path = _pem_pair(self.dir, host, "NullAxis Test CA")
+        other_ca, _other_leaf, _other_key = _pem_pair(self.dir, host, "Other CA")
+        server = _LocalTls(leaf_path, key_path)
+        self.addCleanup(server.close)
+        factory = ssl._create_default_https_context
+        seen = []
+        real_create = ssl.create_default_context
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("cafile"))
+            return real_create(*args, **kwargs)
+
+        path = sample_config(
+            self.dir,
+            base_url=f"https://127.0.0.1:{server.port}/api/v3",
+            host_header=host,
+            ca_file=str(ca_path),
+            timeout_seconds=5,
+        )
+        config = nullaxis_client.load_config(str(path))
+        client = nullaxis_client.Client(config)
+        with patch("nullaxis_client.ssl.create_default_context", spy):
+            ctx = client.ssl_context()
+            self.assertTrue(ctx.check_hostname)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            status, payload = client._https("GET", "/projects", {}, None)
+        self.assertTrue(seen)
+        self.assertTrue(all(item == str(ca_path) for item in seen))
+        self.assertIs(ssl._create_default_https_context, factory)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"name": "sandbox"})
+        self.assertNotIn(SECRET, json.dumps(payload))
+
+        wrong = sample_config(
+            self.dir,
+            base_url=f"https://127.0.0.1:{server.port}/api/v3",
+            host_header=host,
+            ca_file=str(other_ca),
+            timeout_seconds=5,
+        )
+        # sample_config rewrites the same json path; load it before the next write.
+        wrong_client = nullaxis_client.Client(nullaxis_client.load_config(str(wrong)))
+        with self.assertRaises(nullaxis_client.NullAxisError) as caught:
+            wrong_client._https("GET", "/projects", {}, None)
+        text = str(caught.exception)
+        self.assertIn("SSLCertVerificationError", text)
+        self.assertIn("NullAxis TLS verification failed", text)
+        self.assertNotIn(SECRET, text)
+        for port in LIVE_PORTS:
+            self.assertFalse(_loopback_ok(("127.0.0.1", port)))
+            with self.assertRaises(AssertionError):
+                _guard_create(("127.0.0.1", port))
+
 
 class DocTests(NullAxisTest):
     def test_example_and_docs_describe_the_private_config(self):
@@ -698,8 +896,11 @@ class DocTests(NullAxisTest):
         self.assertEqual(example["base_url"], "https://174.138.181.196:8443/api/v3")
         self.assertEqual(example["host_header"], "pm1.nullaxis.nullverse.cloud")
         self.assertEqual(example["key_file"], "/etc/nullink/nullaxis-bot-jinx.key")
+        self.assertEqual(example["ca_file"], "/etc/nullink/nullaxis-caddy-root.crt")
         self.assertNotIn("api_key", example)
         text = (ROOT / "docs" / "NULLAXIS-MCP.md").read_text(encoding="utf-8")
+        self.assertIn("ca_file", text)
+        self.assertIn("Caddy", text)
         self.assertIn("0600", text)
         self.assertIn("nullink-master", text)
         self.assertIn("/opt/nullink-master", text)

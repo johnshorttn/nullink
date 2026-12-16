@@ -60,6 +60,7 @@ Nothing is hard-coded. The gateway reads `NULLAXIS_CONFIG`, or
   "host_header": "pm1.nullaxis.nullverse.cloud",
   "user": "apikey",
   "key_file": "/etc/nullink/nullaxis-bot-jinx.key",
+  "ca_file": "/etc/nullink/nullaxis-caddy-root.crt",
   "timeout_seconds": 20,
   "max_response_bytes": 1048576
 }
@@ -70,8 +71,9 @@ password, and it lives only in `key_file` (one line, no quotes). Do not put
 `api_key`, `token`, or `password` in the JSON. The client refuses a config that
 contains those fields.
 
-Optional `pin_sha256` is the SHA-256 hex digest of the leaf certificate (DER).
-See TLS below.
+`ca_file` is the PEM of Caddy's long-lived local root CA. The leaf NullAxis
+serves is reissued about every 12 hours, so do not pin that leaf. See TLS below.
+`pin_sha256` remains optional.
 
 Both files must be mode `0600` and owned by the user that runs
 `nullink-oauth-gateway.service`, which is `nullink-master`. The loader rejects
@@ -84,7 +86,8 @@ Check with:
 
 ```sh
 sudo -u nullink-master test -r /etc/nullink/nullaxis.json \
-  && sudo -u nullink-master test -r /etc/nullink/nullaxis-bot-jinx.key
+  && sudo -u nullink-master test -r /etc/nullink/nullaxis-bot-jinx.key \
+  && sudo -u nullink-master test -r /etc/nullink/nullaxis-caddy-root.crt
 ```
 
 `/etc/nullink` is already on the server and holds other secrets. Do not change
@@ -108,22 +111,34 @@ editor, save, and leave the mode at `0600`.
 ## TLS
 
 The client opens its own SSL context and does not change the process default.
+TCP connects to the host in `base_url` (the IP). SNI, the certificate hostname
+check, and the HTTP `Host` header all use `host_header`.
 
-- TCP connects to the host in `base_url` (the IP).
-- SNI, certificate hostname check, and the HTTP `Host` header all use `host_header`.
-- Without `pin_sha256`, the system trust store must accept a certificate for that name.
-- With `pin_sha256`, only this client trusts that leaf certificate. The pin is the
-  whole check; the system trust store is not used for this connection.
-
-Fingerprint the leaf without disabling verification for any other program:
+NullAxis is fronted by Caddy's internal CA ("Caddy Local Authority - ECC
+Intermediate"). That leaf is reissued about every 12 hours, so a leaf
+`pin_sha256` goes stale. Trust the long-lived Caddy **root** instead:
 
 ```sh
-openssl s_client -connect 174.138.181.196:8443 \
-  -servername pm1.nullaxis.nullverse.cloud </dev/null 2>/dev/null \
-  | openssl x509 -outform DER | openssl dgst -sha256
+# Typical path when Caddy's data directory is /var/lib/caddy.
+sudo install -o nullink-master -g nullink-master -m 0600 \
+  /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt \
+  /etc/nullink/nullaxis-caddy-root.crt
 ```
 
-Put the hex digest in `pin_sha256` if the certificate is not publicly trusted.
+Copy the root, not the leaf and not only the intermediate. `ca_file` is then
+the only trust anchor for this upstream: `create_default_context(cafile=...)`
+does not load the system roots. Hostname checking against `host_header` stays
+on, so a certificate for a different name is still rejected.
+
+`pin_sha256` is optional. If set without `ca_file`, this client skips CA
+verification and checks that leaf digest after the handshake. If both are set,
+the CA and the hostname are checked first and the pin is an extra leaf check.
+Prefer `ca_file` alone. A leaf pin breaks on the next Caddy reissue.
+
+Connection failures include the exception class and not the exception text, so
+a TLS problem is visible in the tool error without copying the API key into the
+log. Example: `NullAxis TLS verification failed for this upstream (SSLCertVerificationError)`.
+
 Requests time out after `timeout_seconds` (default 20, max 60). Responses larger
 than `max_response_bytes` (default 1 MiB, max 4 MiB) are rejected. Redirects are
 not followed. The API key is not logged and is stripped from error text.
@@ -138,8 +153,14 @@ not followed. The API key is not logged and is stripped from error text.
 | `oauth_store.py` | Updated by the hook. Not the running gateway. | **Required.** Reads the redirect host for an access token. Does not change approval. |
 | `mcp_server.py`, `master_gateway.py`, `master_worker.py` | Unchanged | Leave the existing copies. Do not overwrite them. |
 
-After the hook has fast-forwarded `/opt/nullink` to this commit, install the
-four required files and restart only the OAuth gateway:
+This TLS fix changes only `nullaxis_client.py`. After the hook updates
+`/opt/nullink`, copy that one file into `/opt/nullink-master` and restart
+`nullink-oauth-gateway`. The other three files below are required for the
+original tools; copy them only if they are not already the copies from the
+tools change.
+
+After the hook has fast-forwarded `/opt/nullink`, install the gateway files and
+restart only the OAuth gateway:
 
 ```sh
 sudo install -o root -g root -m 0644 \

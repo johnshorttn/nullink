@@ -8,10 +8,11 @@ get a fixed "not configured" error. Importing this module does not read the
 config and does not open a connection.
 
 TLS is configured on a context used only by this client. The system default is
-left alone. Without ``pin_sha256``, the certificate is verified against
-``host_header`` (SNI and hostname check) while TCP connects to the host in
-``base_url`` (the IP). With ``pin_sha256``, this client trusts only that leaf
-certificate and does not consult the system trust store.
+left alone. TCP connects to the host in ``base_url`` (the IP). SNI and the
+hostname check use ``host_header``. When ``ca_file`` is set, that PEM is the
+only trust anchor (``create_default_context(cafile=...)``); the system roots
+are not loaded. ``pin_sha256`` remains an optional extra check of the leaf.
+Without either, the system trust store is used.
 """
 
 from __future__ import annotations
@@ -57,6 +58,9 @@ KEY_MODE = "NullAxis API key file must be mode 0600 and owned by the service use
 KEY_UNUSABLE = "NullAxis API key file is missing or not readable"
 KEY_EMPTY = "NullAxis API key file is empty or not a single token"
 KEY_INLINE = "NullAxis config must not contain an API key; use key_file"
+CA_MODE = "NullAxis CA file must be mode 0600 and owned by the service user"
+CA_UNUSABLE = "NullAxis CA file is missing or not readable"
+CA_INVALID = "NullAxis CA file is not a PEM certificate"
 
 
 class NullAxisError(Exception):
@@ -79,6 +83,7 @@ class Config:
     timeout: float
     max_response_bytes: int
     pin_sha256: str | None = None
+    ca_file: str | None = None
 
     def __repr__(self) -> str:
         return "NullAxisConfig(redacted)"
@@ -101,14 +106,26 @@ def pin_matches(der: bytes, pin: str) -> bool:
         return False
 
 
-def make_ssl_context(pin: str | None) -> ssl.SSLContext:
-    """A context for this upstream only. Does not replace the process default."""
+def make_ssl_context(pin: str | None, ca_file: str | None = None) -> ssl.SSLContext:
+    """A context for this upstream only. Does not replace the process default.
+
+    ``ca_file`` is the only trust anchor when set: the system root store is not
+    loaded. Hostname checking stays on. ``pin`` alone skips CA verification and
+    checks the leaf digest after the handshake.
+    """
+    if ca_file:
+        return ssl.create_default_context(cafile=ca_file)
     if pin:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
     return ssl.create_default_context()
+
+
+def _with_class(message: str, exc: BaseException) -> NullAxisError:
+    """Attach the exception class only. The message text can contain secrets or paths."""
+    return NullAxisError(message + " (" + type(exc).__name__ + ")")
 
 
 def handshake(raw, context, server_hostname: str, pin: str | None):
@@ -138,7 +155,7 @@ class _NullAxisHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         raw = socket.create_connection((self.host, self.port), self.timeout)
         try:
-            self.sock = handshake(raw, self._context.wrap_socket, self._na.host_header, self._na.pin_sha256)
+            self.sock = handshake(raw, self._context, self._na.host_header, self._na.pin_sha256)
         except Exception:
             try:
                 raw.close()
@@ -162,8 +179,8 @@ def _read_limited(read, limit: int) -> bytes:
 
 
 def _private_file(path: Path, kind: str) -> os.stat_result:
-    mode_error = CONFIG_MODE if kind == "config" else KEY_MODE
-    unreadable = CONFIG_NOT_READABLE if kind == "config" else KEY_UNUSABLE
+    mode_error = {"config": CONFIG_MODE, "key": KEY_MODE, "ca": CA_MODE}[kind]
+    unreadable = {"config": CONFIG_NOT_READABLE, "key": KEY_UNUSABLE, "ca": CA_UNUSABLE}[kind]
     try:
         if path.is_symlink():
             raise ConfigError(mode_error)
@@ -178,14 +195,14 @@ def _private_file(path: Path, kind: str) -> os.stat_result:
 
 
 def _read_capped(path: Path, limit: int, kind: str) -> bytes:
-    unreadable = CONFIG_NOT_READABLE if kind == "config" else KEY_UNUSABLE
+    unreadable = {"config": CONFIG_NOT_READABLE, "key": KEY_UNUSABLE, "ca": CA_UNUSABLE}[kind]
     try:
         with path.open("rb") as handle:
             data = handle.read(limit + 1)
     except OSError:
         raise ConfigError(unreadable)
     if len(data) > limit:
-        raise ConfigError(CONFIG_INVALID if kind == "config" else KEY_EMPTY)
+        raise ConfigError({"config": CONFIG_INVALID, "key": KEY_EMPTY, "ca": CA_INVALID}[kind])
     return data
 
 
@@ -246,7 +263,8 @@ def load_config(path: str | None = None) -> Config | None:
         raise ConfigError(CONFIG_INVALID)
     if _FORBIDDEN_CONFIG_KEYS & set(data):
         raise ConfigError(KEY_INLINE)
-    allowed = {"base_url", "host_header", "user", "key_file", "pin_sha256", "timeout_seconds", "max_response_bytes"}
+    allowed = {"base_url", "host_header", "user", "key_file", "pin_sha256", "ca_file",
+               "timeout_seconds", "max_response_bytes"}
     if set(data) - allowed or "base_url" not in data or "host_header" not in data or "key_file" not in data:
         raise ConfigError(CONFIG_INVALID)
     host = data["host_header"]
@@ -270,6 +288,7 @@ def load_config(path: str | None = None) -> Config | None:
         if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", pin):
             raise ConfigError(CONFIG_INVALID)
         pin = pin.lower()
+    ca_file = _load_ca(data.get("ca_file"))
     return Config(
         base_url=data["base_url"].strip(),
         host_header=host,
@@ -281,7 +300,30 @@ def load_config(path: str | None = None) -> Config | None:
         timeout=float(timeout),
         max_response_bytes=limit,
         pin_sha256=pin,
+        ca_file=ca_file,
     )
+
+
+def _load_ca(value) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ConfigError(CONFIG_INVALID)
+    path = Path(value)
+    if not path.is_absolute():
+        raise ConfigError(CONFIG_INVALID)
+    try:
+        if not path.exists():
+            raise ConfigError(CA_UNUSABLE)
+    except ConfigError:
+        raise
+    except OSError:
+        raise ConfigError(CA_UNUSABLE)
+    _private_file(path, "ca")
+    raw = _read_capped(path, 65536, "ca")
+    if b"-----BEGIN" not in raw:
+        raise ConfigError(CA_INVALID)
+    return str(path)
 
 
 _INT = {"type": "integer", "minimum": 1, "maximum": 2_000_000_000}
@@ -713,7 +755,7 @@ class Client:
         return headers
 
     def ssl_context(self) -> ssl.SSLContext:
-        return make_ssl_context(self.config.pin_sha256)
+        return make_ssl_context(self.config.pin_sha256, self.config.ca_file)
 
     def _https(self, method: str, path: str, query: dict, body) -> tuple[int, object]:
         target = self.config.prefix + path
@@ -738,12 +780,12 @@ class Client:
                 raw = _read_limited(response.read, self.config.max_response_bytes)
             except NullAxisError:
                 raise
-            except socket.timeout:
-                raise NullAxisError("NullAxis request timed out") from None
-            except ssl.SSLError:
-                raise NullAxisError("NullAxis TLS verification failed for this upstream") from None
-            except OSError:
-                raise NullAxisError("NullAxis connection failed") from None
+            except socket.timeout as exc:
+                raise _with_class("NullAxis request timed out", exc) from None
+            except ssl.SSLError as exc:
+                raise _with_class("NullAxis TLS verification failed for this upstream", exc) from None
+            except OSError as exc:
+                raise _with_class("NullAxis connection failed", exc) from None
         finally:
             conn.close()
         if status in (301, 302, 303, 307, 308):
@@ -766,8 +808,8 @@ class Client:
             status, payload = transport(method, path, query or {}, body)
         except NullAxisError:
             raise
-        except Exception:
-            raise NullAxisError("NullAxis connection failed") from None
+        except Exception as exc:
+            raise _with_class("NullAxis connection failed", exc) from None
         if not isinstance(status, int):
             raise NullAxisError("NullAxis connection failed")
         if status in (301, 302, 303, 307, 308):
