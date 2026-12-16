@@ -4,10 +4,13 @@ from .errors import ConflictError, PermissionDenied, ValidationError
 from .identity import Actor
 from .util import clean_text
 
-ROLES = ("owner", "project_lead", "supervisor", "backup", "worker", "reviewer", "security")
+ROLES = ("owner", "project_lead", "supervisor", "co_lead", "backup", "worker", "reviewer", "security")
+# co_lead (2026-12-15, John 11:04 PM ET: "You two are the project leads currently"): a second project
+# lead slot with exactly the project_lead powers. Morc holds it for NBiS alongside Jinx.
+LEAD_ROLES = ("project_lead", "co_lead")
 SCOPES = ("project", "module", "worker")
 # roles only the administrator may hand out
-ADMIN_ONLY_ROLES = {"owner", "project_lead", "supervisor", "security"}
+ADMIN_ONLY_ROLES = {"owner", "project_lead", "co_lead", "supervisor", "security"}
 # roles a project lead may hand out inside their own project
 LEAD_BINDABLE = {"worker", "backup", "reviewer"}
 PRECEDENCE = ("worker", "module", "project")   # most specific wins
@@ -106,8 +109,8 @@ class Roles:
             raise PermissionDenied("only the administrator or a project lead can bind roles")
         if role in ADMIN_ONLY_ROLES:
             raise PermissionDenied(f"role {role} can only be bound by the administrator")
-        if not self.is_bound(actor.id, "project_lead", project):
-            raise PermissionDenied("only the project lead of this project can bind this role")
+        if not any(self.is_bound(actor.id, r, project) for r in LEAD_ROLES):
+            raise PermissionDenied("only a project lead of this project can bind this role")
         if role == "reviewer" and principal_id == actor.id:
             raise PermissionDenied("a lead cannot bind themselves as reviewer")
 

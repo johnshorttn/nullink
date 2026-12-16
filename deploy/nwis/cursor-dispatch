@@ -1,0 +1,9 @@
+#!/bin/sh
+# NWIS cursor dispatcher (master worker cursor_bin). NBiS jobs (cwd /opt/nbis) run as nullink-nbis
+# inside NWIS via sudo nwis-cursor-job. Fails closed: never runs Cursor unsandboxed.
+if [ "$(readlink /proc/self/cwd)" = "/opt/nbis" ]; then
+  sudo -n /usr/local/lib/nwis/nwis-cursor-job
+  exit $?
+fi
+echo "NWIS FAIL-CLOSED: cursor jobs run only in the NBiS workspace" >&2
+exit 97

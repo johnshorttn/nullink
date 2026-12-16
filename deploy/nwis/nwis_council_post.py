@@ -24,6 +24,11 @@ import uuid
 
 CONFIG = "/etc/nwis/council-post.json"
 AGENT = "codex-runner"
+# Per-runner Council identities (2026-12-15: Cursor worker posts as cursor-runner with its own token).
+RUNNERS = {
+    "codex-runner": "/etc/nullink/a2a/tokens/codex-runner.token",
+    "cursor-runner": "/etc/nullink/a2a/tokens/cursor-runner.token",
+}
 DEFAULTS = {
     "enabled": True,
     "url": "http://127.0.0.1:8775/a2a",
@@ -101,6 +106,37 @@ def extract_final_message(raw: bytes) -> tuple[str, str | None]:
     return last, failure
 
 
+def extract_cursor_message(raw: bytes) -> tuple[str, str | None]:
+    """Cursor --output-format stream-json: final text is the last assistant message, or the result event."""
+    last, failure = "", None
+    texts = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "assistant":
+            msg = ev.get("message") or {}
+            parts = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(parts, list):
+                t = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text")
+                if t.strip():
+                    texts.append(t)
+        elif ev.get("type") == "result":
+            if isinstance(ev.get("result"), str) and ev["result"].strip():
+                last = ev["result"]
+            if ev.get("is_error"):
+                failure = str(ev.get("result") or ev.get("subtype") or "error")
+    if not last and texts:
+        last = texts[-1]
+    return last, failure
+
+
 def sanitize(text: str, secrets: tuple[str, ...] = ()) -> str:
     for s in secrets:
         if s and len(s) >= 8:
@@ -132,15 +168,15 @@ def status_word(rc: int | None, killed_by_dispatcher: bool) -> str:
 
 
 def build_post(job_id: str, rc: int | None, killed: bool, seconds: float, raw: bytes, max_chars: int,
-               secrets: tuple[str, ...] = ()) -> str:
-    final, failure = extract_final_message(raw)
+               secrets: tuple[str, ...] = (), runner: str = AGENT) -> str:
+    final, failure = extract_cursor_message(raw) if runner == "cursor-runner" else extract_final_message(raw)
     mins, secs = divmod(int(max(0, seconds)), 60)
     dur = ("%dm%02ds" % (mins, secs)) if mins else "%ds" % secs
     head = "NBiS job %s %s (exit %s, %s)." % (job_id[:8], status_word(rc, killed), "?" if rc is None else rc, dur)
     if final.strip():
         body = "Runner result:\n" + sanitize(final, secrets)
     elif failure:
-        body = "No final runner message. Codex reported: " + sanitize(failure, secrets)
+        body = "No final runner message. The runner reported: " + sanitize(failure, secrets)
     else:
         body = "No final runner message was produced."
     text = head + " " + body if not final.strip() else head + "\n" + body
@@ -203,7 +239,7 @@ def receipt_message_id(resp) -> str | None:
 
 
 def relay(job_id: str, project: str, rc: int | None, killed: bool, seconds: float, capture_path: str,
-          config_path: str = CONFIG) -> str:
+          config_path: str = CONFIG, runner: str = AGENT) -> str:
     """Post the job result. Returns a short status string for the journal (never contains the token)."""
     cfg = load_config(config_path)
     if not cfg.get("enabled"):
@@ -217,8 +253,11 @@ def relay(job_id: str, project: str, rc: int | None, killed: bool, seconds: floa
         raw = b""
     token = None
     try:
-        token = read_token(cfg["token_file"])
-        text = build_post(job_id, rc, killed, seconds, raw, cfg["max_chars"], (token,))
+        if runner not in RUNNERS:
+            return "skipped: unknown runner"
+        token_file = cfg["token_file"] if runner == AGENT else RUNNERS[runner]
+        token = read_token(token_file)
+        text = build_post(job_id, rc, killed, seconds, raw, cfg["max_chars"], (token,), runner)
         mid = post_a2a(cfg["url"], token, text, float(cfg.get("timeout_s", 10)))
         return "posted Council message %s (%d chars)" % (mid or "?", len(text))
     except urllib.error.HTTPError as e:

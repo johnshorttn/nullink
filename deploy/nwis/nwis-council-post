@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # Council relay helper, called by nwis-codex-job after an NBiS job ends (dispatcher side, root).
-# usage: nwis-council-post --job <id> --project nbis --rc <n> --killed <0|1> --seconds <s> --capture <file>
+# usage: nwis-council-post --job <id> --project nbis --rc <n> --killed <0|1> --seconds <s> --capture <file> [--runner codex-runner|cursor-runner]
 # Always exits 0: Council posting must never change a job's outcome. Logs one journal line (no token).
 import importlib.util, os, sys, syslog
 
@@ -18,7 +18,7 @@ def main():
         killed = arg("--killed", "0") == "1"; secs = float(arg("--seconds", "0") or 0)
         spec = importlib.util.spec_from_file_location("nwis_council_post", "/usr/local/lib/nwis/nwis_council_post.py")
         mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-        res = mod.relay(job, project, rc, killed, secs, arg("--capture", "/nonexistent"))
+        res = mod.relay(job, project, rc, killed, secs, arg("--capture", "/nonexistent"), runner=arg("--runner", "codex-runner"))
     except Exception as e:
         res = "failed: %s" % type(e).__name__
     syslog.syslog(syslog.LOG_NOTICE, "job %s project %s: %s" % (job, project, res))

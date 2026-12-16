@@ -142,7 +142,7 @@ class BotAgent:
     def run_master_job(self, job, lease):
         mid = job.get("master_job_id")
         if not mid or not self.master:
-            self.c.send("job.complete", dict(lease, completion_key=f"codex-{job['id']}-{lease['epoch']}", status="failed",
+            self.c.send("job.complete", dict(lease, completion_key=f"{self.id}-{job['id']}-{lease['epoch']}", status="failed",
                                              result_hash=hashlib.sha256(b"no-master-link").hexdigest(),
                                              summary="no master job linked", retryable=False))
             return
@@ -156,7 +156,7 @@ class BotAgent:
                 break
             now = time.time()
             if now - last_hb >= self.heartbeat_s:
-                act = "codex running in the NBiS sandbox" if st == "running" else f"waiting for the worker ({st})"
+                act = f"{self.id} running in the NBiS sandbox" if st == "running" else f"waiting for the worker ({st})"
                 try:
                     hb = self.c.send("job.heartbeat", dict(lease, activity=act))
                 except OSError as e:          # service restarting: keep the job, try again next beat
@@ -178,12 +178,12 @@ class BotAgent:
         rh = hashlib.sha256(out.encode("utf-8", "replace")).hexdigest()
         if st != "succeeded" and LIMIT_RE.search(out[-4000:]):
             res = self.c.send("job.limit", dict(lease, note_hash=rh))
-            log(self.id, f"job {job['id']}: Codex hit a usage/plan limit -> handed off: {res}")
+            log(self.id, f"job {job['id']}: the worker hit a usage/plan limit -> handed off: {res}")
             return
         status = "ok" if st == "succeeded" else "failed"
-        res = self.c.send("job.complete", dict(lease, completion_key=f"codex-{job['id']}-{lease['epoch']}", status=status,
+        res = self.c.send("job.complete", dict(lease, completion_key=f"{self.id}-{job['id']}-{lease['epoch']}", status=status,
                                                result_hash=rh, artifact_ref=f"master:{mid}",
-                                               summary=f"codex {st} exit {row.get('exit_code')}", retryable=False))
+                                               summary=f"{self.id} {st} exit {row.get('exit_code')}", retryable=False))
         log(self.id, f"job {job['id']}: master {st} -> queue {res.get('state')}")
 
     # -------------------------------------------------- review

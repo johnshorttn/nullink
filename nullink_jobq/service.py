@@ -36,7 +36,8 @@ from .events import Router
 from .identity import Authenticator, Keyring, Principals
 from .progress import snapshot
 from .queue import Config, Queue, TERMINAL
-from .roles import Roles
+from .roles import Roles, LEAD_ROLES
+from .errors import AuthError, ConflictError, OrchError, PermissionDenied, ValidationError
 from .store import Store
 from .wake import AdapterRegistry, WakeService
 
@@ -211,7 +212,8 @@ class Service:
         with self.core:
             res = self.queue.intake_master(str(req.get("master_job_id") or ""), str(req.get("project") or ""),
                                            str(req.get("title") or ""), str(req.get("prompt_hash") or ""), mode,
-                                           str(req.get("test_kind") or ""), str(req.get("via") or "master"))
+                                           str(req.get("test_kind") or ""), str(req.get("via") or "master"),
+                                           str(req.get("submitted_by") or ""), str(req.get("runner") or ""))
             self.after_change()
         return {"ok": True, "result": res}
 
@@ -290,6 +292,143 @@ class Service:
 
 
 class Handler(socketserver.StreamRequestHandler):
+
+    # ------------------------------------------------------------------ lead job submission (2026-12-15)
+    # John 11:00 PM ET "I do want you to be able to post to codex"; 11:03 PM ET Cursor works the same way;
+    # 11:04 PM ET "You two are the project leads currently." Only project leads (project_lead / co_lead)
+    # may submit. The request carries a signed job.submit envelope whose payload holds the sha256 of the
+    # prompt, plus the prompt itself; the queue verifies the signature, checks the lead role, then asks the
+    # master worker (the only process that can create master jobs) to create the job. The master worker
+    # relays the intake back with submitted_by, and intake_master re-checks the lead role.
+    SUBMIT_WORKERS = ("codex", "cursor")
+
+    def _submit_cfg(self):
+        path = self.cfg.get("submit_config", "/etc/nullink-jobq/submit.json")
+        try:
+            with open(path) as f:
+                c = json.load(f)
+        except (OSError, ValueError):
+            c = {}
+        return {"enabled": bool(c.get("enabled", False)),
+                "master_socket": c.get("master_socket", "/run/nullink-master/worker.sock"),
+                "workers": {w: bool((c.get("workers") or {}).get(w, w == "codex")) for w in self.SUBMIT_WORKERS}}
+
+    def _master_call(self, name, args, timeout=20.0):
+        import socket as _s
+        s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(self._submit_cfg()["master_socket"])
+            s.sendall((json.dumps({"name": name, "arguments": args}) + "\n").encode())
+            line = s.makefile("rb").readline(4 * 1024 * 1024)
+        finally:
+            s.close()
+        resp = json.loads(line or b"{}")
+        if "error" in resp:
+            raise ValidationError(str(resp["error"])[:200], "master_refused")
+        return resp.get("result")
+
+    def _verify_lead_request(self, env, want_type):
+        """Authenticate a signed envelope of type want_type, dedupe it, and require a project lead."""
+        from .errors import AuthError
+        from .identity import validate_payload
+        from .util import canon, sha
+        actor = self.auth.authenticate(env)
+        if env.get("type") != want_type:
+            raise ValidationError(f"expected a signed {want_type}", "bad_type")
+        payload = validate_payload(want_type, env["payload"])
+        body_hash = sha(canon({"type": want_type, "payload": env["payload"]}))
+        with self.store.tx() as c:
+            prior = c.execute("SELECT * FROM events WHERE sender=? AND event_id=?", (actor.id, env["event_id"])).fetchone()
+            if prior is not None:
+                if prior["body_hash"] != body_hash:
+                    raise AuthError("event_id reused with a different body", "event_id_reuse")
+                return actor, payload, json.loads(prior["response"] or "{}")
+            if c.execute("SELECT 1 FROM events WHERE sender=? AND nonce=?", (actor.id, env["nonce"])).fetchone():
+                raise AuthError("nonce already used", "replay")
+        project = payload.get("project", "nbis")
+        if not self.queue._has(actor, project, LEAD_ROLES):
+            with self.store.tx() as c:
+                self.store.audit.add(actor.id, "job.submit_denied", target=project, result="not_lead",
+                                     reason=f"{actor.id} is not a project lead of {project}",
+                                     actor_kind=actor.kind, identity_source=actor.identity_source)
+            raise PermissionDenied(f"{actor.id} is not a project lead of {project}; only project leads may submit jobs", "not_lead")
+        return actor, payload, None
+
+    def _record_event(self, actor, env, resp, status="accepted"):
+        from .util import canon, sha
+        with self.store.tx() as c:
+            c.execute("INSERT OR IGNORE INTO events(sender,event_id,type,body_hash,nonce,ts,received_at,status,response) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)",
+                      (actor.id, env["event_id"], env["type"], sha(canon({"type": env["type"], "payload": env["payload"]})),
+                       env["nonce"], float(env["ts"]), self.store.now(), status, json.dumps(resp)))
+
+    def lead_submit(self, req):
+        import hashlib
+        env = req.get("envelope")
+        actor, p, dup = self._verify_lead_request(env, "job.submit")
+        if dup is not None:
+            dup["duplicate"] = True
+            return dup
+        cfg = self._submit_cfg()
+        if not cfg["enabled"]:
+            raise PermissionDenied("lead job submission is disabled", "submit_disabled")
+        worker = p["worker"]
+        if worker not in self.SUBMIT_WORKERS:
+            raise ValidationError("worker must be codex or cursor")
+        prompt = req.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 24000:
+            raise ValidationError("prompt must contain 1-24000 characters")
+        if hashlib.sha256(prompt.encode()).hexdigest() != p["prompt_hash"]:
+            raise ValidationError("prompt does not match the signed prompt_hash", "prompt_mismatch")
+        if p["project"] not in self.qcfg.intake_projects:
+            raise PermissionDenied(f"project {p['project']} is not fronted by the queue")
+        if not cfg["workers"].get(worker):
+            with self.store.tx() as c:
+                self.store.audit.add(actor.id, "job.submit_refused", target=p["project"], result="worker_disabled",
+                                     detail={"worker": worker}, actor_kind=actor.kind, identity_source=actor.identity_source)
+            raise PermissionDenied(f"the {worker} worker is wired but disabled", "worker_disabled")
+        mode = read_mode(self.cfg.get("mode_file", "/etc/nullink-jobq/nbis-mode"))
+        if mode != "queue":
+            raise ConflictError(f"NBiS queue mode is {mode}; lead submission needs queue mode", "mode")
+        key = f"lead-{actor.id}-{p['request_key']}"
+        row = self._master_call("jobq_lead_submit", {"project": p["project"], "prompt": prompt, "request_key": key,
+                                                     "submitted_by": actor.id, "runner": worker})
+        jid = row.get("id")
+        q = self.store.one("SELECT state, requested_by, module, assigned_worker FROM jobs WHERE id=?", (jid,)) if jid else None
+        with self.store.tx() as c:
+            self.store.audit.add(actor.id, "job.submit", target=jid or "", job_id=jid,
+                                 detail={"worker": worker, "master_state": row.get("state"), "queued": bool(q)},
+                                 actor_kind=actor.kind, identity_source=actor.identity_source)
+        resp = {"ok": True, "duplicate": False, "result": {
+            "job_id": jid, "worker": worker, "submitted_by": actor.id, "master_state": row.get("state"),
+            "queue_state": q["state"] if q else None, "requested_by": q["requested_by"] if q else None}}
+        self._record_event(actor, env, resp)
+        self.after_change()
+        return resp
+
+    def lead_status(self, req):
+        env = req.get("envelope")
+        actor, p, _ = self._verify_lead_request(env, "job.status")
+        jid = p["job_id"]
+        job = self.store.one("SELECT * FROM jobs WHERE id=?", (jid,))
+        out = {"job_id": jid, "queue": None, "master": None}
+        if job is not None:
+            keys = ("id", "project", "module", "title", "state", "block_reason", "revision", "requested_by",
+                    "assigned_worker", "last_worker", "result_status", "result_hash", "last_activity",
+                    "created_at", "started_at", "finished_at", "master_job_id")
+            out["queue"] = {k: job[k] for k in keys}
+        mid = (job["master_job_id"] if job is not None else None) or jid
+        try:
+            row = self._master_call("agent_task_status", {"job_id": mid})
+            out["master"] = {k: row.get(k) for k in ("id", "project", "state", "exit_code", "created", "updated",
+                                                    "runner", "submitted_by")}
+            if row.get("state") in ("succeeded", "failed", "cancelled", "timed_out", "interrupted"):
+                out["master"]["output_tail"] = (row.get("output") or "")[-6000:]
+        except ValidationError:
+            pass
+        return {"ok": True, "result": out}
+
     def handle(self):
         svc: Service = self.server.svc
         uid = peer_uid(self.request)
@@ -319,6 +458,18 @@ class Handler(socketserver.StreamRequestHandler):
                 finally:
                     svc.subs.remove(who, self.request)
                 return
+            if op in ("submit", "job_status"):
+                try:
+                    with svc.core:
+                        return self._reply(svc.lead_submit(req) if op == "submit" else svc.lead_status(req))
+                except AuthError as e:
+                    with svc.core:
+                        svc.router._audit_auth_failure(req.get("envelope"), e)
+                    return self._reply({"ok": False, "error": e.code, "message": str(e)})
+                except OrchError as e:
+                    return self._reply({"ok": False, "error": e.code, "message": str(e)})
+                except OSError as e:
+                    return self._reply({"ok": False, "error": "master_unreachable", "message": type(e).__name__})
             if op in ("intake", "master_event"):
                 if uid not in svc.intake_uids:
                     return self._reply({"ok": False, "error": "forbidden"})

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .errors import (ConflictError, InvalidTransition, LeaseError, PermissionDenied, ValidationError)
 from .identity import Actor, SYSTEM
+from .roles import LEAD_ROLES
 from .util import canon, clean_text, sha
 
 TERMINAL = {"succeeded", "failed", "cancelled", "stopped"}
@@ -55,6 +56,7 @@ class Config:
 
 
 INTAKE = Actor("system:master-intake", "system", "peercred")
+CURSOR_MODULE = "cursor"   # jobs for the Cursor worker: module scope where cursor holds the worker role
 APPROVAL_CHANNELS = ("nullink_ui", "morc_chat")
 
 
@@ -220,7 +222,7 @@ class Queue:
         if len(prompt_hash) != 64:
             raise ValidationError("prompt_hash must be a sha256 hex digest (prompts are not stored here)")
         with self.s.tx() as c:
-            self._require(actor, project, ("project_lead",), "enqueue")
+            self._require(actor, project, LEAD_ROLES, "enqueue")
             spec_hash = sha(canon({"p": project, "m": module or "", "t": title, "h": prompt_hash}))
             existing = self._job(c, job_id, must=False)
             if existing is not None:
@@ -254,7 +256,7 @@ class Queue:
     def add_dep(self, actor, job_id, depends_on, expected_revision):
         with self.s.tx() as c:
             job = self._job(c, job_id)
-            self._require(actor, job, ("project_lead",), "add dependency")
+            self._require(actor, job, LEAD_ROLES, "add dependency")
             self._check_rev(job, expected_revision)
             if job["state"] not in PRE_START:
                 raise InvalidTransition("dependencies can only change before the job starts")
@@ -283,7 +285,7 @@ class Queue:
     def update(self, actor, job_id, expected_revision, title=None, prompt_hash=None, priority=None, assigned_worker=None):
         with self.s.tx() as c:
             job = self._job(c, job_id)
-            self._require(actor, job, ("project_lead",), "update job")
+            self._require(actor, job, LEAD_ROLES, "update job")
             self._check_rev(job, expected_revision)
             if job["state"] not in PRE_START:
                 raise InvalidTransition("a started job cannot be edited; hand it off or cancel it")
@@ -357,7 +359,8 @@ class Queue:
             return {"revision": job["revision"], "state": job["state"], "channel": channel, "approver": approver}
 
     # ------------------------------------------------------------------ master-worker intake (NBiS)
-    def intake_master(self, master_job_id, project, title, prompt_hash, mode, test_kind="", requested_via=""):
+    def intake_master(self, master_job_id, project, title, prompt_hash, mode, test_kind="", requested_via="",
+                      submitted_by="", runner=""):
         """A job submitted to the master worker for a fronted project. Called only from the service's
         peer-credential-checked intake path (the master worker's own uid). mode: queue | shadow.
         In shadow mode the job is recorded but never dispatched (the old direct path runs it)."""
@@ -383,17 +386,31 @@ class Queue:
             approval = 1 if (test_kind == "e2e" or self.cfg.intake_requires_approval) else 0
             if mode == "shadow":
                 review = approval = 0
+            requested_by, module, assigned = INTAKE.id, "", None
+            if submitted_by:
+                # lead submission through the queue's own submit path (master worker relays it, peer-checked)
+                sub = self.principals.get(submitted_by)
+                if sub is None or sub["status"] != "active":
+                    raise PermissionDenied("submitter is not an active principal")
+                if not self._has(Actor(sub["id"], sub["kind"], "signed_event"), project, LEAD_ROLES):
+                    raise PermissionDenied(f"{submitted_by} is not a project lead of {project}", "not_lead")
+                requested_by = submitted_by
+            if runner == "cursor":
+                module, assigned = CURSOR_MODULE, "cursor"
+            elif runner not in ("", "codex"):
+                raise ValidationError("runner must be codex or cursor")
             c.execute(
                 "INSERT INTO jobs(id,project,module,title,prompt_hash,spec_ref,spec_hash,state,requires_approval,requires_review,"
-                "requested_by,max_attempts,created_at,updated_at,master_job_id,dispatch_mode,test_kind,lock_key) "
-                "VALUES(?,?,?,?,?,?,?, 'pending',?,?,?,?,?,?,?,?,?,?)",
-                (master_job_id, project, "", title, prompt_hash, "master:" + master_job_id, spec_hash, approval, review,
-                 INTAKE.id, self.cfg.max_attempts, now, now, master_job_id, mode, test_kind, "workspace:" + project))
+                "requested_by,assigned_worker,max_attempts,created_at,updated_at,master_job_id,dispatch_mode,test_kind,lock_key) "
+                "VALUES(?,?,?,?,?,?,?, 'pending',?,?,?,?,?,?,?,?,?,?,?)",
+                (master_job_id, project, module, title, prompt_hash, "master:" + master_job_id, spec_hash, approval, review,
+                 requested_by, assigned, self.cfg.max_attempts, now, now, master_job_id, mode, test_kind, "workspace:" + project))
             job = self._reeval_x(c, master_job_id)
             if mode == "shadow":
                 job = self._set(c, job, block_reason="shadow_mode")
             self._log(INTAKE, "job.intake", job, detail={"mode": mode, "via": requested_via or "", "approval": bool(approval),
-                                                          "review": bool(review), "test": test_kind, "state": job["state"]})
+                                                          "review": bool(review), "test": test_kind, "state": job["state"],
+                                                          "submitted_by": submitted_by or "", "runner": runner or "codex"})
             return {"job_id": master_job_id, "state": job["state"], "created": True, "mode": mode}
 
     def master_event(self, master_job_id, event, master_state=""):
@@ -420,7 +437,7 @@ class Queue:
         job = self.s.one("SELECT * FROM jobs WHERE id=?", (job_id,))
         if job is None:
             raise ValidationError(f"unknown job {job_id}", "unknown_job")
-        roles = ("project_lead", "supervisor", "worker", "backup", "reviewer", "security")
+        roles = LEAD_ROLES + ("supervisor", "worker", "backup", "reviewer", "security")
         if actor.kind != "admin" and not any(self.roles.is_bound(actor.id, r, job["project"], job["module"], job["last_worker"]) for r in roles):
             raise PermissionDenied("no role in this project")
         lease = self.s.one("SELECT holder, epoch, status, acked_at FROM leases WHERE job_id=? AND status='active'", (job_id,))
@@ -674,7 +691,7 @@ class Queue:
             job = self._job(c, job_id)
             lease = self._active_lease(c, job_id)
             is_holder = lease is not None and lease["holder"] == actor.id
-            if not (is_holder or self._has(actor, job["project"], ("project_lead", "supervisor"))):
+            if not (is_holder or self._has(actor, job["project"], (LEAD_ROLES + ("supervisor",)))):
                 raise PermissionDenied("only the holder, lead, supervisor or administrator can hand off")
             self._check_rev(job, expected_revision)
             if job["state"] in TERMINAL or job["state"] in ("awaiting_approval", "awaiting_review", "quarantined"):
@@ -742,7 +759,7 @@ class Queue:
     def pause_job(self, actor, job_id, expected_revision, reason=""):
         with self.s.tx() as c:
             job = self._job(c, job_id)
-            self._require(actor, job, ("project_lead", "supervisor"), "pause job")
+            self._require(actor, job, (LEAD_ROLES + ("supervisor",)), "pause job")
             self._check_rev(job, expected_revision)
             if job["state"] in TERMINAL or job["state"] in ("paused", "quarantined"):
                 raise InvalidTransition(f"cannot pause a job in state {job['state']}")
@@ -752,7 +769,7 @@ class Queue:
     def resume_job(self, actor, job_id, expected_revision):
         with self.s.tx() as c:
             job = self._job(c, job_id)
-            self._require(actor, job, ("project_lead", "supervisor"), "resume job")
+            self._require(actor, job, (LEAD_ROLES + ("supervisor",)), "resume job")
             self._check_rev(job, expected_revision)
             if job["state"] != "paused":
                 raise InvalidTransition("job is not paused")
@@ -764,7 +781,7 @@ class Queue:
     def cancel(self, actor, job_id, expected_revision, reason=""):
         with self.s.tx() as c:
             job = self._job(c, job_id)
-            self._require(actor, job, ("project_lead", "supervisor"), "cancel job")
+            self._require(actor, job, (LEAD_ROLES + ("supervisor",)), "cancel job")
             self._check_rev(job, expected_revision)
             if job["state"] in TERMINAL:
                 raise InvalidTransition("job already finished")
@@ -799,7 +816,7 @@ class Queue:
         """Bounded revival of failed / cancelled / stopped / blocked work. Non-admins get max_requeues."""
         with self.s.tx() as c:
             job = self._job(c, job_id)
-            self._require(actor, job, ("project_lead", "supervisor"), "requeue job")
+            self._require(actor, job, (LEAD_ROLES + ("supervisor",)), "requeue job")
             self._check_rev(job, expected_revision)
             if job["state"] not in ("failed", "cancelled", "stopped", "blocked"):
                 raise InvalidTransition(f"cannot requeue a job in state {job['state']}")
@@ -837,7 +854,7 @@ class Queue:
                 if actor.kind != "admin":
                     raise PermissionDenied("only the administrator can pause or resume globally")
             else:
-                self._require(actor, value, ("project_lead", "supervisor"), action)
+                self._require(actor, value, (LEAD_ROLES + ("supervisor",)), action)
             if new_state == state:
                 raise InvalidTransition(f"already {state}")
             c.execute("INSERT INTO controls(scope_kind,scope_value,state,version,updated_by,updated_at) VALUES(?,?,?,?,?,?) "
@@ -967,7 +984,7 @@ class Queue:
         """Wake-only notices to lead, supervisor and administrators. Authority is not transferred."""
         now = self.s.now()
         targets = []
-        for role in ("project_lead", "supervisor"):
+        for role in (LEAD_ROLES + ("supervisor",)):
             b = self.roles.resolve(role, job["project"], job["module"])
             if b:
                 targets.append(b["principal_id"])
@@ -1001,7 +1018,7 @@ class Queue:
             item = None
             if j["state"] == "blocked":
                 item = {"kind": "blocked", "reason": j["block_reason"]}
-                who = self._attention_targets(j, ("project_lead", "supervisor"))
+                who = self._attention_targets(j, (LEAD_ROLES + ("supervisor",)))
             elif j["state"] == "awaiting_approval":
                 item = {"kind": "needs_approval"}
                 who = self._admins()
@@ -1011,13 +1028,13 @@ class Queue:
             elif j["state"] == "awaiting_review":
                 item = {"kind": "needs_review"}
                 b = self.roles.resolve("reviewer", j["project"], j["module"], j["last_worker"])
-                who = [b["principal_id"]] if b else self._attention_targets(j, ("project_lead",))
+                who = [b["principal_id"]] if b else self._attention_targets(j, (LEAD_ROLES + ("supervisor",)))
             elif j["state"] == "ready" and j["block_reason"] == "no_available_worker":
                 item = {"kind": "no_available_worker"}
-                who = self._attention_targets(j, ("project_lead", "supervisor"))
+                who = self._attention_targets(j, (LEAD_ROLES + ("supervisor",)))
             elif j["state"] == "running" and j["last_heartbeat"] and now - j["last_heartbeat"] > self.cfg.stale_after:
                 item = {"kind": "stale_heartbeat", "seconds": int(now - j["last_heartbeat"])}
-                who = self._attention_targets(j, ("project_lead", "supervisor"))
+                who = self._attention_targets(j, (LEAD_ROLES + ("supervisor",)))
             if item:
                 for w in who:
                     out[w].append({**item, "job_id": j["id"], "project": j["project"]})
