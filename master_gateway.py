@@ -58,6 +58,8 @@ def call_worker(name, arguments):
 
 
 class MasterHandler(transport.MCPHandler):
+    static_finance_callers = False  # admin token only; finance tools reach only the OAuth chatgpt.com client
+
     def _authorized(self):
         auth = self.headers.get('Authorization', '')
         return auth.startswith('Bearer ') and hmac.compare_digest(auth[7:].strip(), self.server.admin_token)
