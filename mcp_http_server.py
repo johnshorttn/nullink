@@ -8,6 +8,7 @@ Environment:
     NULLINK_MCP_MAX_BODY   Maximum request bytes (default: 1048576)
     NULLINK_TOKEN          Scoped nlk_ token (also used by mcp_server.py)
     NULLINK_TOKEN_FILE     Token file fallback used by mcp_server.py
+    FINANCE_*              Finance tools for Jinx/Morc only; see finance_client.py
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import finance_client
 import mcp_server as adapter
 import nullaxis_client
 
@@ -44,8 +46,25 @@ def caller_sessions() -> tuple[str, ...]:
     return tuple(getattr(_caller, "sessions", ()) or ())
 
 
+def bind_finance(principal, finance_only: bool = False) -> None:
+    """Bind the finance principal (jinx or morc) for this thread; finance_only hides every other tool."""
+    _caller.finance = principal if principal in finance_client.ALLOWED_PRINCIPALS else None
+    _caller.finance_only = bool(finance_only and _caller.finance)
+
+
+def caller_finance() -> str | None:
+    return getattr(_caller, "finance", None)
+
+
+def caller_finance_only() -> bool:
+    return bool(getattr(_caller, "finance_only", False))
+
+
 def visible_tools() -> list:
-    tools = list(adapter.TOOLS)
+    finance = finance_client.tool_specs(caller_finance())
+    if caller_finance_only():
+        return finance
+    tools = list(adapter.TOOLS) + finance
     if not nullaxis_client.session_allowed(caller_sessions()):
         return tools
     extra = nullaxis_client.tools_if_configured()
@@ -58,6 +77,12 @@ def visible_tools() -> list:
 
 
 def call_tool(name: str, arguments: dict):
+    if finance_client.is_finance_tool(name):
+        if not caller_finance():
+            raise ValueError(f"Unknown tool: {name}")
+        return finance_client.call_tool(name, arguments, caller_finance())
+    if caller_finance_only():
+        raise ValueError(f"Unknown tool: {name}")
     if nullaxis_client.is_nullaxis_tool(name):
         if not nullaxis_client.session_allowed(caller_sessions()):
             raise ValueError(f"Unknown tool: {name}")
@@ -137,6 +162,23 @@ class MCPHandler(BaseHTTPRequestHandler):
         """
         return []
 
+    # Only the static bearer gateway accepts separate finance caller tokens (finance tools only).
+    static_finance_callers = True
+
+    def _bearer(self) -> str:
+        supplied = self.headers.get("Authorization", "")
+        return supplied[7:].strip() if supplied.startswith("Bearer ") else ""
+
+    def finance_principal(self) -> tuple[str | None, bool]:
+        """(principal, finance_only). jinx = the OAuth chatgpt.com client; morc = a listed finance caller bearer."""
+        if tuple(self.tool_sessions() or ()) == ("chatgpt",):
+            return "jinx", False
+        if self.static_finance_callers:
+            name = finance_client.caller_for_bearer(self._bearer())
+            if name:
+                return name, True
+        return None, False
+
     def _send_empty(self, status: HTTPStatus, **headers: str) -> None:
         self.send_response(status)
         for name, value in headers.items():
@@ -147,7 +189,9 @@ class MCPHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         expected = adapter.TOKEN
         supplied = self.headers.get("Authorization", "")
-        return bool(expected and supplied.startswith("Bearer ") and hmac.compare_digest(supplied[7:].strip(), expected))
+        if bool(expected and supplied.startswith("Bearer ") and hmac.compare_digest(supplied[7:].strip(), expected)):
+            return True
+        return bool(self.static_finance_callers and finance_client.caller_for_bearer(self._bearer()))
 
     def _send_json(self, status: HTTPStatus, value: Any) -> None:
         data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -216,10 +260,12 @@ class MCPHandler(BaseHTTPRequestHandler):
             return
 
         bind_sessions(self.tool_sessions())
+        bind_finance(*self.finance_principal())
         try:
             response = handle_payload(payload)
         finally:
             bind_sessions(())
+            bind_finance(None)
         if response is None:
             self._send_empty(HTTPStatus.ACCEPTED)
             return
