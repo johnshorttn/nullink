@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>nullwin1 VNC</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e141b;
+      --bg2: #121821;
+      --bg3: #1a2330;
+      --text: #e6edf3;
+      --muted: #8b98a5;
+      --line: #2a3442;
+      --accent: #6ea8fe;
+      --danger: #f07178;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text);
+      font: 15px/1.4 ui-sans-serif, system-ui, sans-serif; }
+    #vnc-root { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+    .vnc-toolbar {
+      display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+      overflow-x: scroll; overflow-y: hidden;
+      -webkit-overflow-scrolling: auto;
+      scrollbar-width: auto; scrollbar-color: #8b98a5 #121821;
+      padding: 8px 8px 16px;
+      padding-left: max(8px, env(safe-area-inset-left));
+      padding-right: max(8px, env(safe-area-inset-right));
+      background: var(--bg2); border-bottom: 1px solid var(--line); flex: 0 0 auto;
+    }
+    .vnc-toolbar::-webkit-scrollbar { height: 14px; display: block; }
+    .vnc-toolbar::-webkit-scrollbar-track { background: #121821; }
+    .vnc-toolbar::-webkit-scrollbar-thumb { background: #8b98a5; border-radius: 7px; min-width: 48px; border: 2px solid #121821; }
+    .vnc-toolbar button, .vnc-extra button {
+      flex: 0 0 auto; min-height: 44px; padding: 8px 12px; border-radius: 10px;
+      border: 1px solid var(--line); background: var(--bg3); color: var(--text);
+      font: inherit; cursor: pointer; white-space: nowrap;
+    }
+    .vnc-toolbar button[aria-pressed="true"], .vnc-extra button[aria-pressed="true"] {
+      border-color: var(--accent); color: var(--accent);
+    }
+    .vnc-toolbar button:disabled { opacity: .45; cursor: not-allowed; }
+    .vnc-status { flex: 0 0 auto; color: var(--muted); font-size: .82rem; padding: 0 4px; }
+    .vnc-extra {
+      display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: scroll;
+      scrollbar-width: auto; scrollbar-color: #8b98a5 #121821;
+      padding: 6px 8px; background: var(--bg2); border-bottom: 1px solid var(--line);
+    }
+    .vnc-extra.hidden { display: none; }
+    .vnc-extra::-webkit-scrollbar { height: 14px; display: block; }
+    .vnc-extra::-webkit-scrollbar-thumb { background: #8b98a5; border-radius: 7px; min-width: 48px; }
+    .vnc-extra::-webkit-scrollbar-track { background: #121821; }
+    #vnc-screen { flex: 1 1 auto; min-height: 0; background: #111; position: relative; }
+    #vnc-screen > div {
+      scrollbar-width: auto !important;
+      scrollbar-color: #8b98a5 #121821 !important;
+    }
+    #vnc-screen > div::-webkit-scrollbar { height: 14px; width: 14px; display: block; }
+    #vnc-screen > div::-webkit-scrollbar-thumb { background: #8b98a5; border-radius: 7px; min-width: 48px; }
+    #vnc-screen > div::-webkit-scrollbar-track { background: #121821; }
+    .vnc-kb-wrap {
+      display: flex; gap: 6px; padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+      background: var(--bg2); border-top: 1px solid var(--line);
+    }
+    .vnc-kb-wrap.hidden { display: none; }
+    #vnc-kb {
+      flex: 1; min-height: 44px; border-radius: 10px; border: 1px solid var(--line);
+      background: var(--bg); color: transparent; caret-color: var(--accent);
+      font: inherit; padding: 8px 10px;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="vnc-root">
+    <div class="vnc-toolbar hscroll" role="toolbar" aria-label="nullwin1 VNC">
+      <button type="button" id="vnc-fit" aria-pressed="true" title="Fit the desktop to the screen">Fit</button>
+      <button type="button" id="vnc-keyboard" aria-pressed="false" title="Show the phone keyboard">Keyboard</button>
+      <button type="button" id="vnc-cad" title="Send Ctrl+Alt+Del" disabled>Ctrl+Alt+Del</button>
+      <button type="button" id="vnc-conn" title="Disconnect or connect again">Disconnect</button>
+      <button type="button" id="vnc-full" title="Full screen">Full screen</button>
+      <button type="button" id="vnc-settings" title="Auto-login settings">Auto-login settings</button>
+      <span id="vnc-status" class="vnc-status" role="status">Connecting…</span>
+    </div>
+    <div id="vnc-extra" class="vnc-extra hidden" role="toolbar" aria-label="Extra keys"></div>
+    <div id="vnc-screen"></div>
+    <div id="vnc-kb-wrap" class="vnc-kb-wrap hidden">
+      <input id="vnc-kb" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+             enterkeyhint="done" aria-label="Type to the Windows desktop" />
+    </div>
+  </div>
+  <script src="/nullwin1-settings.js?v=vnc1"></script>
+  <script type="module" src="/vnc/nullwin1.js?v=vnc1"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+noVNC 1.7.0 (MPL-2.0). Source: https://github.com/novnc/noVNC/tree/v1.7.0
+Bundled for same-origin use. Only core/ and vendor/pako/ are included.
+pako is MIT; see vendor/pako/LICENSE.
+Do not load these files from a third-party CDN.
