@@ -273,3 +273,69 @@ Flags (default OFF, under `NULLVAULT_ENABLED=1`): `NULLVAULT_CHAT=1`, `NULLVAULT
   (bad signature; the delegation is dropped). Revoke, any refusal or flag of the device, and a bad K_dev signature drop it too.
 - Absent `signed_by` = `"device"` (K_dev), exactly as before. Old clients are unaffected.
 - Archive (0.5.0 app): vault entries are archived with the reserved tag `nullvault:archived` in the existing `tags` field. No server change.
+
+## v18 additions (app 0.18.0): Universal One-Time Grants + ntfy wake
+
+Flag `NULLVAULT_GRANTS` (default OFF), under `NULLVAULT_ENABLED=1`. Off -> every route below answers `404 {"error":"not_found"}`.
+HTTPS only (loopback HTTP is accepted for the local test server). Every response is `Cache-Control: no-store`.
+The relay stores sealed blobs, ids and public keys. It never sees snapshots, credentials or grant plaintext.
+Grant purposes (`target_pair`, `grant`, `grant_deny`, `target_revoke`) are K_dev + fingerprint every time and are not in `SESSION_PURPOSES`.
+TTL is 120 s by default and 180 s max. Grants are `max_uses: 1` and burn-after-read. Cap: 5 active paired targets per phone.
+
+Paired-target store: `data/nullvault/grant_targets.json` (mode 600). Fields: `target_id` (`nvt-` + 16 hex), `kind` (`browser`|`desktop`),
+owning `device_id`, `target_pub_x`, `target_pub_sig`, `kid`, `label`, `host`, `created_at`, `last_used_at`, `status`, and **SHA-256 only**
+of the scoped token `nvgt_…`. The raw token is returned once, at claim, and is never written to disk.
+
+### Phone (device token; pair / put / deny / revoke are K_dev-signed)
+
+`POST /api/vault/sync-challenge` accepts purposes `target_pair`, `grant`, `grant_deny`, `target_revoke`.
+
+- `POST /api/vault/grant/target/pair` signed, purpose `target_pair`. Payload field `grant_target`:
+  `{target_kind, target_pub_x, target_pub_sig, kid, label, host?, os_user?, app_or_ext_id?, import_key?}`.
+  `import_key` is the phone X25519 publication (`{v:1, alg:"X25519", pub, kid}`), same shape as bot-import.
+  `200 {"ok":true,"target_id":"nvt-…"}`. Errors: `400 bad_target` / `bad_import_key`, `409 target_cap` / `already_paired` / `no_import_key`.
+- `GET /api/vault/grant/target/list` -> `{targets:[{target_id, kind, label, host, kid, target_pub_x, target_pub_sig, status, created_at, last_used_at}], cap:5}`.
+  Never returns token hashes.
+- `POST /api/vault/grant/target/<target_id>/revoke` signed, purpose `target_revoke`, payload `grant_revoke: {target_id}`.
+  Immediate: pending requests/grants for that target are deleted and its `nvgt_` token is invalidated.
+  `200 {"ok":true,"target_id"}`.
+- `GET /api/vault/grant/requests` -> `{requests:[GrantRequestItem]}`. Each item:
+  `{request_id, target_id, target_kind, kind, context_hash, ctx_sealed, payload, signature, expires_at, created_at, target_label}`.
+  `ctx_sealed` is the `nullvault-grant-ctx-v1` blob. Listing does not burn it; approve, deny, revoke and TTL sweep do.
+- `GET /api/vault/grant/request/<request_id>` -> one `GrantRequestItem` (same fields). `404` when gone or expired.
+- `POST /api/vault/grant/put` signed, purpose `grant`. Payload field `grant`:
+  `{grant_id, target_id, request_id?, kind, context_hash, expires_at, sealed}`. `sealed` is `nullvault-grant-v1`.
+  `200 {"ok":true,"grant_id"}`. The matching request context blob is deleted.
+- `POST /api/vault/grant/deny` signed, purpose `grant_deny`. Payload field `grant_deny: {request_id}`.
+  `200 {"ok":true,"request_id"}`. Context blob deleted.
+- `GET /api/vault/grant/results` -> `{results:[{result_id, request_id, grant_id, target_id, outcome, sealed?, created_at}]}`.
+- `POST /api/vault/grant/results/<result_id>/ack` device token, body `{}` -> `{ok:true}`. Deletes the result blob.
+
+Revoking or flagging the owning phone immediately revokes its targets, deletes pending requests/grants, and invalidates every `nvgt_` token.
+
+### Target (scoped `Authorization: Bearer nvgt_…`)
+
+- `POST /api/vault/grant/target/claim` (no bearer). Body `{kid, payload, signature}` where `payload` is b64 JSON
+  `{purpose:"target_claim", kid, ts}` signed by the target signing key published at pair.
+  First successful claim returns `{ok, target_id, target_token, device_id, kind, import_key}` once. Later claims: `409 already_claimed`.
+- `POST /api/vault/grant/request` body
+  `{request_id?, kind, context_hash, ctx_sealed, payload, signature, ttl?}`.
+  `ctx_sealed` ciphertext max 3 MB (covers a 2 MB raw Full HD WebP/PNG snapshot). Target signs `payload`.
+  `201 {"ok":true,"request_id","expires_at","status":"pending"}`. Errors: `400 bad_blob` / `bad_request`, `403 bad_signature`, `413 too_large`.
+- `GET /api/vault/grant/poll/<request_id>` -> `{status:"pending", request_id, expires_at}` while waiting;
+  `{status:"granted", grant_id, sealed, context_hash, expires_at, max_uses:1}` once, then the grant blob is deleted;
+  `{status:"denied"}` after a phone deny; `404` when expired, fetched, or unknown.
+- `POST /api/vault/grant/result` body `{request_id?, grant_id?, outcome, sealed?}`.
+  `outcome` is one of `filled|typed|denied|expired|failed|mismatch|approved`. Optional `sealed` is a context blob for the phone.
+  `201 {"ok":true,"result_id"}`.
+
+### ntfy wake (NVT-03, optional)
+
+Off unless both `NULLVAULT_GRANT_NTFY_URL` (https) and `NULLVAULT_GRANT_NTFY_TOPIC` are set.
+On a new request the server POSTs the raw `request_id` (`r_` + 16 hex) as `text/plain` to `{url}/{topic}`.
+The body contains only that opaque id: no images, titles, origins or secrets. Optional `NULLVAULT_GRANT_NTFY_TOKEN` is sent as a Bearer header.
+
+### Audit
+`grant_target_pair`, `grant_target_claim`, `grant_target_revoke`, `grant_request`, `grant_put`, `grant_deny`, `grant_fetch`,
+`grant_result`, `grant_result_ack`, `grant_expire`, `grant_purged`, `grant_device_cleared`, `grant_auth_failed`,
+`grant_ntfy_wake`, `grant_ntfy_failed`: ids, sizes, kinds and device/target ids only.

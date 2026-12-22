@@ -15,6 +15,7 @@ Routes (all 404 while the flag is off):
   GET  /api/vault/devices                     owner cookie -> device list
   POST /api/vault/devices/<id>/revoke         owner cookie + Origin + TOTP -> revoked now
   POST /api/vault/devices/revoke-batch        owner cookie + Origin + ONE TOTP + {device_ids|all} -> per-device results
+  /api/vault/grant/*                          NVT-02 grant relay; 404 unless NULLVAULT_GRANTS=1 (see nullvault_grants.py)
 
 Registry: DATA/nullvault/devices.jsonl, append-only, hash-chained, mode 600 (chattr +a at deploy).
 X.509 / ECDSA / Ed25519 use `cryptography`, which server.py already depends on for vault AES-GCM.
@@ -143,6 +144,8 @@ def handles(method: str, path: str) -> bool:
     if path in ("/api/vault/status", "/api/vault/status/token", "/api/vault/status/privileged", "/api/vault/status/refresh"):
         return method in ("GET", "POST")
     if path in STAGE3_ROUTES:
+        return method in ("GET", "POST")
+    if path.startswith("/api/vault/grant"):
         return method in ("GET", "POST")
     if method == "POST":
         return path in ROUTES_POST or path == REVOKE_BATCH_PATH or bool(REVOKE_RE.match(path))
@@ -783,6 +786,17 @@ def handle(h, method: str, path: str) -> None:
             return st.route(h, method, path)
         except LeaseKeyUnavailable:
             return h._json(503, {"error": "lease_key_unavailable"})
+    if path.startswith("/api/vault/grant"):
+        import nullvault_grants as grants
+        grants.bind(sys.modules[__name__], server)
+        if not grants.enabled():
+            return h._json(404, {"error": "not_found"})
+        if int(h.headers.get("Content-Length") or 0) > grants.MAX_BODY:
+            return h._json(413, {"error": "too_large"})
+        try:
+            return grants.route(h, method, path)
+        except LeaseKeyUnavailable:
+            return h._json(503, {"error": "lease_key_unavailable"})
     if path in STAGE3_ROUTES:
         import importlib
         mod = importlib.import_module(STAGE3_ROUTES[path])
@@ -914,6 +928,12 @@ def _refuse(h, code, reason, *, device_id=None, wipe=False, flag=False, **ctx):
         registry_append("flag", device_id=device_id, reason=reason, ip=ip, ua=ua)
         server.vault_audit("device_flagged", device=device_id, reason=reason, ip=ip, ua=ua)
         alert(f":rotating_light: *NullVault* flagged device `{device_id}`: {reason}. Syncs are refused until you review it.")
+        try:
+            import nullvault_grants as grants
+            grants.bind(sys.modules[__name__], server)
+            grants.on_device_gone(device_id)
+        except Exception:  # noqa: BLE001
+            pass
     else:
         registry_append("refused", device_id=device_id, reason=reason, ip=ip, ua=ua, **ctx)
         server.vault_audit("device_refused", device=device_id, reason=reason, ip=ip, ua=ua)
@@ -1014,7 +1034,7 @@ def _sync_challenge(h):
         return
     purpose = str((h._read_json() or {}).get("purpose") or "sync")
     if purpose not in ("sync", "write", "files", "status", "chat", "approve", "action", "import_key", "import", "import_ack",
-                       "report", "oob", "term"):
+                       "report", "oob", "term", "target_pair", "grant", "grant_deny", "target_revoke"):
         return h._json(400, {"error": "bad_request"})
     n = nonce_issue(purpose, d["device_id"], SYNC_TTL)
     return h._json(200, {"nonce": n, "expires_in": SYNC_TTL, "purpose": purpose})
@@ -1386,6 +1406,12 @@ def _revoke_one(device_id: str, ip: str, ua: str, batch: bool = False) -> str:
     registry_append("revoke", device_id=device_id, by="owner", ip=ip, ua=ua)
     server.vault_audit("device_revoke", device=device_id, ip=ip, ua=ua, **({"batch": True} if batch else {}))
     alert(f":lock: *NullVault* revoked `{device_id}`. It wipes at next contact.")
+    try:
+        import nullvault_grants as grants
+        grants.bind(sys.modules[__name__], server)
+        grants.on_device_gone(device_id)
+    except Exception:  # noqa: BLE001
+        pass
     return "revoked"
 
 

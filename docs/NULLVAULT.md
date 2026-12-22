@@ -43,6 +43,10 @@ versionCode, wrong signing cert or APK hash (reported or attested), `debuggable`
 | `NULLVAULT_DEVICE_CAP` | `2` | active (non-revoked) devices |
 | `NULLVAULT_PATCH_FLOOR` | `202401` | minimum attested OS patch (YYYYMM) |
 | `NULLVAULT_DEBUG_CERTS` | empty | **off.** Comma-separated debug signing certs. See below. Leave unset on the server John uses day to day |
+| `NULLVAULT_GRANTS` | `0` | `1` turns on the NVT-02 one-time grant relay (pair targets, sealed request/grant queue) |
+| `NULLVAULT_GRANT_NTFY_URL` | empty | optional https ntfy base URL for a content-free grant wake (NVT-03) |
+| `NULLVAULT_GRANT_NTFY_TOPIC` | empty | ntfy topic; wake body is only the opaque `request_id` |
+| `NULLVAULT_GRANT_NTFY_TOKEN` | empty | optional Bearer token for the ntfy publish |
 | `NULLVAULT_ALERTS` | `1` | `0` silences Slack alerts |
 | `NULLVAULT_STATUS_FETCH` | `1` | fetch Google's attestation revocation list (24 h cache in `data/nullvault/attestation_status.json`) |
 | credential `nullvault_lease_key` | — | Ed25519 seed (base64, 32 bytes) via systemd `LoadCredential`; `NULLVAULT_LEASE_KEY_FILE` for tests |
@@ -262,3 +266,17 @@ which runs the shared `nulldo reboot-low|medium|hard` verbs (also used by the di
 (Low 2 min, Medium 10 min, Hard 30 min) are persisted, so a Nullink restart does not reset them; a refusal is 429
 `cooldown` with `retry_after_s`. Everything is audited. Rollout, the exact Medium unit list and rollback:
 `docs/REBOOT-ACTIONS-PROD-PLAN.md`.
+
+## 0.18.0: Universal One-Time Grants (NVT-02) and ntfy wake (NVT-03)
+
+Phone client: johnshorttn/nullvault `0.18.0` (`main` `11521c7`). Server code: `nullvault_grants.py`. Tests: `tests/test_nullvault_grants.py`.
+Contract: [NULLVAULT-API.md](NULLVAULT-API.md) v18.
+
+**Off by default.** `NULLVAULT_GRANTS=1` (and `NULLVAULT_ENABLED=1`) turns the routes on. Merging this change does nothing in production until that flag is set.
+
+- Pair / put / deny / revoke: K_dev signed envelopes, purpose-bound single-use nonces, never the window session key.
+- Targets claim a scoped `nvgt_` token after pair; the server stores only SHA-256 in `data/nullvault/grant_targets.json`.
+- Cap 5 active targets per phone. Revoking a target or the owning phone deletes its queue and kills the token.
+- Context blobs (`nullvault-grant-ctx-v1`, up to 3 MB ciphertext) and grant blobs (`nullvault-grant-v1`) are burn-after-read or TTL-swept (120–180 s).
+- Optional ntfy publish carries only the opaque `request_id`.
+- Audit logs ids only. Do not enable the flag or ntfy on the live server without John's OK.
