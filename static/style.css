@@ -642,6 +642,23 @@ body {
 }
 .apps-list .app-title { display: block; font-weight: 600; font-size: .9rem; }
 .apps-list .app-desc { display: block; color: var(--muted); font-size: .72rem; margin-top: 2px; }
+.apps-list li.app-row { display: flex; gap: 4px; align-items: stretch; min-width: 0; }
+.apps-list li.app-row > button.app-open { flex: 1 1 auto; width: auto; min-width: 0; }
+.apps-list li.app-row > button.app-settings {
+  flex: 0 0 auto; width: auto; min-width: 72px; min-height: 44px; align-self: stretch;
+  color: var(--text); font-size: .75rem; padding: 6px 8px;
+}
+/* Sideways scroll stays a real, grabbable bar (phones hide overlay scrollbars). */
+.apps-list, .apps-toolbar {
+  scrollbar-width: auto;
+  scrollbar-color: #8b98a5 #121821;
+}
+.apps-list::-webkit-scrollbar, .apps-toolbar::-webkit-scrollbar { height: 14px; width: 14px; display: block; }
+.apps-list::-webkit-scrollbar-thumb, .apps-toolbar::-webkit-scrollbar-thumb {
+  background: #8b98a5; border-radius: 7px; min-width: 48px; border: 2px solid #121821;
+}
+.apps-list::-webkit-scrollbar-track, .apps-toolbar::-webkit-scrollbar-track { background: #121821; }
+.apps-toolbar { overflow-x: scroll; min-width: 0; max-width: 100%; flex: 1 1 auto; }
 .apps-hint { color: var(--muted); font-size: .72rem; margin: 8px 0 0; }
 .apps-header {
   display: flex;

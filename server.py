@@ -37,6 +37,7 @@ import nullaudit_gate  # NullAudit read API gate; 404 unless NULLAUDIT_UPSTREAM 
 import nullchat_gate  # Nullchat hub gate; 404 unless NULLCHAT_UPSTREAM is set
 import job_progress_gate  # live job progress view (/progress/<project>); sanitized sidecar feed
 import jobq_gate  # job queue approvals for John (/jobs/approvals); owner session only
+import vnc_win  # nullwin1 noVNC: server-side VNC auth, encrypted password
 
 from phone_bridge import PhoneBridgeError, get_bridge
 
@@ -130,6 +131,17 @@ SEED_LABELS = [
     {"id": "chatgpt-playground", "name": "ChatGPT Playground", "color": "#10a37f"},
 ]
 
+NULLWIN1_APP = {
+    "id": "nullwin1",
+    "title": "nullwin1 VNC",
+    "url": "/vnc/nullwin1",
+    "kind": "path",
+    "embed": "iframe",
+    "enabled": True,
+    "auto_login": True,
+    "description": "John's Windows VPS via noVNC. The VNC password stays encrypted on the server.",
+}
+
 SEED_APPS = {
     "apps": [
         {
@@ -141,6 +153,7 @@ SEED_APPS = {
             "enabled": True,
             "description": "Apache Guacamole XFCE desktop via same-origin /desktop/",
         },
+        dict(NULLWIN1_APP),
         {
             "id": "example-local",
             "title": "Example local app (placeholder)",
@@ -1565,6 +1578,7 @@ GUEST_OWNER_ONLY_PREFIXES = (
     "/api/auth/tokens", "/api/auth/sessions", "/api/auth/logout-all", "/api/auth/stepup",
     "/api/auth/totp", "/api/auth/gate", "/api/vault", "/api/desktop", "/api/admin",
     "/api/guest", "/api/auth/guest", "/guest-audit", "/api/ssh", "/ssh",
+    "/api/vnc", "/vnc",
 )
 GUEST_READ_ALLOWED_WRITES = ("/api/auth/logout",)
 # John 2026-10-14: guests see the app shell only, not chat history / files / notes.
@@ -2924,13 +2938,24 @@ def load_apps_config() -> dict:
                         "enabled": True,
                         "description": "Google Messages for Web inside the VPS Chrome session.",
                     }]
+            apps = _with_nullwin1(apps)
             return {
                 "apps": apps,
                 "frame_ancestors_note": data.get("frame_ancestors_note")
                     or SEED_APPS.get("frame_ancestors_note"),
             }
         except (json.JSONDecodeError, OSError):
-            return dict(SEED_APPS)
+            seed = dict(SEED_APPS)
+            seed["apps"] = _with_nullwin1(SEED_APPS.get("apps"))
+            return seed
+
+
+def _with_nullwin1(apps) -> list:
+    """Show nullwin1 even when production data/apps.json has no entry yet."""
+    apps = [a for a in (apps or []) if isinstance(a, dict)]
+    if not any(a.get("id") == "nullwin1" for a in apps):
+        apps = list(apps) + [dict(NULLWIN1_APP)]
+    return apps
 
 
 def get_app_by_id(app_id: str) -> dict | None:
@@ -2995,6 +3020,7 @@ def public_app_view(app: dict) -> dict:
         "embed": app.get("embed") or "iframe",
         "kind": kind,
         "valid": validated is not None,
+        "auto_login": bool(app.get("auto_login")) or app.get("id") == "nullwin1",
     }
     if not enabled or validated is None:
         out["embed_url"] = None
@@ -4314,6 +4340,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_static("github-drive.js", "application/javascript; charset=utf-8")
         if path == "/vendor/socket.io.min.js":
             return self._serve_static("vendor/socket.io.min.js", "application/javascript; charset=utf-8")
+        if path == "/nullwin1-settings.js":
+            return self._serve_static("nullwin1-settings.js", "application/javascript; charset=utf-8")
+        if path == "/vnc/nullwin1.js":
+            return self._serve_static("vnc/nullwin1.js", "application/javascript; charset=utf-8")
+        if path.startswith("/vendor/novnc/"):
+            return self._serve_novnc(path[len("/vendor/novnc/"):])
         if path == "/phone-drive.js":
             return self._serve_static("phone-drive.js", "application/javascript; charset=utf-8")
         if path == "/style.css":
@@ -4570,6 +4602,13 @@ class Handler(BaseHTTPRequestHandler):
                                     "message": "Use Sign in (automatic desktop sign-in)."})
 
 
+        if path == "/vnc/nullwin1":
+            return self._vnc_page()
+        if path == "/vnc/nullwin1/ws":
+            return self._vnc_ws()
+        if path == "/api/vnc/nullwin1":
+            return self._vnc_status()
+
         if path == "/api/apps":
             # Signed-in only (2026-10-07 lockdown); proxy also requires auth.
             if not self._require_auth():
@@ -4761,6 +4800,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._auth_logout_all()
         if path == "/api/auth/stepup":
             return self._auth_stepup()
+        if path == "/api/vnc/nullwin1":
+            return self._vnc_save()
         if path == "/api/ssh/stepup":
             return self._ssh_stepup()
         if path == "/api/admin/ssh-session":
@@ -5013,6 +5054,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if self._guest_gate("DELETE", path):
             return
+        if path == "/api/vnc/nullwin1":
+            return self._vnc_clear()
         if nullaudit_gate.handles(path):
             return nullaudit_gate.handle(self, "DELETE", path)
         m = re.match(r"^/api/phone/devices/([a-f0-9]{32})$", path)
@@ -6883,6 +6926,139 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         return self._json(200, {"ok": True, "message": msg})
+
+    # ---------- nullwin1 VNC (noVNC + server-side password) ----------
+    _VNC_PAGE_CSP = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; "
+        "frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+    )
+
+    def _serve_novnc(self, rel: str) -> None:
+        rel = str(rel or "").lstrip("/")
+        if not rel or "\x00" in rel or "\\" in rel or ".." in rel.split("/"):
+            return self._json(400, {"error": "bad_path"})
+        root = (STATIC / "vendor" / "novnc").resolve()
+        try:
+            target = (root / rel).resolve()
+        except OSError:
+            return self._json(400, {"error": "bad_path"})
+        if target != root and not str(target).startswith(str(root) + os.sep):
+            return self._json(400, {"error": "bad_path"})
+        if not target.is_file():
+            return self._json(404, {"error": "not_found"})
+        ext = target.suffix.lower()
+        ctype = {
+            ".js": "application/javascript; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+            ".md": "text/plain; charset=utf-8",
+            ".svg": "image/svg+xml",
+        }.get(ext, "application/octet-stream")
+        return self._send(200, target.read_bytes(), ctype, [("X-Content-Type-Options", "nosniff")])
+
+    def _vnc_page(self) -> None:
+        accept = self.headers.get("Accept") or ""
+        navigate = "text/html" in accept or self.headers.get("Sec-Fetch-Mode") == "navigate"
+        auth = self._resolve_auth()
+        if not auth or auth.get("type") != "session" or (auth.get("session_record") or {}).get("method") == "guest":
+            if navigate and not auth:
+                return self._send(302, b"", "text/html; charset=utf-8", [("Location", "/")])
+            if self._require_owner() is None:
+                return
+            return
+        fp = STATIC / "vnc" / "nullwin1.html"
+        if not fp.is_file():
+            return self._json(404, {"error": "missing static"})
+        return self._send(200, fp.read_bytes(), "text/html; charset=utf-8", [
+            ("Content-Security-Policy", self._VNC_PAGE_CSP),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "same-origin"),
+        ])
+
+    def _vnc_status(self) -> None:
+        if self._require_owner() is None:
+            return
+        return self._json(200, vnc_win.status())
+
+    def _vnc_mutate(self) -> dict | None:
+        rec = self._require_owner()
+        if rec is None:
+            return None
+        if not vnc_win.origin_allowed(self.headers.get("Origin"), self.headers.get("Host"), self._is_https()):
+            self._json(403, {"error": "bad_origin"})
+            return None
+        if not self._require_stepup():
+            return None
+        return rec
+
+    def _vnc_save(self) -> None:
+        if self._vnc_mutate() is None:
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad_length"})
+        if length > 4096:
+            return self._json(413, {"error": "too_large"})
+        body = self._read_json()
+        password = body.get("password") if isinstance(body, dict) else None
+        try:
+            saved = vnc_win.save_password(password)
+        except ValueError:
+            return self._json(400, {"error": "invalid_password",
+                                    "message": "VNC passwords are 1 to 8 characters."})
+        except VaultKeyUnavailable:
+            return self._json(503, {"error": "vault_key_unavailable",
+                                    "message": "The server vault key is not available."})
+        except vnc_win.CryptoError:
+            return self._json(500, {"error": "vnc_credential_unreadable"})
+        return self._json(200, {"ok": True, **saved})
+
+    def _vnc_clear(self) -> None:
+        if self._vnc_mutate() is None:
+            return
+        try:
+            cleared = vnc_win.clear_password()
+        except VaultKeyUnavailable:
+            return self._json(503, {"error": "vault_key_unavailable"})
+        return self._json(200, {"ok": True, **cleared})
+
+    def _vnc_ws(self) -> None:
+        if self._require_owner() is None:
+            return
+        if not vnc_win.origin_allowed(self.headers.get("Origin"), self.headers.get("Host"), self._is_https()):
+            return self._json(403, {"error": "bad_origin"})
+        if (self.headers.get("Upgrade") or "").lower() != "websocket":
+            return self._json(426, {"error": "upgrade_required"})
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not key or (self.headers.get("Sec-WebSocket-Version") or "") != "13":
+            return self._json(400, {"error": "bad_websocket"})
+        try:
+            password = vnc_win.load_password()
+        except vnc_win.PasswordMissing:
+            return self._json(409, {"error": "vnc_password_required",
+                                    "message": "Save the VNC password in Auto-login settings."})
+        except VaultKeyUnavailable:
+            return self._json(503, {"error": "vault_key_unavailable"})
+        except vnc_win.CryptoError:
+            return self._json(500, {"error": "vnc_credential_unreadable"})
+        accept = vnc_win.ws_accept(key)
+        self.protocol_version = "HTTP/1.1"
+        self.close_connection = True
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionError, OSError):
+            return
+        try:
+            vnc_win.proxy_session(self.connection, self.rfile, password)
+        finally:
+            password = b""
 
 
 def main() -> None:

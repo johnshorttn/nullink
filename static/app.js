@@ -2383,6 +2383,7 @@ btnSplit.addEventListener("click", () => {
       const li = document.createElement("li");
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.className = "app-open";
       btn.disabled = !app.enabled || !app.embed_url;
       btn.classList.toggle("active", app.id === activeAppId);
       btn.innerHTML = `<span class="app-title"></span><span class="app-desc"></span>`;
@@ -2392,6 +2393,21 @@ btnSplit.addEventListener("click", () => {
       btn.querySelector(".app-desc").textContent = desc;
       btn.addEventListener("click", () => openApp(app.id));
       li.appendChild(btn);
+      if (app.auto_login) {
+        li.classList.add("app-row");
+        const gear = document.createElement("button");
+        gear.type = "button";
+        gear.className = "app-settings ghost tiny";
+        gear.textContent = "Settings";
+        gear.title = "Auto-login settings";
+        gear.setAttribute("aria-label", "Auto-login settings for " + (app.title || app.id));
+        gear.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (window.NullinkVncSettings) window.NullinkVncSettings.open();
+        });
+        li.appendChild(gear);
+      }
       appsList.appendChild(li);
     }
   }
@@ -2486,7 +2502,9 @@ btnSplit.addEventListener("click", () => {
       return;
     }
     appsTitle.textContent = app.title || app.id;
-    appsMeta.textContent = app.kind === "path" ? app.embed_url : "proxied " + app.embed_url;
+    appsMeta.textContent = app.auto_login
+      ? "noVNC · the VNC password stays on the server"
+      : (app.kind === "path" ? app.embed_url : "proxied " + app.embed_url);
     appsEmpty.classList.add("hidden");
     appsFrameWrap.classList.remove("hidden");
     btnAppsOpen.disabled = false;
