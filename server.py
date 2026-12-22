@@ -4800,6 +4800,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._auth_logout_all()
         if path == "/api/auth/stepup":
             return self._auth_stepup()
+        if path == "/api/vnc/nullwin1/windows-login":
+            return self._vnc_windows_login()
         if path == "/api/vnc/nullwin1":
             return self._vnc_save()
         if path == "/api/ssh/stepup":
@@ -6978,7 +6980,12 @@ class Handler(BaseHTTPRequestHandler):
     def _vnc_status(self) -> None:
         if self._require_owner() is None:
             return
-        return self._json(200, vnc_win.status())
+        try:
+            return self._json(200, vnc_win.status())
+        except VaultKeyUnavailable:
+            return self._json(503, {"error": "vault_key_unavailable"})
+        except vnc_win.CryptoError:
+            return self._json(500, {"error": "vnc_credential_unreadable"})
 
     def _vnc_mutate(self) -> dict | None:
         rec = self._require_owner()
@@ -7001,10 +7008,16 @@ class Handler(BaseHTTPRequestHandler):
         if length > 4096:
             return self._json(413, {"error": "too_large"})
         body = self._read_json()
-        password = body.get("password") if isinstance(body, dict) else None
         try:
-            saved = vnc_win.save_password(password)
-        except ValueError:
+            saved = vnc_win.apply_update(body if isinstance(body, dict) else {})
+        except ValueError as exc:
+            code = str(exc)
+            if code == "invalid_windows_password":
+                return self._json(400, {"error": code,
+                                        "message": "Windows passwords are 1 to 127 characters."})
+            if code == "invalid_wake":
+                return self._json(400, {"error": code,
+                                        "message": "Wake mode must be ctrl_alt_del, space, or none."})
             return self._json(400, {"error": "invalid_password",
                                     "message": "VNC passwords are 1 to 8 characters."})
         except VaultKeyUnavailable:
@@ -7013,6 +7026,36 @@ class Handler(BaseHTTPRequestHandler):
         except vnc_win.CryptoError:
             return self._json(500, {"error": "vnc_credential_unreadable"})
         return self._json(200, {"ok": True, **saved})
+
+    def _vnc_windows_login(self) -> None:
+        rec = self._require_owner()
+        if rec is None:
+            return
+        if not vnc_win.origin_allowed(self.headers.get("Origin"), self.headers.get("Host"), self._is_https()):
+            return self._json(403, {"error": "bad_origin"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad_length"})
+        if length > 4096:
+            return self._json(413, {"error": "too_large"})
+        body = self._read_json()
+        conn_id = str((body or {}).get("connection") or "")
+        try:
+            vnc_win.windows_login(conn_id, str(rec.get("id") or ""))
+        except LookupError:
+            return self._json(404, {"error": "no_connection",
+                                    "message": "Open nullwin1 VNC, then press Windows Sign-In."})
+        except vnc_win.PasswordMissing:
+            return self._json(409, {"error": "windows_password_required",
+                                    "message": "Save the Windows password in Auto-login settings."})
+        except VaultKeyUnavailable:
+            return self._json(503, {"error": "vault_key_unavailable"})
+        except vnc_win.CryptoError:
+            return self._json(500, {"error": "vnc_credential_unreadable"})
+        except ConnectionError:
+            return self._json(502, {"error": "vnc_closed"})
+        return self._json(200, {"ok": True, "sent": True})
 
     def _vnc_clear(self) -> None:
         if self._vnc_mutate() is None:
@@ -7024,7 +7067,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, **cleared})
 
     def _vnc_ws(self) -> None:
-        if self._require_owner() is None:
+        rec = self._require_owner()
+        if rec is None:
             return
         if not vnc_win.origin_allowed(self.headers.get("Origin"), self.headers.get("Host"), self._is_https()):
             return self._json(403, {"error": "bad_origin"})
@@ -7033,6 +7077,11 @@ class Handler(BaseHTTPRequestHandler):
         key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
         if not key or (self.headers.get("Sec-WebSocket-Version") or "") != "13":
             return self._json(400, {"error": "bad_websocket"})
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        conn_id = (qs.get("c") or [""])[0]
+        if conn_id and not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", conn_id):
+            return self._json(400, {"error": "bad_connection"})
+        owner_id = str(rec.get("id") or "")
         try:
             password = vnc_win.load_password()
         except vnc_win.PasswordMissing:
@@ -7056,7 +7105,8 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionError, OSError):
             return
         try:
-            vnc_win.proxy_session(self.connection, self.rfile, password)
+            vnc_win.proxy_session(self.connection, self.rfile, password,
+                                  conn_id=conn_id, owner_id=owner_id)
         finally:
             password = b""
 

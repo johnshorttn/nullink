@@ -34,6 +34,24 @@ PUBLIC_ORIGINS = (
 )
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_FRAME = 8 * 1024 * 1024
+WAKE_MODES = ("ctrl_alt_del", "space", "none")
+DEFAULT_WAKE = "ctrl_alt_del"
+WAKE_PAUSE = {"ctrl_alt_del": 0.8, "space": 0.6, "none": 0.0}
+KEY_PAUSE = 0.025
+XK_SHIFT_L = 0xffe1
+XK_CONTROL_L = 0xffe3
+XK_ALT_L = 0xffe9
+XK_DELETE = 0xffff
+XK_RETURN = 0xff0d
+XK_SPACE = 0x0020
+# Shifted character -> the unshifted key that produces it with Shift held.
+_SHIFT_BASE = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+    "*": "8", "(": "9", ")": "0", "_": "-", "+": "=", "{": "[", "}": "]",
+    "|": "\\", ":": ";", '"': "'", "<": ",", ">": ".", "?": "/", "~": "`",
+}
+_live_guard = threading.Lock()
+_live: dict[str, "LiveVnc"] = {}
 
 
 class VncError(Exception):
@@ -115,7 +133,10 @@ def audit(event: str, **fields) -> None:
         "event": event,
         "id": VNC_ID,
     }
-    banned = {"password", "secret", "challenge", "response", "n", "c"}
+    banned = {
+        "password", "secret", "challenge", "response", "n", "c",
+        "vnc_password", "windows_password",
+    }
     for key, value in fields.items():
         if key.lower() in banned:
             continue
@@ -185,13 +206,37 @@ def pick_security_type(types: list[int]) -> int | None:
     return None
 
 
-def encrypt_password(password: str) -> dict:
+def normalize_windows_password(password) -> str:
+    if not isinstance(password, str) or not (1 <= len(password) <= 127):
+        raise ValueError("invalid_windows_password")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in password):
+        raise ValueError("invalid_windows_password")
+    return password
+
+
+def normalize_wake(wake) -> str:
+    wake = str(wake or "").strip()
+    if wake not in WAKE_MODES:
+        raise ValueError("invalid_wake")
+    return wake
+
+
+def _empty_secrets() -> dict:
+    return {"vnc_password": "", "windows_password": "", "windows_wake": DEFAULT_WAKE}
+
+
+def _encrypt_secrets(secrets_doc: dict) -> dict:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    password = normalize_password(password)
+    payload = {
+        "vnc_password": secrets_doc.get("vnc_password") or "",
+        "windows_password": secrets_doc.get("windows_password") or "",
+        "windows_wake": secrets_doc.get("windows_wake") or DEFAULT_WAKE,
+    }
     nonce = secrets.token_bytes(12)
-    ct = AESGCM(vnc_subkey()).encrypt(nonce, password.encode("utf-8"), VNC_AAD)
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ct = AESGCM(vnc_subkey()).encrypt(nonce, body, VNC_AAD)
     return {
-        "v": 1,
+        "v": 2,
         "id": VNC_ID,
         "alg": "AES-256-GCM",
         "kdf": "hkdf-sha256",
@@ -201,18 +246,58 @@ def encrypt_password(password: str) -> dict:
     }
 
 
-def decrypt_password(blob: dict) -> str:
+def _decrypt_raw(blob: dict) -> bytes:
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     try:
         nonce = base64.b64decode(blob["n"], validate=True)
         ct = base64.b64decode(blob["c"], validate=True)
-        if blob.get("v") != 1 or blob.get("alg") != "AES-256-GCM" or len(nonce) != 12:
+        if blob.get("alg") != "AES-256-GCM" or len(nonce) != 12 or blob.get("v") not in (1, 2):
             raise ValueError("bad envelope")
-        raw = AESGCM(vnc_subkey()).decrypt(nonce, ct, VNC_AAD)
-        return normalize_password(raw.decode("utf-8"))
-    except (InvalidTag, KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        return AESGCM(vnc_subkey()).decrypt(nonce, ct, VNC_AAD)
+    except (InvalidTag, KeyError, TypeError, ValueError) as exc:
         raise CryptoError("vnc credential failed authentication") from exc
+
+
+def decrypt_secrets(blob: dict) -> dict:
+    """v1 plaintext is the VNC password alone. v2 is a JSON document."""
+    try:
+        text = _decrypt_raw(blob).decode("utf-8")
+        if blob.get("v") == 1:
+            return {
+                "vnc_password": normalize_password(text),
+                "windows_password": "",
+                "windows_wake": DEFAULT_WAKE,
+            }
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("bad payload")
+        vnc_pw = str(data.get("vnc_password") or "")
+        win_pw = str(data.get("windows_password") or "")
+        wake = str(data.get("windows_wake") or DEFAULT_WAKE)
+        if wake not in WAKE_MODES:
+            wake = DEFAULT_WAKE
+        if vnc_pw:
+            vnc_pw = normalize_password(vnc_pw)
+        if win_pw:
+            win_pw = normalize_windows_password(win_pw)
+        return {"vnc_password": vnc_pw, "windows_password": win_pw, "windows_wake": wake}
+    except (CryptoError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if isinstance(exc, CryptoError):
+            raise
+        raise CryptoError("vnc credential failed authentication") from exc
+
+
+def encrypt_password(password: str) -> dict:
+    return _encrypt_secrets({
+        "vnc_password": normalize_password(password),
+        "windows_password": "",
+        "windows_wake": DEFAULT_WAKE,
+    })
+
+
+def decrypt_password(blob: dict) -> str:
+    return decrypt_secrets(blob)["vnc_password"]
 
 
 def _atomic_write(path: Path, data: dict) -> None:
@@ -251,23 +336,89 @@ def _read_blob() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def status() -> dict:
-    """Configured flag and timestamp only. Never the password or ciphertext."""
-    out = {"id": VNC_ID, "title": "nullwin1 VNC", "configured": False, "updated_at": None}
+def _public_status(secrets_doc: dict | None, updated_at) -> dict:
+    doc = secrets_doc or _empty_secrets()
+    vnc_on = bool(doc.get("vnc_password"))
+    win_on = bool(doc.get("windows_password"))
+    wake = doc.get("windows_wake") if doc.get("windows_wake") in WAKE_MODES else DEFAULT_WAKE
+    return {
+        "id": VNC_ID,
+        "title": "nullwin1 VNC",
+        # `configured` stays "VNC password is saved" so older clients keep working.
+        "configured": vnc_on,
+        "vnc_password_configured": vnc_on,
+        "windows_password_configured": win_on,
+        "windows_wake": wake,
+        "updated_at": updated_at if isinstance(updated_at, str) else None,
+    }
+
+
+def _load_secrets() -> tuple[dict, str | None]:
     blob = _read_blob()
-    if not blob or blob.get("v") != 1 or not blob.get("n") or not blob.get("c"):
-        return out
+    if not blob or blob.get("v") not in (1, 2) or not blob.get("n") or not blob.get("c"):
+        return _empty_secrets(), None
     updated = blob.get("updated_at")
-    out["configured"] = True
-    out["updated_at"] = updated if isinstance(updated, str) else None
-    return out
+    return decrypt_secrets(blob), updated if isinstance(updated, str) else None
+
+
+def status() -> dict:
+    """Booleans and wake mode only. Never a password or the ciphertext."""
+    secrets_doc, updated = _load_secrets()
+    return _public_status(secrets_doc, updated)
+
+
+def _write_secrets(secrets_doc: dict) -> dict:
+    if not secrets_doc.get("vnc_password") and not secrets_doc.get("windows_password"):
+        try:
+            cred_path().unlink()
+        except FileNotFoundError:
+            pass
+        audit("credentials_cleared")
+        return _public_status(None, None)
+    blob = _encrypt_secrets(secrets_doc)
+    _atomic_write(cred_path(), blob)
+    audit("credentials_saved", wake=secrets_doc.get("windows_wake") or DEFAULT_WAKE,
+          vnc=bool(secrets_doc.get("vnc_password")), windows=bool(secrets_doc.get("windows_password")))
+    return _public_status(secrets_doc, blob["updated_at"])
+
+
+def _present(body: dict, key: str) -> str | None:
+    if key not in body:
+        return None
+    value = body.get(key)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("invalid_password" if "windows" not in key else "invalid_windows_password")
+    return value
+
+
+def apply_update(body: dict) -> dict:
+    """Blank password fields keep the saved value. Clear flags remove just that field."""
+    if not isinstance(body, dict):
+        raise ValueError("invalid_password")
+    current, _updated = _load_secrets()
+    clear_vnc = bool(body.get("clear_vnc_password"))
+    clear_win = bool(body.get("clear_windows_password"))
+    vnc_in = _present(body, "vnc_password")
+    if vnc_in is None:
+        vnc_in = _present(body, "password")
+    win_in = _present(body, "windows_password")
+    if vnc_in is not None:
+        current["vnc_password"] = normalize_password(vnc_in)
+    if win_in is not None:
+        current["windows_password"] = normalize_windows_password(win_in)
+    if clear_vnc:
+        current["vnc_password"] = ""
+    if clear_win:
+        current["windows_password"] = ""
+    if body.get("windows_wake") not in (None, ""):
+        current["windows_wake"] = normalize_wake(body.get("windows_wake"))
+    return _write_secrets(current)
 
 
 def save_password(password: str) -> dict:
-    blob = encrypt_password(password)
-    _atomic_write(cred_path(), blob)
-    audit("password_saved")
-    return status()
+    return apply_update({"vnc_password": password})
 
 
 def clear_password() -> dict:
@@ -276,14 +427,133 @@ def clear_password() -> dict:
     except FileNotFoundError:
         pass
     audit("password_cleared")
-    return status()
+    return _public_status(None, None)
 
 
 def load_password() -> bytes:
-    blob = _read_blob()
-    if not blob:
+    secrets_doc, _updated = _load_secrets()
+    if not secrets_doc.get("vnc_password"):
         raise PasswordMissing()
-    return decrypt_password(blob).encode("latin-1")
+    return secrets_doc["vnc_password"].encode("latin-1")
+
+
+def load_windows_login() -> tuple[str, str]:
+    secrets_doc, _updated = _load_secrets()
+    if not secrets_doc.get("windows_password"):
+        raise PasswordMissing()
+    return secrets_doc["windows_password"], secrets_doc["windows_wake"]
+
+
+def key_event(down: bool, keysym: int) -> bytes:
+    """RFB KeyEvent, message type 4. Eight bytes, never split."""
+    return bytes((4, 1 if down else 0, 0, 0)) + int(keysym).to_bytes(4, "big")
+
+
+def _pause_last(frames: list[bytes], pause: float) -> list[tuple[bytes, float]]:
+    if not frames:
+        return []
+    out = [(frame, 0.0) for frame in frames[:-1]]
+    out.append((frames[-1], pause))
+    return out
+
+
+def _char_frames(ch: str) -> list[bytes]:
+    if ch in _SHIFT_BASE or ("A" <= ch <= "Z"):
+        base = _SHIFT_BASE.get(ch) or ch.lower()
+        keysym = ord(base)
+        return [
+            key_event(True, XK_SHIFT_L),
+            key_event(True, keysym),
+            key_event(False, keysym),
+            key_event(False, XK_SHIFT_L),
+        ]
+    code = ord(ch)
+    if code <= 0xFF:
+        keysym = code
+    else:
+        keysym = 0x01000000 | code
+    return [key_event(True, keysym), key_event(False, keysym)]
+
+
+def plan_windows_login(password: str, wake: str) -> list[tuple[bytes, float]]:
+    """KeyEvent frames and the pause after each one. Password is not logged."""
+    wake = normalize_wake(wake)
+    password = normalize_windows_password(password)
+    planned: list[tuple[bytes, float]] = []
+    if wake == "ctrl_alt_del":
+        chord = [
+            key_event(True, XK_CONTROL_L),
+            key_event(True, XK_ALT_L),
+            key_event(True, XK_DELETE),
+            key_event(False, XK_DELETE),
+            key_event(False, XK_ALT_L),
+            key_event(False, XK_CONTROL_L),
+        ]
+        planned.extend(_pause_last(chord, WAKE_PAUSE["ctrl_alt_del"]))
+    elif wake == "space":
+        planned.extend(_pause_last(
+            [key_event(True, XK_SPACE), key_event(False, XK_SPACE)],
+            WAKE_PAUSE["space"],
+        ))
+    for ch in password:
+        planned.extend(_pause_last(_char_frames(ch), KEY_PAUSE))
+    planned.extend(_pause_last(
+        [key_event(True, XK_RETURN), key_event(False, XK_RETURN)],
+        0.0,
+    ))
+    return planned
+
+
+class LiveVnc:
+    def __init__(self, conn_id: str, owner_id: str, upstream: socket.socket, lock: threading.Lock):
+        self.conn_id = conn_id
+        self.owner_id = owner_id
+        self.upstream = upstream
+        self.lock = lock
+        self.closed = False
+
+
+def register_live(conn_id: str, owner_id: str, upstream: socket.socket, lock: threading.Lock) -> LiveVnc | None:
+    if not conn_id or not owner_id:
+        return None
+    live = LiveVnc(conn_id, owner_id, upstream, lock)
+    with _live_guard:
+        _live[conn_id] = live
+    return live
+
+
+def unregister_live(conn_id: str, live: LiveVnc | None) -> None:
+    if live is not None:
+        live.closed = True
+    if not conn_id:
+        return
+    with _live_guard:
+        current = _live.get(conn_id)
+        if current is live:
+            _live.pop(conn_id, None)
+
+
+def windows_login(conn_id: str, owner_id: str, sleeper=time.sleep) -> None:
+    """Type the saved Windows password into one live upstream VNC socket."""
+    with _live_guard:
+        live = _live.get(conn_id)
+        if not live or live.closed or live.owner_id != owner_id:
+            raise LookupError("no_connection")
+        upstream = live.upstream
+        lock = live.lock
+    password, wake = load_windows_login()
+    planned = plan_windows_login(password, wake)
+    try:
+        with lock:
+            if live.closed:
+                raise LookupError("no_connection")
+            for frame, pause in planned:
+                upstream.sendall(frame)
+                if pause:
+                    sleeper(pause)
+    except OSError as exc:
+        raise ConnectionError("vnc closed") from exc
+    audit("windows_login_sent", wake=wake)
 
 
 def ws_accept(key: str) -> str:
@@ -470,11 +740,12 @@ def _public_reason(exc: Exception) -> str:
     return "VNC sign-in failed"
 
 
-def _bridge(ws: WebSocket, upstream: socket.socket) -> None:
+def _bridge(ws: WebSocket, upstream: socket.socket, lock: threading.Lock) -> None:
     stop = threading.Event()
     pending = ws.take_pending()
     if pending:
-        upstream.sendall(pending)
+        with lock:
+            upstream.sendall(pending)
 
     def client_to_server() -> None:
         try:
@@ -483,7 +754,9 @@ def _bridge(ws: WebSocket, upstream: socket.socket) -> None:
                 if data is None:
                     break
                 if data:
-                    upstream.sendall(data)
+                    # Whole browser RFB messages only; KeyEvent injection uses the same lock.
+                    with lock:
+                        upstream.sendall(data)
         except Exception:
             pass
         finally:
@@ -522,7 +795,8 @@ def _bridge(ws: WebSocket, upstream: socket.socket) -> None:
         thread.join(timeout=2)
 
 
-def proxy_session(sock: socket.socket, rfile, password: bytes) -> None:
+def proxy_session(sock: socket.socket, rfile, password: bytes,
+                  conn_id: str = "", owner_id: str = "") -> None:
     """After the HTTP 101, offer None to the browser and type 2 to UltraVNC."""
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -531,6 +805,8 @@ def proxy_session(sock: socket.socket, rfile, password: bytes) -> None:
     initial = _drain_rfile(rfile, sock)
     ws = WebSocket(sock, initial)
     upstream: socket.socket | None = None
+    live: LiveVnc | None = None
+    lock = threading.Lock()
     try:
         sock.settimeout(20)
         ws.send_binary(RFB_VERSION)
@@ -555,15 +831,17 @@ def proxy_session(sock: socket.socket, rfile, password: bytes) -> None:
             except Exception:
                 pass
             return
+        live = register_live(conn_id, owner_id, upstream, lock)
         sock.settimeout(None)
         upstream.settimeout(None)
         ws.send_binary(b"\x00\x00\x00\x00")
         audit("connect_ok")
-        _bridge(ws, upstream)
+        _bridge(ws, upstream, lock)
         upstream = None
     except Exception as exc:
         audit("proxy_end", reason=type(exc).__name__)
     finally:
+        unregister_live(conn_id, live)
         if upstream is not None:
             try:
                 upstream.close()
