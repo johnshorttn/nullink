@@ -42,6 +42,11 @@
       border-color: var(--accent); color: var(--accent);
     }
     .vnc-toolbar button.primary { background: #2a4f86; border-color: var(--accent); font-weight: 650; }
+    .vnc-toolbar select {
+      flex: 0 0 auto; min-height: 44px; max-width: 46vw; padding: 8px 10px;
+      border-radius: 10px; border: 1px solid var(--line); background: var(--bg3); color: var(--text);
+      font: inherit;
+    }
     .vnc-toolbar button:disabled { opacity: .45; cursor: not-allowed; }
     .vnc-status { flex: 0 0 auto; color: var(--muted); font-size: .82rem; padding: 0 4px; }
     .vnc-extra {
@@ -77,6 +82,7 @@
 <body>
   <div id="vnc-root">
     <div class="vnc-toolbar hscroll" role="toolbar" aria-label="nullwin1 VNC">
+      <select id="vnc-account" class="hidden" aria-label="Windows account"></select>
       <button type="button" id="vnc-win-login" class="primary" title="Type the saved Windows password" disabled>Windows Sign-In</button>
       <button type="button" id="vnc-fit" aria-pressed="true" title="Fit the desktop to the screen">Fit</button>
       <button type="button" id="vnc-keyboard" aria-pressed="false" title="Show the phone keyboard">Keyboard</button>
@@ -93,7 +99,7 @@
              enterkeyhint="done" aria-label="Type to the Windows desktop" />
     </div>
   </div>
-  <script src="/nullwin1-settings.js?v=vnc2"></script>
-  <script type="module" src="/vnc/nullwin1.js?v=vnc2"></script>
+  <script src="/nullwin1-settings.js?v=vnc3"></script>
+  <script type="module" src="/vnc/nullwin1.js?v=vnc3"></script>
 </body>
 </html>

@@ -310,6 +310,82 @@ class VncCryptoTests(unittest.TestCase):
         plain = self._events(vnc_win.plan_windows_login("b", "none"))
         self.assertEqual(plain[0], (1, ord("b"), 0.0))
         self.assertNotIn(vnc_win.XK_SHIFT_L, [item[1] for item in plain])
+        named = self._events(vnc_win.plan_windows_login("a", "none", username="Ab", type_username=True))
+        self.assertEqual(named, [
+            (1, vnc_win.XK_SHIFT_L, 0.0),
+            (1, ord("a"), 0.0),
+            (0, ord("a"), 0.0),
+            (0, vnc_win.XK_SHIFT_L, vnc_win.KEY_PAUSE),
+            (1, ord("b"), 0.0),
+            (0, ord("b"), vnc_win.KEY_PAUSE),
+            (1, vnc_win.XK_TAB, 0.0),
+            (0, vnc_win.XK_TAB, vnc_win.KEY_PAUSE),
+            (1, ord("a"), 0.0),
+            (0, ord("a"), vnc_win.KEY_PAUSE),
+            (1, vnc_win.XK_RETURN, 0.0),
+            (0, vnc_win.XK_RETURN, 0.0),
+        ])
+
+    def test_multiple_accounts_keep_blank_password_and_hide_secrets(self):
+        vnc_win.apply_update({"account": {
+            "username": "Administrator", "password": "AdminSecret1",
+            "type_username": False, "make_default": True,
+        }})
+        vnc_win.apply_update({"account": {
+            "username": "john", "password": "OtherSecret2",
+            "type_username": True, "make_default": False,
+        }})
+        st = vnc_win.status()
+        self.assertEqual([a["username"] for a in st["windows_accounts"]], ["Administrator", "john"])
+        self.assertTrue(all(a["password_configured"] for a in st["windows_accounts"]))
+        self.assertTrue(st["windows_accounts"][0]["is_default"])
+        self.assertFalse(st["windows_accounts"][0]["type_username"])
+        self.assertTrue(st["windows_accounts"][1]["type_username"])
+        dumped = json.dumps(st)
+        self.assertNotIn("AdminSecret1", dumped)
+        self.assertNotIn("OtherSecret2", dumped)
+        john_id = st["windows_accounts"][1]["id"]
+        vnc_win.apply_update({"account": {"id": john_id, "username": "john", "password": "", "type_username": True}})
+        secrets_doc = vnc_win.decrypt_secrets(json.loads(vnc_win.cred_path().read_text(encoding="utf-8")))
+        john = next(a for a in secrets_doc["windows_accounts"] if a["id"] == john_id)
+        self.assertEqual(john["password"], "OtherSecret2")
+        vnc_win.apply_update({"default_account_id": john_id})
+        self.assertEqual(vnc_win.status()["default_account_id"], john_id)
+        vnc_win.apply_update({"remove_account_id": john_id})
+        left = vnc_win.status()["windows_accounts"]
+        self.assertEqual([a["username"] for a in left], ["Administrator"])
+        self.assertTrue(left[0]["is_default"])
+        raw = vnc_win.cred_path().read_text(encoding="utf-8")
+        self.assertNotIn("AdminSecret1", raw)
+        self.assertNotIn("OtherSecret2", raw)
+
+    def test_legacy_windows_password_becomes_an_account(self):
+        payload = json.dumps({
+            "vnc_password": PASSWORD,
+            "windows_password": "LegacyWin1",
+            "windows_wake": "space",
+        }).encode()
+        nonce = os.urandom(12)
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AES
+        ct = _AES(vnc_win.vnc_subkey()).encrypt(nonce, payload, vnc_win.VNC_AAD)
+        vnc_win.cred_path().parent.mkdir(parents=True, exist_ok=True)
+        vnc_win.cred_path().write_text(json.dumps({
+            "v": 2, "alg": "AES-256-GCM", "kdf": "hkdf-sha256",
+            "n": base64.b64encode(nonce).decode(),
+            "c": base64.b64encode(ct).decode(),
+            "updated_at": "2026-01-01T00:00:00Z",
+        }), encoding="utf-8")
+        st = vnc_win.status()
+        self.assertEqual(st["windows_wake"], "space")
+        self.assertTrue(st["windows_password_configured"])
+        self.assertEqual(len(st["windows_accounts"]), 1)
+        self.assertEqual(st["windows_accounts"][0]["username"], "")
+        self.assertFalse(st["windows_accounts"][0]["type_username"])
+        self.assertTrue(st["windows_accounts"][0]["is_default"])
+        self.assertNotIn("LegacyWin1", json.dumps(st))
+        login = vnc_win.load_windows_login()
+        self.assertEqual(login["password"], "LegacyWin1")
+        self.assertFalse(login["type_username"])
 
 
 class VncHttpTests(AuthBase):
@@ -640,6 +716,17 @@ class VncHttpTests(AuthBase):
                     cookie=self.owner, headers={"Origin": ORIGIN})
                 self.assertEqual(st, 200, js)
                 self.assertNotEqual(js.get("error"), "step_up_required")
+                added = vnc_win.apply_update({"account": {
+                    "username": "Ab", "password": "a", "type_username": True, "make_default": False,
+                }})
+                named = next(a for a in added["windows_accounts"] if a["username"] == "Ab")
+                st, _, js, raw = self.req(
+                    "/api/vnc/nullwin1/windows-login", "POST",
+                    {"connection": conn, "account_id": named["id"]},
+                    cookie=self.owner, headers={"Origin": ORIGIN})
+                self.assertEqual(st, 200, js)
+                self.assertNotIn(b"Ab", raw)  # username may be absent; password must be
+                self.assertNotIn(b"\"a\"", raw)
         finally:
             if sock is not None:
                 sock.close()
@@ -659,6 +746,11 @@ class VncHttpTests(AuthBase):
             (1, ord("a")), (0, ord("a")),
             (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
             (1, ord("b")), (0, ord("b")),
+            (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
+            (1, vnc_win.XK_SHIFT_L), (1, ord("a")), (0, ord("a")), (0, vnc_win.XK_SHIFT_L),
+            (1, ord("b")), (0, ord("b")),
+            (1, vnc_win.XK_TAB), (0, vnc_win.XK_TAB),
+            (1, ord("a")), (0, ord("a")),
             (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
         ])
         audit = (server.DATA / "vnc_audit.jsonl").read_text(encoding="utf-8")

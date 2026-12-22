@@ -7018,6 +7018,13 @@ class Handler(BaseHTTPRequestHandler):
             if code == "invalid_wake":
                 return self._json(400, {"error": code,
                                         "message": "Wake mode must be ctrl_alt_del, space, or none."})
+            if code == "invalid_username":
+                return self._json(400, {"error": code,
+                                        "message": "Usernames are up to 64 characters. A username is required when typing it."})
+            if code == "too_many_accounts":
+                return self._json(400, {"error": code, "message": "Too many Windows accounts."})
+            if code == "no_account":
+                return self._json(404, {"error": code, "message": "That Windows account is not saved."})
             return self._json(400, {"error": "invalid_password",
                                     "message": "VNC passwords are 1 to 8 characters."})
         except VaultKeyUnavailable:
@@ -7041,8 +7048,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(413, {"error": "too_large"})
         body = self._read_json()
         conn_id = str((body or {}).get("connection") or "")
+        account_id = str((body or {}).get("account_id") or "")
         try:
-            vnc_win.windows_login(conn_id, str(rec.get("id") or ""))
+            vnc_win.windows_login(conn_id, str(rec.get("id") or ""), account_id)
+        except vnc_win.NoAccount:
+            return self._json(404, {"error": "no_account",
+                                    "message": "That Windows account is not saved."})
         except LookupError:
             return self._json(404, {"error": "no_connection",
                                     "message": "Open nullwin1 VNC, then press Windows Sign-In."})
