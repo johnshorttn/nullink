@@ -12,6 +12,7 @@ const connBtn = document.getElementById("vnc-conn");
 const fullBtn = document.getElementById("vnc-full");
 const settingsBtn = document.getElementById("vnc-settings");
 const winBtn = document.getElementById("vnc-win-login");
+const accountSel = document.getElementById("vnc-account");
 const extra = document.getElementById("vnc-extra");
 const kbWrap = document.getElementById("vnc-kb-wrap");
 const kbInput = document.getElementById("vnc-kb");
@@ -19,7 +20,7 @@ const kbInput = document.getElementById("vnc-kb");
 let rfb = null;
 let scale = true;
 let wantConnect = false;
-let windowsConfigured = false;
+let windowsAccounts = [];
 let connId = "";
 const sticky = { ControlLeft: false, AltLeft: false };
 const KB_PAD = 32;
@@ -111,8 +112,39 @@ function connect() {
   session.focus({ preventScroll: true });
 }
 
+function accountLabel(account) {
+  return (account && account.username) || "Saved account";
+}
+
+function selectedAccount() {
+  if (accountSel && windowsAccounts.length > 1) {
+    return windowsAccounts.find((a) => a.id === accountSel.value) || windowsAccounts[0];
+  }
+  return windowsAccounts.find((a) => a.is_default) || windowsAccounts[0] || null;
+}
+
 function noteWindows(data) {
-  windowsConfigured = !!(data && data.windows_password_configured);
+  windowsAccounts = (data && data.windows_accounts) || [];
+  if (accountSel) {
+    const previous = accountSel.value;
+    accountSel.replaceChildren();
+    const several = windowsAccounts.length > 1;
+    accountSel.classList.toggle("hidden", !several);
+    for (const account of windowsAccounts) {
+      const opt = document.createElement("option");
+      opt.value = account.id;
+      opt.textContent = accountLabel(account);
+      opt.selected = account.is_default || account.id === previous;
+      accountSel.appendChild(opt);
+    }
+    if (previous && [...accountSel.options].some((opt) => opt.value === previous)) {
+      accountSel.value = previous;
+    }
+  }
+  const chosen = selectedAccount();
+  if (winBtn) {
+    winBtn.textContent = chosen && chosen.username ? "Sign in: " + chosen.username : "Windows Sign-In";
+  }
 }
 
 function openSettings(required, focus) {
@@ -134,10 +166,18 @@ function openSettings(required, focus) {
   });
 }
 
+if (accountSel) {
+  accountSel.addEventListener("change", () => {
+    const chosen = selectedAccount();
+    if (winBtn) winBtn.textContent = chosen && chosen.username ? "Sign in: " + chosen.username : "Windows Sign-In";
+  });
+}
+
 if (winBtn) {
   winBtn.addEventListener("click", async () => {
-    if (!windowsConfigured) {
-      setStatus("Save the Windows password, then press Windows Sign-In.");
+    const chosen = selectedAccount();
+    if (!chosen || !chosen.password_configured) {
+      setStatus("Save a Windows account, then press Windows Sign-In.");
       openSettings(false, "windows");
       return;
     }
@@ -148,13 +188,13 @@ if (winBtn) {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ connection: connId }),
+        body: JSON.stringify({ connection: connId, account_id: chosen.id }),
       });
       const data = await r.json().catch(() => ({}));
       if (r.ok) {
         setStatus("Sent");
-      } else if (data.error === "windows_password_required") {
-        setStatus("Save the Windows password, then press Windows Sign-In.");
+      } else if (data.error === "windows_password_required" || data.error === "no_account") {
+        setStatus("Save a Windows account, then press Windows Sign-In.");
         openSettings(false, "windows");
       } else {
         setStatus(data.message || data.error || "Windows sign-in failed");

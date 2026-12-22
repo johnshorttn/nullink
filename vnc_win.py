@@ -43,7 +43,9 @@ XK_CONTROL_L = 0xffe3
 XK_ALT_L = 0xffe9
 XK_DELETE = 0xffff
 XK_RETURN = 0xff0d
+XK_TAB = 0xff09
 XK_SPACE = 0x0020
+MAX_WINDOWS_ACCOUNTS = 12
 # Shifted character -> the unshifted key that produces it with Shift held.
 _SHIFT_BASE = {
     "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
@@ -60,6 +62,10 @@ class VncError(Exception):
 
 class PasswordMissing(VncError):
     pass
+
+
+class NoAccount(LookupError):
+    """The requested Windows account id is not saved."""
 
 
 class CryptoError(VncError):
@@ -221,16 +227,62 @@ def normalize_wake(wake) -> str:
     return wake
 
 
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 def _empty_secrets() -> dict:
-    return {"vnc_password": "", "windows_password": "", "windows_wake": DEFAULT_WAKE}
+    return {
+        "vnc_password": "",
+        "windows_password": "",
+        "windows_wake": DEFAULT_WAKE,
+        "windows_accounts": [],
+        "default_account_id": "",
+    }
+
+
+def normalize_username(username) -> str:
+    if not isinstance(username, str):
+        raise ValueError("invalid_username")
+    username = username.strip()
+    if len(username) > 64 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in username):
+        raise ValueError("invalid_username")
+    return username
+
+
+def _sync_default_password(secrets_doc: dict) -> None:
+    """Keep windows_password equal to the default account so older readers still work."""
+    accounts = secrets_doc.get("windows_accounts") or []
+    default_id = secrets_doc.get("default_account_id") or ""
+    if default_id not in {a.get("id") for a in accounts}:
+        default_id = accounts[0]["id"] if accounts else ""
+        secrets_doc["default_account_id"] = default_id
+    password = ""
+    for acc in accounts:
+        if acc.get("id") == default_id:
+            password = acc.get("password") or ""
+            break
+    secrets_doc["windows_password"] = password
 
 
 def _encrypt_secrets(secrets_doc: dict) -> dict:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    _sync_default_password(secrets_doc)
+    accounts = []
+    for acc in secrets_doc.get("windows_accounts") or []:
+        accounts.append({
+            "id": acc["id"],
+            "username": acc.get("username") or "",
+            "password": acc.get("password") or "",
+            "type_username": bool(acc.get("type_username")),
+            "updated_at": acc.get("updated_at"),
+        })
     payload = {
         "vnc_password": secrets_doc.get("vnc_password") or "",
         "windows_password": secrets_doc.get("windows_password") or "",
         "windows_wake": secrets_doc.get("windows_wake") or DEFAULT_WAKE,
+        "windows_accounts": accounts,
+        "default_account_id": secrets_doc.get("default_account_id") or "",
     }
     nonce = secrets.token_bytes(12)
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -259,16 +311,47 @@ def _decrypt_raw(blob: dict) -> bytes:
         raise CryptoError("vnc credential failed authentication") from exc
 
 
+def _clean_account(item: dict, stamp: str | None) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    acc_id = str(item.get("id") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", acc_id):
+        return None
+    username = str(item.get("username") or "")
+    try:
+        username = normalize_username(username)
+    except ValueError:
+        return None
+    password = str(item.get("password") or "")
+    if password:
+        try:
+            password = normalize_windows_password(password)
+        except ValueError:
+            return None
+    updated = item.get("updated_at")
+    if not isinstance(updated, str):
+        updated = stamp
+    return {
+        "id": acc_id,
+        "username": username,
+        "password": password,
+        "type_username": bool(item.get("type_username")),
+        "updated_at": updated,
+    }
+
+
 def decrypt_secrets(blob: dict) -> dict:
-    """v1 plaintext is the VNC password alone. v2 is a JSON document."""
+    """v1 plaintext is the VNC password alone. v2 is a JSON document.
+
+    A v2 file that only has windows_password (no accounts list) becomes one
+    password-only account so older saves keep working.
+    """
     try:
         text = _decrypt_raw(blob).decode("utf-8")
         if blob.get("v") == 1:
-            return {
-                "vnc_password": normalize_password(text),
-                "windows_password": "",
-                "windows_wake": DEFAULT_WAKE,
-            }
+            doc = _empty_secrets()
+            doc["vnc_password"] = normalize_password(text)
+            return doc
         data = json.loads(text)
         if not isinstance(data, dict):
             raise ValueError("bad payload")
@@ -281,7 +364,34 @@ def decrypt_secrets(blob: dict) -> dict:
             vnc_pw = normalize_password(vnc_pw)
         if win_pw:
             win_pw = normalize_windows_password(win_pw)
-        return {"vnc_password": vnc_pw, "windows_password": win_pw, "windows_wake": wake}
+        stamp = blob.get("updated_at") if isinstance(blob.get("updated_at"), str) else None
+        accounts = []
+        raw_accounts = data.get("windows_accounts")
+        if isinstance(raw_accounts, list):
+            for item in raw_accounts:
+                cleaned = _clean_account(item, stamp)
+                if cleaned:
+                    accounts.append(cleaned)
+        if not accounts and win_pw:
+            accounts.append({
+                "id": "legacy",
+                "username": "",
+                "password": win_pw,
+                "type_username": False,
+                "updated_at": stamp,
+            })
+        default_id = str(data.get("default_account_id") or "")
+        if default_id not in {a["id"] for a in accounts}:
+            default_id = accounts[0]["id"] if accounts else ""
+        doc = {
+            "vnc_password": vnc_pw,
+            "windows_password": "",
+            "windows_wake": wake,
+            "windows_accounts": accounts,
+            "default_account_id": default_id,
+        }
+        _sync_default_password(doc)
+        return doc
     except (CryptoError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         if isinstance(exc, CryptoError):
             raise
@@ -336,11 +446,24 @@ def _read_blob() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _public_account(acc: dict, default_id: str) -> dict:
+    return {
+        "id": acc.get("id"),
+        "username": acc.get("username") or "",
+        "password_configured": bool(acc.get("password")),
+        "type_username": bool(acc.get("type_username")),
+        "is_default": acc.get("id") == default_id,
+        "updated_at": acc.get("updated_at") if isinstance(acc.get("updated_at"), str) else None,
+    }
+
+
 def _public_status(secrets_doc: dict | None, updated_at) -> dict:
     doc = secrets_doc or _empty_secrets()
     vnc_on = bool(doc.get("vnc_password"))
-    win_on = bool(doc.get("windows_password"))
     wake = doc.get("windows_wake") if doc.get("windows_wake") in WAKE_MODES else DEFAULT_WAKE
+    accounts = [_public_account(a, doc.get("default_account_id") or "")
+                for a in (doc.get("windows_accounts") or [])]
+    win_on = any(a["password_configured"] for a in accounts)
     return {
         "id": VNC_ID,
         "title": "nullwin1 VNC",
@@ -349,6 +472,8 @@ def _public_status(secrets_doc: dict | None, updated_at) -> dict:
         "vnc_password_configured": vnc_on,
         "windows_password_configured": win_on,
         "windows_wake": wake,
+        "default_account_id": doc.get("default_account_id") or "",
+        "windows_accounts": accounts,
         "updated_at": updated_at if isinstance(updated_at, str) else None,
     }
 
@@ -368,7 +493,9 @@ def status() -> dict:
 
 
 def _write_secrets(secrets_doc: dict) -> dict:
-    if not secrets_doc.get("vnc_password") and not secrets_doc.get("windows_password"):
+    _sync_default_password(secrets_doc)
+    accounts = secrets_doc.get("windows_accounts") or []
+    if not secrets_doc.get("vnc_password") and not accounts:
         try:
             cred_path().unlink()
         except FileNotFoundError:
@@ -378,8 +505,32 @@ def _write_secrets(secrets_doc: dict) -> dict:
     blob = _encrypt_secrets(secrets_doc)
     _atomic_write(cred_path(), blob)
     audit("credentials_saved", wake=secrets_doc.get("windows_wake") or DEFAULT_WAKE,
-          vnc=bool(secrets_doc.get("vnc_password")), windows=bool(secrets_doc.get("windows_password")))
+          vnc=bool(secrets_doc.get("vnc_password")), windows=len(accounts))
     return _public_status(secrets_doc, blob["updated_at"])
+
+
+def _upsert_default_password(secrets_doc: dict, password: str) -> None:
+    """Older clients send windows_password. Update the default account, or create one."""
+    password = normalize_windows_password(password)
+    accounts = secrets_doc.setdefault("windows_accounts", [])
+    default_id = secrets_doc.get("default_account_id") or ""
+    target = next((a for a in accounts if a.get("id") == default_id), None)
+    if target is None and accounts:
+        target = accounts[0]
+    if target is None:
+        target = {
+            "id": "legacy",
+            "username": "",
+            "password": password,
+            "type_username": False,
+            "updated_at": _now(),
+        }
+        accounts.append(target)
+        secrets_doc["default_account_id"] = target["id"]
+    else:
+        target["password"] = password
+        target["updated_at"] = _now()
+        secrets_doc["default_account_id"] = target["id"]
 
 
 def _present(body: dict, key: str) -> str | None:
@@ -406,15 +557,67 @@ def apply_update(body: dict) -> dict:
     win_in = _present(body, "windows_password")
     if vnc_in is not None:
         current["vnc_password"] = normalize_password(vnc_in)
+    if isinstance(body.get("remove_account_id"), str) and body.get("remove_account_id"):
+        rid = body["remove_account_id"]
+        current["windows_accounts"] = [a for a in current["windows_accounts"] if a["id"] != rid]
+    if isinstance(body.get("default_account_id"), str) and body.get("default_account_id"):
+        want = body["default_account_id"]
+        if any(a["id"] == want for a in current["windows_accounts"]):
+            current["default_account_id"] = want
+        else:
+            raise ValueError("no_account")
+    if isinstance(body.get("account"), dict):
+        _apply_account(current, body["account"])
     if win_in is not None:
-        current["windows_password"] = normalize_windows_password(win_in)
+        _upsert_default_password(current, win_in)
     if clear_vnc:
         current["vnc_password"] = ""
     if clear_win:
-        current["windows_password"] = ""
+        current["windows_accounts"] = []
+        current["default_account_id"] = ""
     if body.get("windows_wake") not in (None, ""):
         current["windows_wake"] = normalize_wake(body.get("windows_wake"))
+    _sync_default_password(current)
     return _write_secrets(current)
+
+
+def _apply_account(secrets_doc: dict, spec: dict) -> None:
+    accounts = secrets_doc.setdefault("windows_accounts", [])
+    acc_id = str(spec.get("id") or "").strip()
+    existing = next((a for a in accounts if a["id"] == acc_id), None) if acc_id else None
+    if existing:
+        if "username" in spec:
+            existing["username"] = normalize_username(spec.get("username") if isinstance(spec.get("username"), str) else "")
+        if "type_username" in spec:
+            existing["type_username"] = bool(spec.get("type_username"))
+        if existing["type_username"] and not existing["username"]:
+            raise ValueError("invalid_username")
+        password = spec.get("password")
+        if isinstance(password, str) and password != "":
+            existing["password"] = normalize_windows_password(password)
+        existing["updated_at"] = _now()
+        if spec.get("make_default"):
+            secrets_doc["default_account_id"] = existing["id"]
+        return
+    username = normalize_username(spec.get("username") if isinstance(spec.get("username"), str) else "")
+    type_username = bool(spec.get("type_username"))
+    if type_username and not username:
+        raise ValueError("invalid_username")
+    password = spec.get("password")
+    if not isinstance(password, str) or password == "":
+        raise ValueError("invalid_windows_password")
+    if len(accounts) >= MAX_WINDOWS_ACCOUNTS:
+        raise ValueError("too_many_accounts")
+    new_id = secrets.token_hex(8)
+    accounts.append({
+        "id": new_id,
+        "username": username,
+        "password": normalize_windows_password(password),
+        "type_username": type_username,
+        "updated_at": _now(),
+    })
+    if spec.get("make_default") or not secrets_doc.get("default_account_id"):
+        secrets_doc["default_account_id"] = new_id
 
 
 def save_password(password: str) -> dict:
@@ -437,11 +640,33 @@ def load_password() -> bytes:
     return secrets_doc["vnc_password"].encode("latin-1")
 
 
-def load_windows_login() -> tuple[str, str]:
-    secrets_doc, _updated = _load_secrets()
-    if not secrets_doc.get("windows_password"):
+def resolve_windows_account(secrets_doc: dict, account_id: str = "") -> dict:
+    accounts = secrets_doc.get("windows_accounts") or []
+    chosen = None
+    if account_id:
+        chosen = next((a for a in accounts if a.get("id") == account_id), None)
+        if chosen is None:
+            raise NoAccount("no_account")
+    else:
+        default_id = secrets_doc.get("default_account_id") or ""
+        chosen = next((a for a in accounts if a.get("id") == default_id), None)
+        if chosen is None and len(accounts) == 1:
+            chosen = accounts[0]
+    if chosen is None or not chosen.get("password"):
         raise PasswordMissing()
-    return secrets_doc["windows_password"], secrets_doc["windows_wake"]
+    return chosen
+
+
+def load_windows_login(account_id: str = "") -> dict:
+    secrets_doc, _updated = _load_secrets()
+    account = resolve_windows_account(secrets_doc, account_id)
+    return {
+        "password": account["password"],
+        "wake": secrets_doc.get("windows_wake") or DEFAULT_WAKE,
+        "username": account.get("username") or "",
+        "type_username": bool(account.get("type_username")),
+        "id": account.get("id") or "",
+    }
 
 
 def key_event(down: bool, keysym: int) -> bytes:
@@ -475,7 +700,15 @@ def _char_frames(ch: str) -> list[bytes]:
     return [key_event(True, keysym), key_event(False, keysym)]
 
 
-def plan_windows_login(password: str, wake: str) -> list[tuple[bytes, float]]:
+def _type_text(text: str) -> list[tuple[bytes, float]]:
+    planned: list[tuple[bytes, float]] = []
+    for ch in text:
+        planned.extend(_pause_last(_char_frames(ch), KEY_PAUSE))
+    return planned
+
+
+def plan_windows_login(password: str, wake: str, username: str = "",
+                       type_username: bool = False) -> list[tuple[bytes, float]]:
     """KeyEvent frames and the pause after each one. Password is not logged."""
     wake = normalize_wake(wake)
     password = normalize_windows_password(password)
@@ -495,8 +728,16 @@ def plan_windows_login(password: str, wake: str) -> list[tuple[bytes, float]]:
             [key_event(True, XK_SPACE), key_event(False, XK_SPACE)],
             WAKE_PAUSE["space"],
         ))
-    for ch in password:
-        planned.extend(_pause_last(_char_frames(ch), KEY_PAUSE))
+    if type_username:
+        typed_name = normalize_username(username)
+        if not typed_name:
+            raise ValueError("invalid_username")
+        planned.extend(_type_text(typed_name))
+        planned.extend(_pause_last(
+            [key_event(True, XK_TAB), key_event(False, XK_TAB)],
+            KEY_PAUSE,
+        ))
+    planned.extend(_type_text(password))
     planned.extend(_pause_last(
         [key_event(True, XK_RETURN), key_event(False, XK_RETURN)],
         0.0,
@@ -533,16 +774,17 @@ def unregister_live(conn_id: str, live: LiveVnc | None) -> None:
             _live.pop(conn_id, None)
 
 
-def windows_login(conn_id: str, owner_id: str, sleeper=time.sleep) -> None:
-    """Type the saved Windows password into one live upstream VNC socket."""
+def windows_login(conn_id: str, owner_id: str, account_id: str = "", sleeper=time.sleep) -> None:
+    """Type one saved Windows account into the live upstream VNC socket."""
     with _live_guard:
         live = _live.get(conn_id)
         if not live or live.closed or live.owner_id != owner_id:
             raise LookupError("no_connection")
         upstream = live.upstream
         lock = live.lock
-    password, wake = load_windows_login()
-    planned = plan_windows_login(password, wake)
+    login = load_windows_login(account_id)
+    planned = plan_windows_login(
+        login["password"], login["wake"], login["username"], login["type_username"])
     try:
         with lock:
             if live.closed:
@@ -553,7 +795,7 @@ def windows_login(conn_id: str, owner_id: str, sleeper=time.sleep) -> None:
                     sleeper(pause)
     except OSError as exc:
         raise ConnectionError("vnc closed") from exc
-    audit("windows_login_sent", wake=wake)
+    audit("windows_login_sent", wake=login["wake"], account=login["id"], user=login["username"])
 
 
 def ws_accept(key: str) -> str:

@@ -7,11 +7,17 @@
 #nullwin1-settings.hidden { display: none; }
 #nullwin1-settings .card { width: min(440px, 100%); max-height: min(90vh, 640px); overflow: auto; background: #121821; color: #e6edf3; border: 1px solid #2a3442; border-radius: 16px; padding: 18px 18px 16px; box-shadow: 0 24px 80px rgba(0,0,0,.45); }
 #nullwin1-settings h2 { margin: 0; font-size: 1.15rem; }
+#nullwin1-settings h3 { margin: 16px 0 6px; font-size: .95rem; }
 #nullwin1-settings .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 #nullwin1-settings p { color: #8b98a5; font-size: .9rem; }
 #nullwin1-settings label { display: grid; gap: 6px; margin: 12px 0; color: #8b98a5; font-size: .9rem; }
 #nullwin1-settings input, #nullwin1-settings select { min-height: 44px; padding: 10px 12px; border-radius: 10px; border: 1px solid #2a3442; background: #0e141b; color: #e6edf3; font: inherit; }
-#nullwin1-settings .row { display: flex; flex-wrap: wrap; gap: 8px; }
+#nullwin1-settings .row { display: flex; flex-wrap: nowrap; gap: 8px; align-items: center; }
+#nullwin1-settings .acct { border: 1px solid #2a3442; border-radius: 12px; padding: 10px; margin: 8px 0; }
+#nullwin1-settings .acct-name { font-weight: 650; color: #e6edf3; }
+#nullwin1-settings .acct-meta { color: #8b98a5; font-size: .85rem; margin: 4px 0 8px; }
+#nullwin1-settings .check { display: flex; align-items: center; gap: 8px; margin: 8px 0; color: #e6edf3; }
+#nullwin1-settings .check input { min-height: 0; width: 18px; height: 18px; }
 #nullwin1-settings button { min-height: 44px; padding: 8px 14px; border-radius: 10px; border: 1px solid #2a3442; background: #1a2330; color: #e6edf3; font: inherit; cursor: pointer; }
 #nullwin1-settings button.primary { background: #2a4f86; border-color: #6ea8fe; }
 #nullwin1-settings .err { color: #f07178; min-height: 1.2em; }
@@ -45,14 +51,18 @@
           <h2 id="nullwin1-settings-title">Auto-login settings</h2>
           <button type="button" id="nullwin1-settings-close" aria-label="Close">Close</button>
         </div>
-        <p id="nullwin1-settings-lead">Passwords are encrypted on the server. Leave a password blank to keep the one already saved. They are not shown again.</p>
+        <p id="nullwin1-settings-lead">Passwords stay on the server. This screen shows whether each one is saved, and the Windows username, never the password itself.</p>
         <p id="nullwin1-settings-state" role="status">Checking…</p>
-        <label>VNC password (8 characters max)
-          <input id="nullwin1-settings-pw" type="password" maxlength="8" autocomplete="new-password" spellcheck="false" />
+        <h3>VNC</h3>
+        <p id="nullwin1-vnc-status">VNC password: Not set</p>
+        <label>New VNC password (8 characters max)
+          <input id="nullwin1-settings-pw" type="password" maxlength="8" autocomplete="new-password" spellcheck="false" placeholder="Leave blank to keep the saved password" />
         </label>
-        <label>Windows password
-          <input id="nullwin1-settings-win" type="password" maxlength="127" autocomplete="new-password" spellcheck="false" />
-        </label>
+        <div class="row hscroll">
+          <button type="button" id="nullwin1-settings-save-vnc">Update VNC password</button>
+          <button type="button" id="nullwin1-settings-clear-vnc">Clear VNC password</button>
+        </div>
+        <h3>Windows accounts</h3>
         <label>Lock-screen wake
           <select id="nullwin1-settings-wake">
             <option value="ctrl_alt_del">Ctrl+Alt+Del (Windows Server)</option>
@@ -60,24 +70,36 @@
             <option value="none">None (password box already focused)</option>
           </select>
         </label>
+        <div class="row hscroll"><button type="button" id="nullwin1-settings-save-wake">Save wake</button></div>
+        <div id="nullwin1-accounts"></div>
+        <h3 id="nullwin1-account-heading">Add Windows account</h3>
+        <label>Username
+          <input id="nullwin1-settings-user" type="text" maxlength="64" autocomplete="off" spellcheck="false" />
+        </label>
+        <label>Password
+          <input id="nullwin1-settings-win" type="password" maxlength="127" autocomplete="new-password" spellcheck="false" placeholder="Leave blank when editing to keep the saved password" />
+        </label>
+        <label class="check"><input id="nullwin1-settings-typeuser" type="checkbox" /> Type username, Tab, then password</label>
+        <label class="check"><input id="nullwin1-settings-default" type="checkbox" checked /> Use as the 1-click default</label>
+        <div class="row hscroll">
+          <button type="button" class="primary" id="nullwin1-settings-save-account">Add account</button>
+          <button type="button" id="nullwin1-settings-cancel-edit" class="hidden">Cancel edit</button>
+        </div>
         <label>Authenticator code
           <input id="nullwin1-settings-code" type="text" inputmode="numeric" maxlength="14" autocomplete="one-time-code" spellcheck="false" />
         </label>
         <p id="nullwin1-settings-err" class="err" role="alert"></p>
-        <div class="row hscroll">
-          <button type="button" class="primary" id="nullwin1-settings-save">Save</button>
-          <button type="button" id="nullwin1-settings-clear-vnc">Clear VNC password</button>
-          <button type="button" id="nullwin1-settings-clear-win">Clear Windows password</button>
-        </div>
       </div>`;
     document.body.appendChild(root);
     root.addEventListener("click", (ev) => {
       if (ev.target === root) close();
     });
     root.querySelector("#nullwin1-settings-close").addEventListener("click", close);
-    root.querySelector("#nullwin1-settings-save").addEventListener("click", save);
+    root.querySelector("#nullwin1-settings-save-vnc").addEventListener("click", saveVnc);
     root.querySelector("#nullwin1-settings-clear-vnc").addEventListener("click", () => clearField("vnc"));
-    root.querySelector("#nullwin1-settings-clear-win").addEventListener("click", () => clearField("windows"));
+    root.querySelector("#nullwin1-settings-save-wake").addEventListener("click", saveWake);
+    root.querySelector("#nullwin1-settings-save-account").addEventListener("click", saveAccount);
+    root.querySelector("#nullwin1-settings-cancel-edit").addEventListener("click", cancelEdit);
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape" && !root.classList.contains("hidden")) close();
     });
@@ -89,10 +111,23 @@
   function close() {
     const root = document.getElementById("nullwin1-settings");
     if (root) root.classList.add("hidden");
-    const pw = document.getElementById("nullwin1-settings-pw");
-    const win = document.getElementById("nullwin1-settings-win");
-    if (pw) pw.value = "";
-    if (win) win.value = "";
+    ["nullwin1-settings-pw", "nullwin1-settings-win", "nullwin1-settings-user"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    });
+    cancelEdit();
+  }
+
+  let editingId = "";
+
+  function cancelEdit() {
+    editingId = "";
+    const heading = document.getElementById("nullwin1-account-heading");
+    const button = document.getElementById("nullwin1-settings-save-account");
+    const cancel = document.getElementById("nullwin1-settings-cancel-edit");
+    if (heading) heading.textContent = "Add Windows account";
+    if (button) button.textContent = "Add account";
+    if (cancel) cancel.classList.add("hidden");
   }
 
   function setErr(text) {
@@ -102,16 +137,71 @@
 
   function paint(data) {
     const el = document.getElementById("nullwin1-settings-state");
+    const vncStatus = document.getElementById("nullwin1-vnc-status");
     const wake = document.getElementById("nullwin1-settings-wake");
+    const list = document.getElementById("nullwin1-accounts");
     if (!el) return;
     const vncOn = !!(data && (data.vnc_password_configured || data.configured));
-    const winOn = !!(data && data.windows_password_configured);
+    const accounts = (data && data.windows_accounts) || [];
     const mode = (data && data.windows_wake) || "ctrl_alt_del";
-    if (wake && wake.value !== mode) wake.value = mode;
-    const when = data && data.updated_at ? " · updated " + data.updated_at : "";
-    el.textContent = (vncOn ? "VNC password saved" : "No VNC password saved")
-      + " · " + (winOn ? "Windows password saved" : "No Windows password saved")
-      + when;
+    if (wake && document.activeElement !== wake) wake.value = mode;
+    if (vncStatus) vncStatus.textContent = vncOn ? "VNC password: Saved" : "VNC password: Not set";
+    el.textContent = accounts.length
+      ? accounts.length + " Windows account" + (accounts.length === 1 ? "" : "s")
+      : "No Windows accounts saved";
+    if (!list) return;
+    list.replaceChildren();
+    if (!accounts.length) {
+      const empty = document.createElement("p");
+      empty.textContent = "No Windows accounts yet.";
+      list.appendChild(empty);
+      return;
+    }
+    for (const account of accounts) {
+      const card = document.createElement("div");
+      card.className = "acct";
+      const name = document.createElement("div");
+      name.className = "acct-name";
+      name.textContent = account.username || "Saved account";
+      const meta = document.createElement("div");
+      meta.className = "acct-meta";
+      const bits = [
+        account.password_configured ? "Password: Saved" : "Password: Not set",
+        account.is_default ? "Default" : "",
+        account.type_username ? "Types username, Tab, password" : "Password only",
+      ].filter(Boolean);
+      meta.textContent = bits.join(" · ");
+      const row = document.createElement("div");
+      row.className = "row hscroll";
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.textContent = "Edit";
+      edit.addEventListener("click", () => beginEdit(account));
+      const makeDefault = document.createElement("button");
+      makeDefault.type = "button";
+      makeDefault.textContent = "Set default";
+      makeDefault.disabled = !!account.is_default;
+      makeDefault.addEventListener("click", () => postBody({ default_account_id: account.id }));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "Remove";
+      remove.addEventListener("click", () => removeAccount(account));
+      row.append(edit, makeDefault, remove);
+      card.append(name, meta, row);
+      list.appendChild(card);
+    }
+  }
+
+  function beginEdit(account) {
+    editingId = account.id;
+    document.getElementById("nullwin1-account-heading").textContent = "Edit " + (account.username || "account");
+    document.getElementById("nullwin1-settings-save-account").textContent = "Save account";
+    document.getElementById("nullwin1-settings-cancel-edit").classList.remove("hidden");
+    document.getElementById("nullwin1-settings-user").value = account.username || "";
+    document.getElementById("nullwin1-settings-win").value = "";
+    document.getElementById("nullwin1-settings-typeuser").checked = !!account.type_username;
+    document.getElementById("nullwin1-settings-default").checked = !!account.is_default;
+    document.getElementById("nullwin1-settings-user").focus();
   }
 
   async function fetchStatus() {
@@ -148,24 +238,18 @@
     return res;
   }
 
-  async function save() {
+  async function postBody(body, keepOpen) {
     setErr("");
-    const vnc = document.getElementById("nullwin1-settings-pw").value;
-    const win = document.getElementById("nullwin1-settings-win").value;
-    const wake = document.getElementById("nullwin1-settings-wake").value;
     const code = codeValue();
     if (!code) {
       setErr("Enter the code from your authenticator app.");
-      return;
+      return null;
     }
     const stepped = await stepUp(code);
     if (!stepped.ok) {
       setErr(stepped.data.message || "Authenticator code was not accepted.");
-      return;
+      return null;
     }
-    const body = { windows_wake: wake };
-    if (vnc) body.vnc_password = vnc;
-    if (win) body.windows_password = win;
     const r = await fetch("/api/vnc/nullwin1", {
       method: "POST",
       credentials: "include",
@@ -173,17 +257,56 @@
       body: JSON.stringify(body),
     });
     const data = await r.json().catch(() => ({}));
-    document.getElementById("nullwin1-settings-pw").value = "";
-    document.getElementById("nullwin1-settings-win").value = "";
     document.getElementById("nullwin1-settings-code").value = "";
     if (!r.ok) {
       setErr(data.message || data.error || "Could not save.");
-      return;
+      return null;
     }
     paint(data);
-    const cb = onChange;
-    close();
-    if (cb) cb(data);
+    if (onChange) onChange(data);
+    if (!keepOpen) close();
+    return data;
+  }
+
+  async function saveVnc() {
+    const vnc = document.getElementById("nullwin1-settings-pw").value;
+    if (!vnc) {
+      setErr("Enter a new VNC password, or use Clear.");
+      return;
+    }
+    const data = await postBody({ vnc_password: vnc }, true);
+    if (data) document.getElementById("nullwin1-settings-pw").value = "";
+  }
+
+  async function saveWake() {
+    await postBody({ windows_wake: document.getElementById("nullwin1-settings-wake").value }, true);
+  }
+
+  async function saveAccount() {
+    const username = document.getElementById("nullwin1-settings-user").value;
+    const password = document.getElementById("nullwin1-settings-win").value;
+    if (!editingId && !password) {
+      setErr("Enter the Windows password.");
+      return;
+    }
+    const account = {
+      username: username,
+      type_username: document.getElementById("nullwin1-settings-typeuser").checked,
+      make_default: document.getElementById("nullwin1-settings-default").checked,
+    };
+    if (password) account.password = password;
+    if (editingId) account.id = editingId;
+    const data = await postBody({ account: account }, true);
+    if (!data) return;
+    document.getElementById("nullwin1-settings-user").value = "";
+    document.getElementById("nullwin1-settings-win").value = "";
+    cancelEdit();
+  }
+
+  async function removeAccount(account) {
+    const label = account.username || "this account";
+    if (!window.confirm("Remove " + label + "?")) return;
+    await postBody({ remove_account_id: account.id }, true);
   }
 
   async function clearField(which) {
@@ -225,12 +348,12 @@
     if (opts && opts.required) {
       lead.textContent = "nullwin1 needs a VNC password before it can connect. It is encrypted on the server and is not kept in the browser.";
     } else if (opts && opts.focus === "windows") {
-      lead.textContent = "Save the Windows password to use Windows Sign-In. Leave the VNC password blank to keep the one already saved.";
+      lead.textContent = "Add a Windows username and password. The password is stored on the server and is not shown again.";
     }
     root.classList.remove("hidden");
     refresh().then(() => {
       const target = opts && opts.focus === "windows"
-        ? document.getElementById("nullwin1-settings-win")
+        ? document.getElementById("nullwin1-settings-user")
         : (opts && opts.required ? document.getElementById("nullwin1-settings-pw") : null);
       if (target) target.focus();
     });
