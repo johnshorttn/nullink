@@ -4,10 +4,12 @@ The proxy must pick security type 2 from UltraVNC's list (17, 117, 2) and
 answer the DES challenge itself. The browser is only offered type None.
 """
 import base64
+import json
 import os
 import socket
 import stat
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -217,13 +219,97 @@ class VncCryptoTests(unittest.TestCase):
             vnc_win.load_password()
         audit = (self.data / "vnc_audit.jsonl").read_text()
         self.assertNotIn(PASSWORD, audit)
-        self.assertIn("password_saved", audit)
+        self.assertIn("credentials_saved", audit)
         self.assertIn("password_cleared", audit)
 
     def test_rejects_long_password(self):
         with self.assertRaises(ValueError):
             vnc_win.save_password("ninechars")
         self.assertFalse(vnc_win.cred_path().exists())
+
+    def test_legacy_v1_blob_is_vnc_only(self):
+        nonce = b"\x11" * 12
+        ct = AESGCM(vnc_win.vnc_subkey()).encrypt(nonce, PASSWORD.encode(), vnc_win.VNC_AAD)
+        vnc_win.cred_path().parent.mkdir(parents=True, exist_ok=True)
+        vnc_win.cred_path().write_text(json.dumps({
+            "v": 1, "alg": "AES-256-GCM",
+            "n": base64.b64encode(nonce).decode(),
+            "c": base64.b64encode(ct).decode(),
+            "updated_at": "2020-01-01T00:00:00Z",
+        }), encoding="utf-8")
+        self.assertEqual(vnc_win.load_password(), PASSWORD.encode())
+        st = vnc_win.status()
+        self.assertTrue(st["configured"])
+        self.assertTrue(st["vnc_password_configured"])
+        self.assertFalse(st["windows_password_configured"])
+        self.assertEqual(st["windows_wake"], "ctrl_alt_del")
+        self.assertNotIn(PASSWORD, json.dumps(st))
+
+    def test_passwords_update_and_clear_independently(self):
+        vnc_win.apply_update({"vnc_password": PASSWORD, "windows_wake": "ctrl_alt_del"})
+        vnc_win.apply_update({"windows_password": "WinPass1!", "windows_wake": "space"})
+        raw = vnc_win.cred_path().read_text(encoding="utf-8")
+        self.assertNotIn(PASSWORD, raw)
+        self.assertNotIn("WinPass1!", raw)
+        secrets_doc = vnc_win.decrypt_secrets(json.loads(raw))
+        self.assertEqual(secrets_doc["vnc_password"], PASSWORD)
+        self.assertEqual(secrets_doc["windows_password"], "WinPass1!")
+        self.assertEqual(secrets_doc["windows_wake"], "space")
+        st = vnc_win.status()
+        self.assertTrue(st["vnc_password_configured"])
+        self.assertTrue(st["windows_password_configured"])
+        self.assertEqual(st["windows_wake"], "space")
+        self.assertNotIn(PASSWORD, json.dumps(st))
+        self.assertNotIn("WinPass1!", json.dumps(st))
+        vnc_win.apply_update({"clear_windows_password": True})
+        self.assertEqual(vnc_win.load_password(), PASSWORD.encode())
+        self.assertFalse(vnc_win.status()["windows_password_configured"])
+        self.assertTrue(vnc_win.status()["vnc_password_configured"])
+        vnc_win.apply_update({"vnc_password": "otherpw"})
+        secrets_doc = vnc_win.decrypt_secrets(json.loads(vnc_win.cred_path().read_text()))
+        self.assertEqual(secrets_doc["vnc_password"], "otherpw")
+        self.assertEqual(secrets_doc["windows_password"], "")
+        vnc_win.apply_update({"clear_vnc_password": True})
+        self.assertFalse(vnc_win.cred_path().exists())
+
+    def _events(self, plan):
+        out = []
+        for frame, pause in plan:
+            self.assertEqual(len(frame), 8)
+            self.assertEqual(frame[0], 4)
+            out.append((frame[1], int.from_bytes(frame[4:8], "big"), pause))
+        return out
+
+    def test_login_plan_wake_modes_and_shift(self):
+        none = self._events(vnc_win.plan_windows_login("A!", "none"))
+        self.assertEqual(none, [
+            (1, vnc_win.XK_SHIFT_L, 0.0),
+            (1, ord("a"), 0.0),
+            (0, ord("a"), 0.0),
+            (0, vnc_win.XK_SHIFT_L, vnc_win.KEY_PAUSE),
+            (1, vnc_win.XK_SHIFT_L, 0.0),
+            (1, ord("1"), 0.0),
+            (0, ord("1"), 0.0),
+            (0, vnc_win.XK_SHIFT_L, vnc_win.KEY_PAUSE),
+            (1, vnc_win.XK_RETURN, 0.0),
+            (0, vnc_win.XK_RETURN, 0.0),
+        ])
+        space = self._events(vnc_win.plan_windows_login("a", "space"))
+        self.assertEqual(space[0], (1, vnc_win.XK_SPACE, 0.0))
+        self.assertEqual(space[1], (0, vnc_win.XK_SPACE, 0.6))
+        self.assertEqual(space[2:4], [(1, ord("a"), 0.0), (0, ord("a"), vnc_win.KEY_PAUSE)])
+        cad = self._events(vnc_win.plan_windows_login("a", "ctrl_alt_del"))
+        self.assertEqual(cad[:6], [
+            (1, vnc_win.XK_CONTROL_L, 0.0),
+            (1, vnc_win.XK_ALT_L, 0.0),
+            (1, vnc_win.XK_DELETE, 0.0),
+            (0, vnc_win.XK_DELETE, 0.0),
+            (0, vnc_win.XK_ALT_L, 0.0),
+            (0, vnc_win.XK_CONTROL_L, 0.8),
+        ])
+        plain = self._events(vnc_win.plan_windows_login("b", "none"))
+        self.assertEqual(plain[0], (1, ord("b"), 0.0))
+        self.assertNotIn(vnc_win.XK_SHIFT_L, [item[1] for item in plain])
 
 
 class VncHttpTests(AuthBase):
@@ -254,12 +340,12 @@ class VncHttpTests(AuthBase):
         return self.req("/api/auth/stepup", "POST", {"code": code}, cookie=self.owner,
                         headers={"Origin": ORIGIN})
 
-    def open_ws(self, cookie=None, origin=ORIGIN, upgrade=True):
+    def open_ws(self, cookie=None, origin=ORIGIN, upgrade=True, path="/vnc/nullwin1/ws"):
         sock = socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=8)
         sock.settimeout(8)
         key = base64.b64encode(os.urandom(16)).decode()
         lines = [
-            "GET /vnc/nullwin1/ws HTTP/1.1",
+            f"GET {path} HTTP/1.1",
             f"Host: {HTTPS_HOST}",
             "X-Forwarded-For: 198.51.100.10",
             "X-Forwarded-Proto: https",
@@ -457,6 +543,201 @@ class VncHttpTests(AuthBase):
                 sock.close()
         self.assertTrue(mock.finished.wait(5))
         self.assertIsNone(mock.selected)
+
+    def test_http_fields_are_independent_and_stepup_gated(self):
+        self.age_stepup(600)
+        st, _, js, _ = self.req("/api/vnc/nullwin1", "POST", {"windows_password": "WinPass1!"},
+                                cookie=self.owner, headers={"Origin": ORIGIN})
+        self.assertEqual(st, 403, js)
+        self.assertEqual(js["error"], "step_up_required")
+        st, _, js, _ = self.stepup(totp_code(1))
+        self.assertEqual(st, 200, js)
+        st, _, js, raw = self.req(
+            "/api/vnc/nullwin1", "POST",
+            {"vnc_password": PASSWORD, "windows_password": "WinPass1!", "windows_wake": "space"},
+            cookie=self.owner, headers={"Origin": ORIGIN})
+        self.assertEqual(st, 200, js)
+        self.assertTrue(js["configured"])
+        self.assertTrue(js["vnc_password_configured"])
+        self.assertTrue(js["windows_password_configured"])
+        self.assertEqual(js["windows_wake"], "space")
+        self.assertNotIn("WinPass1!", raw.decode())
+        self.assertNotIn(PASSWORD, raw.decode())
+        self.assertNotIn("WinPass1!", vnc_win.cred_path().read_text(encoding="utf-8"))
+        self.age_stepup(600)
+        st, _, js, _ = self.req("/api/vnc/nullwin1", "POST", {"clear_windows_password": True},
+                                cookie=self.owner, headers={"Origin": ORIGIN})
+        self.assertEqual(st, 403, js)
+        st, _, js, _ = self.stepup("ABCDE-23456")
+        self.assertEqual(st, 200, js)
+        st, _, js, _ = self.req("/api/vnc/nullwin1", "POST", {"clear_windows_password": True},
+                                cookie=self.owner, headers={"Origin": ORIGIN})
+        self.assertEqual(st, 200, js)
+        self.assertFalse(js["windows_password_configured"])
+        self.assertTrue(js["vnc_password_configured"])
+        secrets_doc = vnc_win.decrypt_secrets(json.loads(vnc_win.cred_path().read_text(encoding="utf-8")))
+        self.assertEqual(secrets_doc["vnc_password"], PASSWORD)
+        self.assertEqual(secrets_doc["windows_password"], "")
+
+    def test_windows_login_rejected_without_a_session(self):
+        st, _, js, raw = self.req("/api/vnc/nullwin1/windows-login", "POST",
+                                  {"connection": "abcdef12345678"}, headers={"Origin": ORIGIN})
+        self.assertEqual(st, 401, js)
+        self.assertNotIn(b"password", raw.lower())
+
+    def test_windows_login_injects_key_events(self):
+        st, _, js, _ = self.req(
+            "/api/vnc/nullwin1", "POST",
+            {"vnc_password": PASSWORD, "windows_password": "A!", "windows_wake": "ctrl_alt_del"},
+            cookie=self.owner, headers={"Origin": ORIGIN})
+        self.assertEqual(st, 200, js)
+        st, _, js, _ = self.req("/api/vnc/nullwin1/windows-login", "POST",
+                                {"connection": "missing-connection"},
+                                cookie=self.owner, headers={"Origin": ORIGIN})
+        self.assertEqual(st, 404, js)
+        st, _, js, _ = self.req("/api/vnc/nullwin1/windows-login", "POST",
+                                {"connection": "missing-connection"}, cookie=self.owner)
+        self.assertEqual(st, 403, js)
+        self.assertEqual(js["error"], "bad_origin")
+
+        mock = CaptureRfb()
+        mock.start()
+        self.assertTrue(mock.ready.wait(2))
+        conn = "conn-token-abc123"
+        sock = None
+        try:
+            with patch.object(vnc_win, "nullwin1_target", lambda: ("127.0.0.1", mock.port)):
+                sock, status, _head, rest = self.open_ws(
+                    cookie=self.owner, path=f"/vnc/nullwin1/ws?c={conn}")
+                self.assertEqual(status, 101, _head)
+                ws = ClientWS(sock, rest)
+                self.assertEqual(ws.recv_exact(12), b"RFB 003.008\n")
+                ws.send(0x2, b"RFB 003.008\n")
+                self.assertEqual(ws.recv_exact(2), bytes((1, 1)))
+                ws.send(0x2, b"\x01")
+                self.assertEqual(ws.recv_exact(4), b"\x00\x00\x00\x00")
+
+                def push_mark():
+                    time.sleep(0.05)
+                    ws.send(0x2, b"MARK")
+
+                threading.Thread(target=push_mark, daemon=True).start()
+                st, _, js, raw = self.req(
+                    "/api/vnc/nullwin1/windows-login", "POST", {"connection": conn},
+                    cookie=self.owner, headers={"Origin": ORIGIN})
+                self.assertEqual(st, 200, js)
+                self.assertTrue(js["sent"])
+                self.assertNotIn(b"A!", raw)
+                vnc_win.apply_update({"windows_password": "a", "windows_wake": "space"})
+                st, _, js, _ = self.req(
+                    "/api/vnc/nullwin1/windows-login", "POST", {"connection": conn},
+                    cookie=self.owner, headers={"Origin": ORIGIN})
+                self.assertEqual(st, 200, js)
+                vnc_win.apply_update({"windows_password": "b", "windows_wake": "none"})
+                self.age_stepup(600)
+                st, _, js, _ = self.req(
+                    "/api/vnc/nullwin1/windows-login", "POST", {"connection": conn},
+                    cookie=self.owner, headers={"Origin": ORIGIN})
+                self.assertEqual(st, 200, js)
+                self.assertNotEqual(js.get("error"), "step_up_required")
+        finally:
+            if sock is not None:
+                sock.close()
+        self.assertTrue(mock.finished.wait(6))
+        self.assertIsNone(mock.error, mock.error)
+        self.assertEqual(mock.selected, 2)
+        self.assertEqual(mock.response, DES_RESPONSE)
+        events, marks = _parse_login_stream(bytes(mock.buf))
+        self.assertEqual(marks, 1)
+        self.assertEqual(events, [
+            (1, vnc_win.XK_CONTROL_L), (1, vnc_win.XK_ALT_L), (1, vnc_win.XK_DELETE),
+            (0, vnc_win.XK_DELETE), (0, vnc_win.XK_ALT_L), (0, vnc_win.XK_CONTROL_L),
+            (1, vnc_win.XK_SHIFT_L), (1, ord("a")), (0, ord("a")), (0, vnc_win.XK_SHIFT_L),
+            (1, vnc_win.XK_SHIFT_L), (1, ord("1")), (0, ord("1")), (0, vnc_win.XK_SHIFT_L),
+            (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
+            (1, vnc_win.XK_SPACE), (0, vnc_win.XK_SPACE),
+            (1, ord("a")), (0, ord("a")),
+            (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
+            (1, ord("b")), (0, ord("b")),
+            (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
+        ])
+        audit = (server.DATA / "vnc_audit.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("A!", audit)
+        self.assertNotIn(PASSWORD, audit)
+
+
+class CaptureRfb(threading.Thread):
+    """RFB 003.008 peer that records every byte after a successful type-2 auth."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.selected = None
+        self.response = None
+        self.buf = bytearray()
+        self.error = None
+        self.ready = threading.Event()
+        self.finished = threading.Event()
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.srv.settimeout(8)
+
+    def run(self):
+        self.ready.set()
+        conn = None
+        try:
+            conn, _ = self.srv.accept()
+            conn.settimeout(8)
+            conn.sendall(vnc_win.RFB_VERSION)
+            ver = _recvall(conn, 12)
+            if ver != vnc_win.RFB_VERSION:
+                raise AssertionError("client version " + repr(ver))
+            conn.sendall(bytes((3, 17, 117, 2)))
+            self.selected = _recvall(conn, 1)[0]
+            conn.sendall(CHALLENGE)
+            self.response = _recvall(conn, 16)
+            conn.sendall(b"\x00\x00\x00\x00")
+            conn.settimeout(3)
+            while True:
+                try:
+                    chunk = conn.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                self.buf += chunk
+        except Exception as exc:
+            self.error = exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            try:
+                self.srv.close()
+            except OSError:
+                pass
+            self.finished.set()
+
+
+def _parse_login_stream(buf: bytes):
+    events = []
+    marks = 0
+    i = 0
+    while i < len(buf):
+        if buf[i:i + 4] == b"MARK":
+            marks += 1
+            i += 4
+            continue
+        if i + 8 <= len(buf) and buf[i] == 4:
+            events.append((buf[i + 1], int.from_bytes(buf[i + 4:i + 8], "big")))
+            i += 8
+            continue
+        raise AssertionError("corrupt RFB at %s: %s" % (i, buf[i:i + 12].hex()))
+    return events, marks
 
 
 if __name__ == "__main__":

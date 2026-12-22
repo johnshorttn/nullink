@@ -11,6 +11,7 @@ const cadBtn = document.getElementById("vnc-cad");
 const connBtn = document.getElementById("vnc-conn");
 const fullBtn = document.getElementById("vnc-full");
 const settingsBtn = document.getElementById("vnc-settings");
+const winBtn = document.getElementById("vnc-win-login");
 const extra = document.getElementById("vnc-extra");
 const kbWrap = document.getElementById("vnc-kb-wrap");
 const kbInput = document.getElementById("vnc-kb");
@@ -18,6 +19,8 @@ const kbInput = document.getElementById("vnc-kb");
 let rfb = null;
 let scale = true;
 let wantConnect = false;
+let windowsConfigured = false;
+let connId = "";
 const sticky = { ControlLeft: false, AltLeft: false };
 const KB_PAD = 32;
 
@@ -37,9 +40,19 @@ function setStatus(text) {
   statusEl.textContent = text;
 }
 
+function newConnId() {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) out += alphabet[b % alphabet.length];
+  return out;
+}
+
 function wsUrl() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  return proto + "//" + location.host + "/vnc/nullwin1/ws";
+  connId = newConnId();
+  return proto + "//" + location.host + "/vnc/nullwin1/ws?c=" + connId;
 }
 
 function applyScale() {
@@ -53,6 +66,7 @@ function applyScale() {
 
 function setConnected(on) {
   cadBtn.disabled = !on;
+  if (winBtn) winBtn.disabled = !on;
   connBtn.textContent = on ? "Disconnect" : "Reconnect";
 }
 
@@ -97,19 +111,59 @@ function connect() {
   session.focus({ preventScroll: true });
 }
 
-function openSettings(required) {
+function noteWindows(data) {
+  windowsConfigured = !!(data && data.windows_password_configured);
+}
+
+function openSettings(required, focus) {
   const api = window.NullinkVncSettings;
   if (!api) return;
   api.open({
     required: !!required,
+    focus: focus || (required ? "vnc" : ""),
     onChange(data) {
-      if (data && data.configured) connect();
-      else if (!data || !data.configured) {
+      noteWindows(data);
+      if (data && data.configured) {
+        if (!rfb) connect();
+      } else if (!data || !data.configured) {
         disconnect();
         wantConnect = false;
-        setStatus("Password cleared. Auto-login settings can save a new one.");
+        setStatus("VNC password cleared. Auto-login settings can save a new one.");
       }
     },
+  });
+}
+
+if (winBtn) {
+  winBtn.addEventListener("click", async () => {
+    if (!windowsConfigured) {
+      setStatus("Save the Windows password, then press Windows Sign-In.");
+      openSettings(false, "windows");
+      return;
+    }
+    setStatus("Sending Windows sign-in...");
+    winBtn.disabled = true;
+    try {
+      const r = await fetch("/api/vnc/nullwin1/windows-login", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ connection: connId }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setStatus("Sent");
+      } else if (data.error === "windows_password_required") {
+        setStatus("Save the Windows password, then press Windows Sign-In.");
+        openSettings(false, "windows");
+      } else {
+        setStatus(data.message || data.error || "Windows sign-in failed");
+      }
+    } catch (_) {
+      setStatus("Windows sign-in failed");
+    } finally {
+      if (rfb) winBtn.disabled = false;
+    }
   });
 }
 
@@ -250,6 +304,7 @@ async function boot() {
     openSettings(true);
     return;
   }
+  noteWindows(res.data);
   if (!res.data.configured) {
     setStatus("Save the VNC password to connect.");
     connBtn.textContent = "Reconnect";
