@@ -18,8 +18,8 @@ Trust model
 * The phone pulls pending imports on Sync, decrypts one in memory, and only on Approve (K_dev = fingerprint) creates a
   normal E2E entry (server-chosen nothing: new id, ver 1, add-only), reads it back, then acks with a device/session
   signature carrying the read-back SHA-256. Only then is the sealed blob deleted. Reject deletes the blob too.
-  Imports can only create: there is no edit, delete or overwrite path, and add-only entries are refused for update or
-  delete on every route (phone writes, owner web, label rename).
+  Imports can only create: the import token has no edit, delete or overwrite path. After approve, the phone owner may
+  edit or delete the saved entry with a normal device-signed write. Owner web and label rename still refuse it.
 * Pending imports expire after 7 days (EXPIRY_SEC): a week covers a phone left at home over a weekend, and an
   unopened secret should not sit on the server longer. Expired blobs are purged (on every import call and hourly).
 * Audit (vault_audit.jsonl): import_submit / import_approve / import_ack / import_reject / import_expire /

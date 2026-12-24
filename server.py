@@ -998,13 +998,13 @@ def save_vault_snippet(entry: dict) -> dict:
     return res
 
 
-def delete_vault_snippet(vid: str) -> bool:
+def delete_vault_snippet(vid: str, allow_imported: bool = False) -> bool:
     fp = _vault_path(vid)
     if not fp or not fp.exists():
         return False
     prior = _vault_read_raw(fp.stem)
-    if prior and prior.get("add_only"):
-        raise VaultAddOnly(fp.stem)  # 0.8.0 imported entries cannot be deleted (phone, web or CLI)
+    if prior and prior.get("add_only") and not allow_imported:
+        raise VaultAddOnly(fp.stem)  # imported entries: web/CLI stay locked; the phone owner write passes allow_imported
     try:
         fp.unlink()
         return True
