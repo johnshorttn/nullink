@@ -53,7 +53,7 @@ MAX_RESULT_CT = 3 * 1024 * 1024
 MAX_BODY = 5 * 1024 * 1024            # JSON + base64 overhead around a 3 MB blob
 MAX_LABEL = 64
 MAX_HOST = 128
-MAX_PENDING_PER_TARGET = 8
+MAX_PENDING_PER_TARGET = 16
 SWEEP_SEC = 15
 CLAIM_TTL = 600
 HISTORY_SEC = 3600
@@ -64,29 +64,40 @@ GRANT_ID_RE = re.compile(r"^g_[0-9a-f]{16}$")
 RESULT_ID_RE = re.compile(r"^res_[0-9a-f]{16}$")
 KID_RE = re.compile(r"^[0-9a-f]{16}$")
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,96}$")
+TAG_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 KINDS = ("credential", "confirmation")
 TARGET_KINDS = ("browser", "desktop")
-OUTCOMES = ("filled", "typed", "denied", "expired", "failed", "mismatch", "approved")
+POLICIES = ("always_ask", "approve_always")
+OUTCOMES = ("filled", "typed", "denied", "expired", "failed", "mismatch", "approved", "canceled", "auto_allowed")
 
 PHONE_GET = {
     "/api/vault/grant/target/list",
     "/api/vault/grant/requests",
     "/api/vault/grant/results",
+    "/api/vault/grant/policies",
 }
 PHONE_POST = {
     "/api/vault/grant/target/pair",
     "/api/vault/grant/put",
+    "/api/vault/grant/auto-put",
     "/api/vault/grant/deny",
+    "/api/vault/grant/policy",
 }
 TARGET_POST = {
     "/api/vault/grant/target/claim",
     "/api/vault/grant/request",
     "/api/vault/grant/result",
 }
+TARGET_GET = {
+    "/api/vault/grant/policies",
+}
 REVOKE_RE = re.compile(r"^/api/vault/grant/target/(nvt-[0-9a-f]{16})/revoke$")
 REQUEST_RE = re.compile(r"^/api/vault/grant/request/(r_[0-9a-f]{16})$")
+CANCEL_RE = re.compile(r"^/api/vault/grant/request/(r_[0-9a-f]{16})/cancel$")
 POLL_RE = re.compile(r"^/api/vault/grant/poll/(r_[0-9a-f]{16})$")
 ACK_RE = re.compile(r"^/api/vault/grant/results/(res_[0-9a-f]{16})/ack$")
+POLICY_RE = re.compile(r"^/api/vault/grant/policy/([A-Za-z0-9._:-]{1,96})$")
 
 _lock = threading.RLock()
 _sweeper = {"started": False}
@@ -106,9 +117,10 @@ def enabled() -> bool:
 
 
 def handles(path: str) -> bool:
-    if path in PHONE_GET or path in PHONE_POST or path in TARGET_POST:
+    if path in PHONE_GET or path in PHONE_POST or path in TARGET_POST or path in TARGET_GET:
         return True
-    return bool(REVOKE_RE.match(path) or REQUEST_RE.match(path) or POLL_RE.match(path) or ACK_RE.match(path))
+    return bool(REVOKE_RE.match(path) or REQUEST_RE.match(path) or CANCEL_RE.match(path)
+                or POLL_RE.match(path) or ACK_RE.match(path) or POLICY_RE.match(path))
 
 
 def _start_sweeper():
@@ -139,6 +151,10 @@ def targets_file() -> Path:
 
 def index_file() -> Path:
     return _dir() / "grants.json"
+
+
+def policies_file() -> Path:
+    return _dir() / "grant_policies.json"
 
 
 def blob_dir() -> Path:
@@ -179,6 +195,20 @@ def _index() -> dict:
 
 def _save_index(ix: dict) -> None:
     server._atomic_write_json(index_file(), ix)
+
+
+def _policies() -> dict:
+    d = _load(policies_file(), {"policies": {}})
+    p = d.get("policies")
+    return p if isinstance(p, dict) else {}
+
+
+def _save_policies(policies: dict) -> None:
+    server._atomic_write_json(policies_file(), {"policies": policies})
+
+
+def _policy_key(device_id: str, task_id: str) -> str:
+    return f"{device_id}:{task_id}"
 
 
 def _audit(event: str, **kw) -> None:
@@ -307,6 +337,12 @@ def on_device_gone(device_id: str) -> None:
         if gone:
             _save_targets(targets)
             _audit("grant_device_cleared", device=device_id, targets=len(gone))
+        policies = _policies()
+        pdrop = [k for k, v in policies.items() if v.get("device_id") == device_id]
+        if pdrop:
+            for k in pdrop:
+                del policies[k]
+            _save_policies(policies)
 
 
 def _drop_target_locked(targets: dict, target_id: str, reason: str) -> None:
@@ -317,6 +353,12 @@ def _drop_target_locked(targets: dict, target_id: str, reason: str) -> None:
     t["token_sha256"] = None
     t["revoked_at"] = int(time.time())
     _purge_target_queue_locked(target_id, reason=reason)
+    policies = _policies()
+    pdrop = [k for k, v in policies.items() if v.get("target_id") == target_id]
+    if pdrop:
+        for k in pdrop:
+            del policies[k]
+        _save_policies(policies)
 
 
 def _purge_target_queue_locked(target_id: str, reason: str) -> None:
@@ -382,7 +424,8 @@ def purge(now: float | None = None) -> int:
         ix = _index()
         changed = False
         for rid, req in list(ix["requests"].items()):
-            if now >= float(req.get("expires_at") or 0) and req.get("status") == "pending":
+            exp_at = float(req.get("expires_at") or 0)
+            if req.get("status") == "pending" and not req.get("hold") and exp_at > 0 and now >= exp_at:
                 _blob_path(rid).unlink(missing_ok=True)
                 req["status"] = "expired"
                 req["decided_at"] = int(now)
@@ -590,13 +633,25 @@ def _revoke_target(h, target_id: str):
 
 def _request_item(rid: str, req: dict, blob: dict | None) -> dict:
     t = _targets().get(req.get("target_id") or "") or {}
-    return {"request_id": rid, "target_id": req["target_id"], "target_kind": req["target_kind"],
+    item = {"request_id": rid, "target_id": req["target_id"], "target_kind": req["target_kind"],
             "kind": req["kind"], "context_hash": req["context_hash"],
             "ctx_sealed": blob or {}, "payload": req.get("payload") or "",
             "signature": req.get("signature") or "",
             "expires_at": int(req.get("expires_at") or 0),
             "created_at": int(req.get("created_at") or 0),
-            "target_label": t.get("label") or ""}
+            "target_label": t.get("label") or "",
+            "hold": bool(req.get("hold"))}
+    if req.get("tag"):
+        item["tag"] = req["tag"]
+    if req.get("task_id"):
+        item["task_id"] = req["task_id"]
+    if req.get("task_name"):
+        item["task_name"] = req["task_name"]
+    if req.get("actor"):
+        item["actor"] = req["actor"]
+    if req.get("bind_task"):
+        item["bind_task"] = True
+    return item
 
 
 def _list_requests(h, d: dict):
@@ -627,8 +682,9 @@ def _get_request(h, d: dict, request_id: str):
     return h._json(200, _request_item(request_id, req, blob))
 
 
-def _put(h):
-    r = nv._verify_device_request(h, "grant")
+def _put_impl(h, *, auto: bool = False):
+    purpose = "grant_auto" if auto else "grant"
+    r = nv._verify_device_request(h, purpose)
     if not r:
         return
     d, p, _att, _pin = r
@@ -641,6 +697,7 @@ def _put(h):
     kind = str(op.get("kind") or "")
     ch = str(op.get("context_hash") or "")
     sealed = op.get("sealed")
+    task_id = str(op.get("task_id") or "").strip() or None
     try:
         exp = int(op.get("expires_at"))
     except (TypeError, ValueError):
@@ -651,6 +708,8 @@ def _put(h):
         return h._json(400, {"error": "bad_request"})
     if exp <= now or exp - now > MAX_TTL:
         return h._json(400, {"error": "bad_ttl"})
+    if auto and (not rid or not task_id or not TASK_ID_RE.match(task_id)):
+        return h._json(400, {"error": "bad_request"})
     with _lock:
         purge()
         t = _targets().get(tid)
@@ -658,6 +717,10 @@ def _put(h):
             return h._json(404, {"error": "not_found"})
         if not valid_blob(sealed, t.get("kid"), MAX_GRANT_CT):
             return h._json(400, {"error": "bad_blob"})
+        if auto:
+            pol = _policies().get(_policy_key(did, task_id))
+            if not pol or pol.get("policy") != "approve_always" or (pol.get("target_id") and pol.get("target_id") != tid):
+                return h._json(403, {"error": "policy_not_approve_always"})
         ix = _index()
         if gid in ix["grants"]:
             return h._json(409, {"error": "grant_id_used"})
@@ -669,21 +732,36 @@ def _put(h):
                 return h._json(409, {"error": "already_" + str(req.get("status"))})
             if req.get("context_hash") != ch or req.get("kind") != kind:
                 return h._json(409, {"error": "context_mismatch"})
-            exp = min(exp, int(req.get("expires_at") or exp))
+            if auto and req.get("task_id") and req.get("task_id") != task_id:
+                return h._json(409, {"error": "task_mismatch"})
+            req_exp = int(req.get("expires_at") or 0)
+            if not req.get("hold") and req_exp > 0:
+                exp = min(exp, req_exp)
             _blob_path(rid).unlink(missing_ok=True)
             req.update(status="granted", decided_at=now, grant_id=gid)
+            if auto:
+                req["auto_allowed"] = True
         server._atomic_write_json(_blob_path(gid), {"grant_id": gid, "sealed": sealed})
         ix["grants"][gid] = {"grant_id": gid, "request_id": rid, "target_id": tid, "device_id": did,
                              "kind": kind, "context_hash": ch, "created_at": now, "expires_at": exp,
-                             "max_uses": MAX_USES, "status": "ready"}
+                             "max_uses": MAX_USES, "status": "ready", "auto_allowed": bool(auto)}
         _save_index(ix)
         targets = _targets()
         if tid in targets:
             targets[tid]["last_used_at"] = now
             _save_targets(targets)
     ip, ua = nv._ctx(h)
-    _audit("grant_put", grant_id=gid, request_id=rid, target_id=tid, device=did, ip=ip, ua=ua)
-    return h._json(200, {"ok": True, "grant_id": gid})
+    _audit("grant_auto_put" if auto else "grant_put", grant_id=gid, request_id=rid,
+           target_id=tid, device=did, ip=ip, ua=ua)
+    return h._json(200, {"ok": True, "grant_id": gid, "auto_allowed": bool(auto)})
+
+
+def _put(h):
+    return _put_impl(h, auto=False)
+
+
+def _auto_put(h):
+    return _put_impl(h, auto=True)
 
 
 def _deny(h):
@@ -738,6 +816,97 @@ def _ack_result(h, d: dict, result_id: str):
     return h._json(200, {"ok": True})
 
 
+def _policy_public(pol: dict) -> dict:
+    return {
+        "task_id": pol["task_id"],
+        "task_name": pol.get("task_name") or "",
+        "entry_id": pol.get("entry_id") or "",
+        "tag": pol.get("tag") or "",
+        "actor": pol.get("actor") or "",
+        "target_id": pol.get("target_id") or "",
+        "policy": pol.get("policy") or "always_ask",
+        "updated_at": int(pol.get("updated_at") or 0),
+    }
+
+
+def _set_policy(h):
+    r = nv._verify_device_request(h, "grant_policy")
+    if not r:
+        return
+    d, p, _att, _pin = r
+    did = d["device_id"]
+    gp = p.get("grant_policy") if isinstance(p.get("grant_policy"), dict) else {}
+    task_id = str(gp.get("task_id") or "").strip()
+    op = str(gp.get("op") or "set").strip()
+    if not TASK_ID_RE.match(task_id) or op not in ("set", "delete"):
+        return h._json(400, {"error": "bad_request"})
+    now = int(time.time())
+    with _lock:
+        policies = _policies()
+        key = _policy_key(did, task_id)
+        if op == "delete":
+            existed = policies.pop(key, None) is not None
+            if existed:
+                _save_policies(policies)
+            _audit("grant_policy_delete", task_id=task_id, device=did, ip=nv._ctx(h)[0])
+            return h._json(200, {"ok": True, "task_id": task_id, "deleted": existed})
+        policy = str(gp.get("policy") or "")
+        if policy not in POLICIES:
+            return h._json(400, {"error": "bad_policy"})
+        tid = str(gp.get("target_id") or "").strip()
+        if tid:
+            t = _targets().get(tid)
+            if not t or t.get("device_id") != did or t.get("status") != "active":
+                return h._json(404, {"error": "not_found"})
+        tag = str(gp.get("tag") or "").strip()
+        if tag and not TAG_RE.match(tag):
+            return h._json(400, {"error": "bad_tag"})
+        entry_id = _clean(gp.get("entry_id"), 96)
+        task_name = _clean(gp.get("task_name"), 128)
+        actor = _clean(gp.get("actor"), 64)
+        rec = {
+            "device_id": did,
+            "task_id": task_id,
+            "task_name": task_name,
+            "entry_id": entry_id,
+            "tag": tag,
+            "actor": actor,
+            "target_id": tid,
+            "policy": policy,
+            "updated_at": now,
+        }
+        policies[key] = rec
+        _save_policies(policies)
+    _audit("grant_policy_set", task_id=task_id, target_id=tid or None, device=did,
+           policy=policy, ip=nv._ctx(h)[0])
+    return h._json(200, {"ok": True, "policy": _policy_public(rec)})
+
+
+def _list_policies_phone(h, d: dict):
+    did = d["device_id"]
+    rows = [_policy_public(v) for v in _policies().values() if v.get("device_id") == did]
+    rows.sort(key=lambda x: x["task_id"])
+    return h._json(200, {"policies": rows})
+
+
+def _get_policy_target(h, t: dict, task_id: str):
+    pol = _policies().get(_policy_key(t["device_id"], task_id))
+    if not pol:
+        return h._json(404, {"error": "not_found"})
+    if pol.get("target_id") and pol.get("target_id") != t["target_id"]:
+        return h._json(404, {"error": "not_found"})
+    return h._json(200, _policy_public(pol))
+
+
+def _list_policies_target(h, t: dict):
+    did = t["device_id"]
+    tid = t["target_id"]
+    rows = [_policy_public(v) for v in _policies().values()
+            if v.get("device_id") == did and (not v.get("target_id") or v.get("target_id") == tid)]
+    rows.sort(key=lambda x: x["task_id"])
+    return h._json(200, {"policies": rows})
+
+
 # ---------------------------------------------------------------- target routes
 
 def _claim(h):
@@ -789,19 +958,49 @@ def _post_request(h, t: dict):
     if not limits.hit("greq:" + t["target_id"], 30, 600):
         return h._json(429, {"error": "rate_limited"})
     b = h._read_json() or {}
-    if set(b) - {"request_id", "kind", "context_hash", "ctx_sealed", "payload", "signature", "ttl"}:
+    allowed_keys = {"request_id", "kind", "context_hash", "ctx_sealed", "payload", "signature", "ttl",
+                    "hold", "tag", "task_id", "task_name", "actor", "bind_task"}
+    if set(b) - allowed_keys:
         return h._json(400, {"error": "bad_request", "message": "unknown fields"})
     rid = str(b.get("request_id") or "") or _new_id("r_")
     kind = str(b.get("kind") or "")
     ch = str(b.get("context_hash") or "")
     sealed = b.get("ctx_sealed")
     payload_b64, sig_b64 = str(b.get("payload") or ""), str(b.get("signature") or "")
-    try:
-        ttl = int(b.get("ttl") or DEFAULT_TTL)
-    except (TypeError, ValueError):
+    raw_hold = b.get("hold", False)
+    if not isinstance(raw_hold, bool):
+        return h._json(400, {"error": "bad_request"})
+    hold = raw_hold
+    raw_bind = b.get("bind_task", False)
+    if not isinstance(raw_bind, bool):
+        return h._json(400, {"error": "bad_request"})
+    bind_task = raw_bind
+    tag = str(b.get("tag") or "").strip()
+    if tag and not TAG_RE.match(tag):
+        return h._json(400, {"error": "bad_request"})
+    task_id = str(b.get("task_id") or "").strip()
+    if task_id and not TASK_ID_RE.match(task_id):
+        return h._json(400, {"error": "bad_request"})
+    task_name = _clean(b.get("task_name"), 128)
+    actor = _clean(b.get("actor"), 64)
+    if hold:
         ttl = 0
+        if b.get("ttl") not in (None, 0):
+            try:
+                t_val = int(b.get("ttl"))
+                if not 0 <= t_val <= MAX_TTL:
+                    return h._json(400, {"error": "bad_request"})
+            except (TypeError, ValueError):
+                return h._json(400, {"error": "bad_request"})
+    else:
+        try:
+            ttl = int(b.get("ttl") or DEFAULT_TTL)
+        except (TypeError, ValueError):
+            ttl = 0
+        if not 1 <= ttl <= MAX_TTL:
+            return h._json(400, {"error": "bad_request"})
     if not REQUEST_ID_RE.match(rid) or kind not in KINDS or not HASH_RE.match(ch) \
-            or not payload_b64 or not sig_b64 or not 1 <= ttl <= MAX_TTL:
+            or not payload_b64 or not sig_b64:
         return h._json(400, {"error": "bad_request"})
     ik = _phone_import_key(t["device_id"])
     if not ik:
@@ -826,18 +1025,47 @@ def _post_request(h, t: dict):
         if pending >= MAX_PENDING_PER_TARGET:
             return h._json(429, {"error": "too_many_pending"})
         server._atomic_write_json(_blob_path(rid), {"request_id": rid, "ctx_sealed": sealed})
-        ix["requests"][rid] = {"request_id": rid, "target_id": t["target_id"],
-                               "target_kind": t["kind"], "device_id": t["device_id"],
-                               "kind": kind, "context_hash": ch, "payload": payload_b64,
-                               "signature": sig_b64, "created_at": now, "expires_at": now + ttl,
-                               "status": "pending"}
+        exp_at = 0 if hold else now + ttl
+        rec = {"request_id": rid, "target_id": t["target_id"],
+               "target_kind": t["kind"], "device_id": t["device_id"],
+               "kind": kind, "context_hash": ch, "payload": payload_b64,
+               "signature": sig_b64, "created_at": now, "expires_at": exp_at,
+               "hold": hold, "status": "pending"}
+        if tag:
+            rec["tag"] = tag
+        if task_id:
+            rec["task_id"] = task_id
+        if task_name:
+            rec["task_name"] = task_name
+        if actor:
+            rec["actor"] = actor
+        if bind_task:
+            rec["bind_task"] = True
+        ix["requests"][rid] = rec
         _save_index(ix)
     _touch_target(t["target_id"])
     size = len(sealed.get("c") or "")
     _audit("grant_request", request_id=rid, target_id=t["target_id"], device=t["device_id"],
-           kind=kind, size=size, ip=nv._ctx(h)[0])
+           kind=kind, size=size, hold=hold, ip=nv._ctx(h)[0])
     _ntfy_wake(rid)
-    return h._json(201, {"ok": True, "request_id": rid, "expires_at": now + ttl, "status": "pending"})
+    return h._json(201, {"ok": True, "request_id": rid, "expires_at": exp_at, "hold": hold, "status": "pending"})
+
+
+def _cancel_request(h, t: dict, request_id: str):
+    """Target cancels its own pending (typically held-in-queue) request."""
+    purge()
+    with _lock:
+        ix = _index()
+        req = ix["requests"].get(request_id)
+        if not req or req.get("target_id") != t["target_id"]:
+            return h._json(404, {"error": "not_found"})
+        if req.get("status") != "pending":
+            return h._json(409, {"error": "already_" + str(req.get("status"))})
+        _blob_path(request_id).unlink(missing_ok=True)
+        req.update(status="canceled", decided_at=int(time.time()))
+        _save_index(ix)
+    _audit("grant_cancel", request_id=request_id, target_id=t["target_id"], ip=nv._ctx(h)[0])
+    return h._json(200, {"ok": True, "request_id": request_id, "status": "canceled"})
 
 
 def _poll(h, t: dict, request_id: str):
@@ -850,6 +1078,8 @@ def _poll(h, t: dict, request_id: str):
             return h._json(404, {"error": "not_found"})
         if req and req.get("status") == "denied":
             return h._json(200, {"status": "denied", "request_id": request_id})
+        if req and req.get("status") == "canceled":
+            return h._json(200, {"status": "canceled", "request_id": request_id})
         if req and req.get("status") == "expired":
             return h._json(404, {"error": "expired"})
         gid = (req or {}).get("grant_id")
@@ -861,7 +1091,8 @@ def _poll(h, t: dict, request_id: str):
         if not g or g.get("target_id") != t["target_id"]:
             if req and req.get("status") == "pending":
                 return h._json(200, {"status": "pending", "request_id": request_id,
-                                     "expires_at": int(req.get("expires_at") or 0)})
+                                     "expires_at": int(req.get("expires_at") or 0),
+                                     "hold": bool(req.get("hold"))})
             return h._json(404, {"error": "not_found"})
         if g.get("status") != "ready":
             return h._json(404, {"error": "gone"})
@@ -881,6 +1112,7 @@ def _poll(h, t: dict, request_id: str):
     return h._json(200, {"status": "granted", "request_id": request_id, "grant_id": g["grant_id"],
                          "kind": g.get("kind"), "context_hash": g.get("context_hash"),
                          "expires_at": int(g.get("expires_at") or 0), "max_uses": MAX_USES,
+                         "auto_allowed": bool(g.get("auto_allowed")),
                          "sealed": blob})
 
 
@@ -922,7 +1154,10 @@ def _post_result(h, t: dict):
 def route(h, method: str, path: str):
     if not _https_ok(h):
         return h._json(403, {"error": "https_required"})
-    if path in TARGET_POST or POLL_RE.match(path):
+    # Target-only routes + /api/vault/grant/policies (disambiguated by bearer prefix nvgt_)
+    is_target_bearer = (h._bearer_token() or "").startswith(TOKEN_PREFIX)
+    if path in TARGET_POST or POLL_RE.match(path) or CANCEL_RE.match(path) or POLICY_RE.match(path) \
+            or (path in TARGET_GET and is_target_bearer):
         if path == "/api/vault/grant/target/claim" and method == "POST":
             return _claim(h)
         t = _target_from_bearer(h)
@@ -932,17 +1167,29 @@ def route(h, method: str, path: str):
             return _post_request(h, t)
         if path == "/api/vault/grant/result" and method == "POST":
             return _post_result(h, t)
+        m = CANCEL_RE.match(path)
+        if m and method == "POST":
+            return _cancel_request(h, t, m.group(1))
         m = POLL_RE.match(path)
         if m and method == "GET":
             return _poll(h, t, m.group(1))
+        m = POLICY_RE.match(path)
+        if m and method == "GET":
+            return _get_policy_target(h, t, m.group(1))
+        if path == "/api/vault/grant/policies" and method == "GET":
+            return _list_policies_target(h, t)
         return h._json(405, {"error": "method_not_allowed"})
 
     if path == "/api/vault/grant/target/pair" and method == "POST":
         return _pair(h)
     if path == "/api/vault/grant/put" and method == "POST":
         return _put(h)
+    if path == "/api/vault/grant/auto-put" and method == "POST":
+        return _auto_put(h)
     if path == "/api/vault/grant/deny" and method == "POST":
         return _deny(h)
+    if path == "/api/vault/grant/policy" and method == "POST":
+        return _set_policy(h)
     m = REVOKE_RE.match(path)
     if m and method == "POST":
         return _revoke_target(h, m.group(1))
@@ -956,6 +1203,8 @@ def route(h, method: str, path: str):
         return _list_requests(h, d)
     if path == "/api/vault/grant/results" and method == "GET":
         return _list_results(h, d)
+    if path == "/api/vault/grant/policies" and method == "GET":
+        return _list_policies_phone(h, d)
     m = REQUEST_RE.match(path)
     if m and method == "GET":
         return _get_request(h, d, m.group(1))

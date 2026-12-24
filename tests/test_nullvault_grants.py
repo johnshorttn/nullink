@@ -422,3 +422,168 @@ class NtfyTests(GrantBase):
         os.environ["NULLVAULT_GRANT_NTFY_URL"] = "http://ntfy.example"
         os.environ["NULLVAULT_GRANT_NTFY_TOPIC"] = "nullvault-grants"
         self.assertIsNone(grants._ntfy_config())
+
+
+class GrantsV2Tests(GrantBase):
+    def post_held_request(self, tgt, *, hold=True, tag="", task_id="", task_name="",
+                          actor="", bind_task=False, kind="credential"):
+        over = {"hold": hold, "ttl": 0 if hold else 120}
+        if tag:
+            over["tag"] = tag
+        if task_id:
+            over["task_id"] = task_id
+        if task_name:
+            over["task_name"] = task_name
+        if actor:
+            over["actor"] = actor
+        if bind_task:
+            over["bind_task"] = True
+        st, js, rid, _, _ = self.post_request(tgt, kind=kind, **over)
+        return st, js, rid
+
+    def test_held_request_survives_purge_and_can_be_approved_later(self):
+        tgt = self.pair_and_claim()
+        st, js, rid = self.post_held_request(tgt, hold=True, tag="dnaworker",
+                                             task_id="task-keystyle-01",
+                                             task_name="Keystyle Sync", actor="dnaworker",
+                                             bind_task=True)
+        self.assertEqual(st, 201, js)
+        self.assertTrue(js.get("hold"))
+        self.assertEqual(js.get("expires_at"), 0)
+
+        # Simulate time passing well beyond 120s DEFAULT_TTL (e.g. +24 hours)
+        self.assertEqual(grants.purge(now=time.time() + 86400), 0)
+        st, _, poll, _ = self.req(f"/api/vault/grant/poll/{rid}", headers=self.bearer_t(tgt))
+        self.assertEqual(st, 200)
+        self.assertEqual(poll.get("status"), "pending")
+        self.assertTrue(poll.get("hold"))
+        self.assertEqual(poll.get("expires_at"), 0)
+
+        # Phone sees the queued request with v2 metadata
+        st, _, lst, _ = self.req("/api/vault/grant/requests", headers=self.bearer(self.dev))
+        self.assertEqual(st, 200)
+        item = next(x for x in lst["requests"] if x["request_id"] == rid)
+        self.assertTrue(item["hold"])
+        self.assertEqual(item["tag"], "dnaworker")
+        self.assertEqual(item["task_id"], "task-keystyle-01")
+        self.assertEqual(item["task_name"], "Keystyle Sync")
+        self.assertEqual(item["actor"], "dnaworker")
+        self.assertTrue(item["bind_task"])
+
+        # Phone approves later -> grant gets normal short burn-after-read TTL and target fetches it
+        st, js, gid, _, _ = self.put_grant(tgt, rid)
+        self.assertEqual(st, 200, js)
+        st, _, fetched, _ = self.req(f"/api/vault/grant/poll/{rid}", headers=self.bearer_t(tgt))
+        self.assertEqual(st, 200)
+        self.assertEqual(fetched["status"], "granted")
+        self.assertEqual(fetched["grant_id"], gid)
+
+    def test_held_request_cancel_and_safe_cleanup(self):
+        tgt = self.pair_and_claim()
+        st, js, rid = self.post_held_request(tgt, hold=True, tag="dnaworker")
+        self.assertEqual(st, 201, js)
+        self.assertTrue(grants._blob_path(rid).exists())
+
+        st, _, cjs, _ = self.req(f"/api/vault/grant/request/{rid}/cancel", "POST", {},
+                                 headers=self.bearer_t(tgt))
+        self.assertEqual(st, 200, cjs)
+        self.assertEqual(cjs.get("status"), "canceled")
+        self.assertFalse(grants._blob_path(rid).exists())
+
+        # Poll returns canceled; second cancel returns 409
+        st, _, poll, _ = self.req(f"/api/vault/grant/poll/{rid}", headers=self.bearer_t(tgt))
+        self.assertEqual((st, poll.get("status")), (200, "canceled"))
+        st, _, c2, _ = self.req(f"/api/vault/grant/request/{rid}/cancel", "POST", {},
+                                headers=self.bearer_t(tgt))
+        self.assertEqual(st, 409)
+
+        # Safe cleanup after HISTORY_SEC
+        grants.purge(now=time.time() + grants.HISTORY_SEC + 10)
+        ix = json.loads(grants.index_file().read_text())
+        self.assertNotIn(rid, ix["requests"])
+
+    def test_policy_set_query_and_auto_put_enforcement(self):
+        self.assertNotIn("grant_policy", nullvault.SESSION_PURPOSES)
+        self.assertIn("grant_auto", nullvault.SESSION_PURPOSES)
+        tgt = self.pair_and_claim()
+
+        # Set always_ask policy first
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/grant/policy", "grant_policy", extra={
+            "grant_policy": {
+                "task_id": "task-keystyle-01",
+                "task_name": "Keystyle Sync",
+                "entry_id": "entry_abc123",
+                "tag": "dnaworker",
+                "actor": "dnaworker",
+                "target_id": tgt["target_id"],
+                "policy": "always_ask",
+            }
+        })
+        self.assertEqual(st, 200, js)
+        self.assertEqual(js["policy"]["policy"], "always_ask")
+
+        # Target can read policy without leaking secrets
+        st, _, pjs, _ = self.req("/api/vault/grant/policy/task-keystyle-01",
+                                 headers=self.bearer_t(tgt))
+        self.assertEqual(st, 200, pjs)
+        self.assertEqual(pjs["policy"], "always_ask")
+        self.assertEqual(pjs["entry_id"], "entry_abc123")
+        self.assertEqual(pjs["tag"], "dnaworker")
+        self.assertNotIn(LEAK, json.dumps(pjs))
+
+        # auto-put MUST be rejected while policy is always_ask
+        st, _, rid1 = self.post_held_request(tgt, hold=True, tag="dnaworker",
+                                             task_id="task-keystyle-01", task_name="Keystyle Sync")
+        self.assertEqual(st, 201)
+        now = int(time.time())
+        gid1 = grants._new_id("g_")
+        did = self.dev["js"]["device_id"]
+        sealed1 = grants.seal_to(tgt["pub"], b'{"v":1}', grants.GRANT_INFO,
+                                 grants.grant_aad(gid1, tgt["target_id"], did, tgt["kid"], rid1, "ab" * 32))
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/grant/auto-put", "grant_auto", extra={
+            "grant": {"grant_id": gid1, "target_id": tgt["target_id"], "request_id": rid1,
+                      "kind": "credential", "context_hash": "ab" * 32, "expires_at": now + 120,
+                      "task_id": "task-keystyle-01", "sealed": sealed1}
+        })
+        self.assertEqual(st, 403, js)
+        self.assertEqual(js.get("error"), "policy_not_approve_always")
+
+        # Flip policy to approve_always
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/grant/policy", "grant_policy", extra={
+            "grant_policy": {
+                "task_id": "task-keystyle-01",
+                "task_name": "Keystyle Sync",
+                "entry_id": "entry_abc123",
+                "tag": "dnaworker",
+                "actor": "dnaworker",
+                "target_id": tgt["target_id"],
+                "policy": "approve_always",
+            }
+        })
+        self.assertEqual(st, 200, js)
+        st, _, plist, _ = self.req("/api/vault/grant/policies", headers=self.bearer_t(tgt))
+        self.assertEqual(st, 200)
+        self.assertEqual(len(plist["policies"]), 1)
+        self.assertEqual(plist["policies"][0]["policy"], "approve_always")
+
+        # Now auto-put succeeds and poll returns auto_allowed=True
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/grant/auto-put", "grant_auto", extra={
+            "grant": {"grant_id": gid1, "target_id": tgt["target_id"], "request_id": rid1,
+                      "kind": "credential", "context_hash": "ab" * 32, "expires_at": now + 120,
+                      "task_id": "task-keystyle-01", "sealed": sealed1}
+        })
+        self.assertEqual(st, 200, js)
+        self.assertTrue(js.get("auto_allowed"))
+        st, _, fetched, _ = self.req(f"/api/vault/grant/poll/{rid1}", headers=self.bearer_t(tgt))
+        self.assertEqual(st, 200)
+        self.assertEqual(fetched["status"], "granted")
+        self.assertTrue(fetched["auto_allowed"])
+
+        # Delete policy
+        st, js, _, _ = self.signed_call(self.dev, "/api/vault/grant/policy", "grant_policy", extra={
+            "grant_policy": {"task_id": "task-keystyle-01", "op": "delete"}
+        })
+        self.assertEqual(st, 200, js)
+        self.assertTrue(js.get("deleted"))
+        st, _, _, _ = self.req("/api/vault/grant/policy/task-keystyle-01", headers=self.bearer_t(tgt))
+        self.assertEqual(st, 404)
