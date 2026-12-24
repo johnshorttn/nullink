@@ -336,13 +336,26 @@ class AddOnlyTests(ImportBase):
         _, _, iid = self.submit()
         self.vid, self.blob = self.approve_flow(iid)
 
-    def test_device_update_and_delete_refused(self):
+    def test_device_owner_can_update_and_delete_imported_entry(self):
         b2 = e2e_seal(self.vk, self.kid, "entry", self.vid, 2, {"title": "x", "tags": [], "body": "y"})
         st, js, _, _ = self.w("update", rec={"id": self.vid, "e2e": b2})
-        self.assertEqual((st, js["error"]), (409, "add_only"))
+        self.assertEqual(st, 200, js)
+        rec = server._vault_read_raw(self.vid)
+        self.assertEqual(rec["e2e"], b2)
+        self.assertTrue(rec["add_only"])
+        self.assertEqual(rec["imported_from"], "Forge (Bob)")
+        row = next(e for e in self.sync11()[1]["entries"] if e["id"] == self.vid)
+        self.assertEqual((row["add_only"], row["imported_from"], row["ver"]), (True, "Forge (Bob)", 2))
         st, js, _, _ = self.w("delete", rec={"id": self.vid})
-        self.assertEqual((st, js["error"]), (409, "add_only"))
-        self.assertEqual(server._vault_read_raw(self.vid)["e2e"], self.blob)
+        self.assertEqual(st, 200, js)
+        self.assertIsNone(server._vault_read_raw(self.vid))
+
+    def test_import_token_still_cannot_write_or_delete_vault_entries(self):
+        st, _, js, _ = self.req("/api/vault/device/write", "POST", {"payload": "e30=", "signature": "e30="},
+                                headers=self.H(self.tok))
+        self.assertIn(st, (401, 403))
+        st, _, js, _ = self.req("/api/vault/" + self.vid, "DELETE", cookie=None, headers=self.H(self.tok))
+        self.assertIn(st, (401, 403, 404, 405))
 
     def test_owner_web_routes_refused(self):
         self.fresh_codes()

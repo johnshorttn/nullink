@@ -225,8 +225,10 @@ import. It would show up as an alert saying import needed. Then I sync and proce
   compares → `POST /api/vault/import/ack` (K_dev or the window session key, read-back SHA-256) → the sealed blob is
   deleted. Reject (fingerprint) deletes the blob. For the config-signing key the phone also checks that the key's
   public key equals the one pinned in the APK before Approve is enabled.
-- **Add-only.** Entries with `add_only` are refused for update/delete on phone writes, owner web PATCH/DELETE,
-  `save_vault_snippet`/`delete_vault_snippet` and label rename. The phone hides Edit/Delete for them.
+- **Imported entries.** Approve still stores `add_only: true` plus `imported_from` as provenance. The phone owner's
+  device-signed update/delete may change or remove that entry (the flag is kept on update). Bots stay add-only on the
+  import queue: the import token can only submit sealed imports. Owner web PATCH/DELETE, `save_vault_snippet`,
+  default `delete_vault_snippet` and label rename still refuse imported entries.
 - **Expiry.** Pending imports expire after 7 days (a week covers a phone left at home over a weekend; an unopened secret
   shouldn't sit on the server longer). Expired blobs are purged on every import call and hourly; decided/expired
   metadata is dropped after 30 days. `nullvault.py import-purge` runs it by hand.

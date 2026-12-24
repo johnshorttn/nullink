@@ -1246,10 +1246,8 @@ def _write(h):
         registry_append("write", device_id=d["device_id"], record="e2e_header", op=op, ip=ip, ua=ua)
         server.vault_audit("device_write", device=d["device_id"], kind="e2e_header", op=op, ip=ip, ua=ua)
         return h._json(200, {"ok": True, "op": op, **body, "lease": make_lease(d["device_id"], time.time())})
-    if kind == "entry" and op in ("update", "delete") and (server._vault_read_raw(server._vault_safe_id(
-            str((p.get("entry") or {}).get("id") or "")) or "") or {}).get("add_only"):
-        server.vault_audit("device_write_refused", device=d["device_id"], op=op, reason="add_only", ip=ip, ua=ua)
-        return h._json(409, {"error": "add_only", "message": "Imported entries are add-only: they cannot be edited or deleted."})
+    # Phone owner (device-signed write): imported entries can be updated or deleted like any other item.
+    # Bots never reach this path; import tokens can only submit sealed imports.
     if kind == "entry" and op != "delete" and e2e.header() is not None:
         st, body, rid = e2e.entry_write(p, op)
         if st != 200:
@@ -1275,7 +1273,7 @@ def _write(h):
         if base and base != cur.get("updated_at"):
             return h._json(409, {"error": "conflict", "entry": meta(cur)})
         if op == "delete":
-            server.delete_vault_snippet(vid)
+            server.delete_vault_snippet(vid, allow_imported=True)
             saved = cur
         else:
             full = server.load_vault_snippet(vid, decrypt=True)

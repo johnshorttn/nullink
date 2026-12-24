@@ -203,8 +203,7 @@ def entry_write(p: dict, op: str):
             return 404, {"error": "not_found"}, None
         base = p.get("base_updated_at")
         if op == "update":
-            if cur.get("add_only"):
-                return 409, {"error": "add_only", "message": "Imported entries are add-only: they cannot be edited or deleted."}, None
+            # Phone owner may edit an imported entry. Keep add_only / import provenance on the stored record.
             if base and base != cur.get("updated_at"):
                 return 409, {"error": "conflict", "entry": _meta({**cur, "id": vid})}, None
             want = int(cur.get("ver") or 0) + 1 if is_e2e(cur) else 1
@@ -213,6 +212,9 @@ def entry_write(p: dict, op: str):
                 return 409, {"error": "bad_version", "expected_ver": want}, None
             rec = {"id": vid, "title": "", "tags": [], "created_at": cur.get("created_at") or now, "updated_at": now,
                    "ver": want, "e2e": b}
+            for k_imp in ("add_only", "import_id", "imported_from"):
+                if k_imp in cur:
+                    rec[k_imp] = cur[k_imp]
             _put(vid, rec)
             return 200, {"entry": _meta(rec)}, vid
         if op == "migrate":
@@ -247,7 +249,7 @@ def sync_entries(audit) -> list[dict]:
         if is_e2e(rec):
             row = {"id": vid, "e2e": rec["e2e"], "ver": rec.get("ver"), "created_at": rec.get("created_at"),
                    "updated_at": rec.get("updated_at")}
-            if rec.get("add_only"):                       # 0.8.0 imported entry: the phone hides Edit/Delete
+            if rec.get("add_only"):                       # 0.8.0 imported entry: provenance for the phone
                 row.update(add_only=True, imported_from=rec.get("imported_from"))
             out.append(row)
             continue
