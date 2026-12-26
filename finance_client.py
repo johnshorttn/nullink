@@ -76,6 +76,45 @@ TOOLS = [
 BULK_TOOLS = json.loads('[{"annotations": {"destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "readOnlyHint": true}, "description": "Read-only preview for 1-500 provisional AI household_transaction overlays. Validates eligibility, duplicates, provisional rules (unreviewed/unallocated/exact ai-unknown), and returns a short-lived identity- and payload-bound HMAC preview_token when ready_to_commit is true.", "endpoint": "POST /api/review/bulk/preview", "inputSchema": {"additionalProperties": false, "properties": {"idempotency_key": {"pattern": "^[A-Za-z0-9._:-]{8,128}$", "type": "string"}, "items": {"items": {"additionalProperties": false, "properties": {"account": {"maxLength": 2000, "minLength": 1, "type": "string"}, "decision": {"enum": ["unreviewed"], "type": "string"}, "entity": {"enum": ["household_transaction"], "type": "string"}, "expected_updated_at": {"type": "null"}, "justification": {"maxLength": 4000, "type": "string"}, "kind": {"enum": ["unclassified", "expense", "income", "transfer", "cash", "installment", "zero"], "type": "string"}, "paid_by": {"enum": ["unallocated"], "type": "string"}, "responsibility": {"enum": ["unallocated"], "type": "string"}, "revised_cents": {"type": "null"}, "splits": {"maxItems": 0, "type": "array"}, "tags": {"description": "Comma-separated tags; use exact \'ai-unknown\' for ambiguity.", "maxLength": 500, "minLength": 1, "type": "string"}, "tx": {"maxLength": 2000, "minLength": 1, "type": "string"}}, "required": ["account", "tx", "kind", "tags", "decision", "justification", "paid_by", "responsibility", "expected_updated_at"], "type": "object"}, "maxItems": 500, "minItems": 1, "type": "array"}}, "required": ["idempotency_key", "items"], "type": "object"}, "name": "finance_review_bulk_preview"}, {"annotations": {"destructiveHint": true, "idempotentHint": true, "openWorldHint": false, "readOnlyHint": false}, "description": "Atomic commit for 1-500 previewed provisional AI household_transaction overlays. Requires unexpired identity- and payload-bound preview_token + matching idempotency_key + exact items. All-or-nothing BEGIN IMMEDIATE transaction; idempotent on exact replay; writes batch_id audit record.", "endpoint": "POST /api/review/bulk/commit", "inputSchema": {"additionalProperties": false, "properties": {"idempotency_key": {"pattern": "^[A-Za-z0-9._:-]{8,128}$", "type": "string"}, "items": {"items": {"additionalProperties": false, "properties": {"account": {"maxLength": 2000, "minLength": 1, "type": "string"}, "decision": {"enum": ["unreviewed"], "type": "string"}, "entity": {"enum": ["household_transaction"], "type": "string"}, "expected_updated_at": {"type": "null"}, "justification": {"maxLength": 4000, "type": "string"}, "kind": {"enum": ["unclassified", "expense", "income", "transfer", "cash", "installment", "zero"], "type": "string"}, "paid_by": {"enum": ["unallocated"], "type": "string"}, "responsibility": {"enum": ["unallocated"], "type": "string"}, "revised_cents": {"type": "null"}, "splits": {"maxItems": 0, "type": "array"}, "tags": {"description": "Comma-separated tags; use exact \'ai-unknown\' for ambiguity.", "maxLength": 500, "minLength": 1, "type": "string"}, "tx": {"maxLength": 2000, "minLength": 1, "type": "string"}}, "required": ["account", "tx", "kind", "tags", "decision", "justification", "paid_by", "responsibility", "expected_updated_at"], "type": "object"}, "maxItems": 500, "minItems": 1, "type": "array"}, "preview_token": {"maxLength": 2048, "minLength": 16, "type": "string"}}, "required": ["preview_token", "idempotency_key", "items"], "type": "object"}, "name": "finance_review_bulk_commit"}, {"annotations": {"destructiveHint": true, "idempotentHint": true, "openWorldHint": false, "readOnlyHint": false}, "description": "Safe rollback of a committed bulk categorization batch_id. Deletes ONLY unchanged AI-created overlays (matching created updated_at and row SHA-256) and preserves any manually edited overlay untouched.", "endpoint": "POST /api/review/bulk/rollback", "inputSchema": {"additionalProperties": false, "properties": {"batch_id": {"pattern": "^bulk_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{16}$", "type": "string"}}, "required": ["batch_id"], "type": "object"}, "name": "finance_review_bulk_rollback"}, {"annotations": {"destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "readOnlyHint": true}, "description": "Strictly read-only recovery/status lookup for a bulk categorization batch by idempotency_key or batch_id, scoped to authenticated caller identity. Returns sanitized batch metadata/counts only (zero private transaction details) so callers can safely recover from expired-token uncertain commits.", "endpoint": "GET /api/review/bulk/status", "inputSchema": {"additionalProperties": false, "properties": {"batch_id": {"pattern": "^bulk_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{16}$", "type": "string"}, "idempotency_key": {"pattern": "^[A-Za-z0-9._:-]{8,128}$", "type": "string"}}, "required": [], "type": "object"}, "name": "finance_review_bulk_status"}]')
 TOOLS = TOOLS + BULK_TOOLS
 
+# Guarded bulk export & differential import tools (NullFi production be97c16; contract docs/BULK_DATA_INTERFACE_CONTRACT.md)
+BULK_DATA_IDEMPOTENCY = {"type": "string", "pattern": r"^[A-Za-z0-9._:@/-]{8,128}$",
+                         "description": "8-128 chars from [A-Za-z0-9._:@/-]; reuse the same key for preview and apply."}
+BULK_DATA_OPERATIONS = {
+    "type": "array", "minItems": 1, "maxItems": 500,
+    "description": "1-500 operations. op=review_overlay_upsert: account, tx, kind (unclassified|expense|income|transfer|cash|installment|zero), tags, decision (unreviewed|keep|reduce|cancel|discuss; default unreviewed), justification, revised_cents, paid_by, responsibility, splits, expected_row_sha256 (required from export when updating an existing overlay), mode. op=bill_insert (insert-only, deduplicated): id, name, cadence (monthly|weekly|biweekly|quarterly|semiannual|annual and aliases), tags, justification, decision, is_historical_estimate, estimate_basis, link_transactions=[{account, tx}]. op=schedule_insert (insert-only): bill_id, due_day, expected_cents, currency, paid_through, is_historical_estimate, estimate_basis. Unknown fields and any payment/autopay field are refused.",
+    "items": {"type": "object", "properties": {"op": {"type": "string", "enum": ["review_overlay_upsert", "bill_insert", "schedule_insert"]}},
+              "required": ["op"], "additionalProperties": True}}
+BULK_DATA_TOOLS = [
+    _tool("finance_bulk_export", "Read NullFi household data for bulk work (GET /api/bulk-data/export). Returns rows with row_sha256 version tokens; no credentials are exported. Financial data is not changed, but NullFi records an export entry in its bulk audit log.",
+          {"entity": {"type": "string", "enum": ["transactions", "review_overlays", "reviews", "review_notes", "overlays", "bills", "schedules", "all"], "description": "Default all. CSV requires a single entity."},
+           "format": {"type": "string", "enum": ["json", "csv"], "description": "Default json. CSV is returned as {content_type, text}."},
+           "from_day": DATE, "to_day": DATE,
+           "account": {"type": "string", "maxLength": 200},
+           "cadence": {"type": "string", "maxLength": 40},
+           "limit": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Default 5000."}}),
+    _tool("finance_bulk_import_preview", "Read-only dry-run preview of a guarded bulk import (POST /api/bulk-data/import/preview). Writes nothing to SQLite (bot preview requests are logged only in NullFi's append-only preview sidecar). Returns can_apply and, when applicable, a preview_token (15 min) bound to this identity, idempotency_key and operations.",
+          {"idempotency_key": BULK_DATA_IDEMPOTENCY, "operations": BULK_DATA_OPERATIONS}, ["idempotency_key", "operations"]),
+    _tool("finance_bulk_import_apply", "GUARDED WRITE: atomically apply a previewed bulk import (POST /api/bulk-data/import/apply). Requires the preview_token from finance_bulk_import_preview plus the same idempotency_key and exact operations. Exact replay returns the cached result (idempotent_replay: true); same key with a different payload is HTTP 409.",
+          {"idempotency_key": BULK_DATA_IDEMPOTENCY, "operations": BULK_DATA_OPERATIONS,
+           "preview_token": {"type": "string", "minLength": 3, "maxLength": 2048}}, ["preview_token", "idempotency_key", "operations"], True),
+    _tool("finance_bulk_import_status", "Read-only status of a bulk import batch by batch_id or idempotency_key (GET /api/bulk-data/import/status). Household-wide: any authorized caller may read any batch.",
+          {"batch_id": {"type": "string", "pattern": r"^bdi-[0-9a-f]{16}$"}, "idempotency_key": BULK_DATA_IDEMPOTENCY}),
+    _tool("finance_bulk_import_rollback", "GUARDED WRITE: roll back a bulk import batch (POST /api/bulk-data/import/rollback). Creator-only: only the bot that applied the batch may roll it back; other actors get HTTP 403. owner_override/override_reason are owner-only (bots are never owners and are refused). Preserves rows edited after the batch and referenced bills.",
+          {"batch_id": {"type": "string", "pattern": r"^bdi-[0-9a-f]{16}$"},
+           "owner_override": {"type": "boolean", "description": "Owner-only; refused for bots."},
+           "override_reason": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Required with owner_override; owner-only."}},
+          ["batch_id"], True),
+    _tool("finance_bulk_audit", "Read-only, redacted bulk audit log (GET /api/bulk-data/audit). Bots see only their own entries (visibility=own) within the 365-day retention window. include_expired is owner-only. There is no prune tool; pruning is owner-only and not exposed.",
+          {"action": {"type": "string", "enum": ["export", "preview", "apply", "rollback", "preview_request"]},
+           "limit": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Default 100."}}),
+]
+for _t in BULK_DATA_TOOLS:
+    if _t["name"] in ("finance_bulk_import_preview", "finance_bulk_export", "finance_bulk_import_status", "finance_bulk_audit"):
+        _t["annotations"]["readOnlyHint"] = True
+        _t["annotations"]["destructiveHint"] = False
+        _t["annotations"]["idempotentHint"] = True
+TOOLS = TOOLS + BULK_DATA_TOOLS
+
 TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
 
 
@@ -251,6 +290,40 @@ def call_tool(name: str, arguments: dict, principal: str | None):
         if not a.get("idempotency_key") and not a.get("batch_id"):
             raise ValueError("Provide idempotency_key or batch_id")
         return _request("GET", "/api/review/bulk/status" + _query({"idempotency_key": a.get("idempotency_key"), "batch_id": a.get("batch_id")}))
+    if name == "finance_bulk_export":
+        limit = a.get("limit")
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000):
+            raise ValueError("limit must be an integer from 1 to 10000")
+        if a.get("format") == "csv" and a.get("entity", "all") == "all":
+            raise ValueError("CSV export requires a single entity")
+        return _request("GET", "/api/bulk-data/export" + _query({k: a.get(k) for k in ("entity", "format", "from_day", "to_day", "account", "cadence", "limit")}))
+    if name in ("finance_bulk_import_preview", "finance_bulk_import_apply"):
+        ops = a["operations"]
+        if not isinstance(ops, list) or not (1 <= len(ops) <= 500) or not all(isinstance(o, dict) for o in ops):
+            raise ValueError("operations must contain 1-500 objects")
+        body = {"idempotency_key": a["idempotency_key"], "operations": ops}
+        if name == "finance_bulk_import_preview":
+            return _request("POST", "/api/bulk-data/import/preview", body)
+        body["preview_token"] = a["preview_token"]
+        return _request("POST", "/api/bulk-data/import/apply", body)
+    if name == "finance_bulk_import_status":
+        if not a.get("idempotency_key") and not a.get("batch_id"):
+            raise ValueError("Provide idempotency_key or batch_id")
+        return _request("GET", "/api/bulk-data/import/status" + _query({"idempotency_key": a.get("idempotency_key"), "batch_id": a.get("batch_id")}))
+    if name == "finance_bulk_import_rollback":
+        body = {"batch_id": a["batch_id"]}
+        if "owner_override" in a:
+            if not isinstance(a["owner_override"], bool):
+                raise ValueError("owner_override must be a boolean")
+            body["owner_override"] = a["owner_override"]
+        if "override_reason" in a:
+            body["override_reason"] = a["override_reason"]
+        return _request("POST", "/api/bulk-data/import/rollback", body)
+    if name == "finance_bulk_audit":
+        limit = a.get("limit")
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000):
+            raise ValueError("limit must be an integer from 1 to 10000")
+        return _request("GET", "/api/bulk-data/audit" + _query({"action": a.get("action"), "limit": limit}))
     if name == "finance_db_execute":
         if ("statements" in a) == ("sql" in a):
             raise ValueError("Give either sql (+params) or statements")
