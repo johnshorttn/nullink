@@ -298,7 +298,7 @@ class Service:
     # prompt, plus the prompt itself; the queue verifies the signature, checks the lead role, then asks the
     # master worker (the only process that can create master jobs) to create the job. The master worker
     # relays the intake back with submitted_by, and intake_master re-checks the lead role.
-    SUBMIT_WORKERS = ("codex", "cursor")
+    SUBMIT_WORKERS = ("codex", "cursor", "perplexity")  # perplexity added 2026-12-24 (disabled in submit.json until signed in)
 
     def _submit_cfg(self):
         path = self.cfg.get("submit_config", "/etc/nullink-jobq/submit.json")
@@ -373,7 +373,7 @@ class Service:
             raise PermissionDenied("lead job submission is disabled", "submit_disabled")
         worker = p["worker"]
         if worker not in self.SUBMIT_WORKERS:
-            raise ValidationError("worker must be codex or cursor")
+            raise ValidationError("worker must be codex, cursor or perplexity")
         prompt = req.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 24000:
             raise ValidationError("prompt must contain 1-24000 characters")

@@ -397,8 +397,10 @@ class Queue:
                 requested_by = submitted_by
             if runner == "cursor":
                 module, assigned = CURSOR_MODULE, "cursor"
+            elif runner == "perplexity":
+                pass  # 2026-12-24: Perplexity jobs stay on the project worker scope; the Codex adapter releases the held master job, which runs runner=perplexity
             elif runner not in ("", "codex"):
-                raise ValidationError("runner must be codex or cursor")
+                raise ValidationError("runner must be codex, cursor or perplexity")
             c.execute(
                 "INSERT INTO jobs(id,project,module,title,prompt_hash,spec_ref,spec_hash,state,requires_approval,requires_review,"
                 "requested_by,assigned_worker,max_attempts,created_at,updated_at,master_job_id,dispatch_mode,test_kind,lock_key) "

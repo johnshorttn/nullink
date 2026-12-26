@@ -9,7 +9,7 @@ Signed commands use YOUR OWN key: --as <principal> (default $NULLINK_JOBQ_ID or 
   nullink-jobq review <job> approve          reviewer / John
   nullink-jobq record-approval <job> --evidence-file F   Morc only: John's own chat approval
   nullink-jobq health | progress | digest    operator views (no key needed; socket group)
-  nullink-jobq submit --worker codex|cursor (--prompt-file F | --prompt-stdin) [--request-key K]
+  nullink-jobq submit --worker codex|cursor|perplexity (--prompt-file F | --prompt-stdin) [--request-key K]
                                              project leads only (Jinx, Morc): queue an NBiS job for Codex or Cursor
   nullink-jobq status <job>                  project leads: queue state + master state + result output tail
 Root/maintenance (direct DB as the service user): bootstrap, verify-audit.
@@ -109,8 +109,8 @@ def main(argv=None):
     ra.add_argument("job"); ra.add_argument("--approver", default="john")
     ra.add_argument("--evidence-file", required=True, help="file holding John's exact words + chat reference (only its sha256 is sent)")
     sd = sub.add_parser("send"); sd.add_argument("type"); sd.add_argument("payload", nargs="?", default="{}")
-    sm = sub.add_parser("submit", help="project leads only: queue an NBiS job for codex or cursor")
-    sm.add_argument("--worker", choices=("codex", "cursor"), default="codex")
+    sm = sub.add_parser("submit", help="project leads only: queue an NBiS job for codex, cursor or perplexity")
+    sm.add_argument("--worker", choices=("codex", "cursor", "perplexity"), default="codex")
     sm.add_argument("--project", default="nbis")
     g2 = sm.add_mutually_exclusive_group(required=True)
     g2.add_argument("--prompt-file"); g2.add_argument("--prompt-stdin", action="store_true")
