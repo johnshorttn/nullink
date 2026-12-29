@@ -5,10 +5,11 @@ Environment:
     NULLINK_MCP_HOST       Bind address (default: 127.0.0.1)
     NULLINK_MCP_PORT       Bind port (default: 8767)
     NULLINK_MCP_PATH       MCP endpoint (default: /mcp)
-    NULLINK_MCP_MAX_BODY   Maximum request bytes (default: 1048576)
+    NULLINK_MCP_MAX_BODY   Maximum request bytes (default: 2097152)
     NULLINK_TOKEN          Scoped nlk_ token (also used by mcp_server.py)
     NULLINK_TOKEN_FILE     Token file fallback used by mcp_server.py
     FINANCE_*              Finance tools for Jinx/Morc only; see finance_client.py
+    AUTOMATION_BACKUP_*    Owner ChatGPT automation backups; see automation_backup.py
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import automation_backup
 import finance_client
 import mcp_server as adapter
 import nullaxis_client
@@ -29,7 +31,7 @@ import nullaxis_client
 HOST = os.environ.get("NULLINK_MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("NULLINK_MCP_PORT", "8767"))
 MCP_PATH = os.environ.get("NULLINK_MCP_PATH", "/mcp")
-MAX_BODY = int(os.environ.get("NULLINK_MCP_MAX_BODY", str(1024 * 1024)))
+MAX_BODY = int(os.environ.get("NULLINK_MCP_MAX_BODY", str(2 * 1024 * 1024)))
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
 _caller = threading.local()
 
@@ -60,20 +62,26 @@ def caller_finance_only() -> bool:
     return bool(getattr(_caller, "finance_only", False))
 
 
+def _with_schemes(tools: list, extra: list) -> list:
+    schemes = next((tool.get("securitySchemes") for tool in tools if isinstance(tool, dict) and tool.get("securitySchemes")), None)
+    if schemes:
+        extra = [{**spec, "securitySchemes": list(schemes)} for spec in extra]
+    return tools + extra
+
+
 def visible_tools() -> list:
     finance = finance_client.tool_specs(caller_finance())
     if caller_finance_only():
         return finance
     tools = list(adapter.TOOLS) + finance
+    if automation_backup.session_allowed(caller_sessions()):
+        tools = _with_schemes(tools, automation_backup.tool_specs())
     if not nullaxis_client.session_allowed(caller_sessions()):
         return tools
     extra = nullaxis_client.tools_if_configured()
     if not extra:
         return tools
-    schemes = next((tool.get("securitySchemes") for tool in tools if isinstance(tool, dict) and tool.get("securitySchemes")), None)
-    if schemes:
-        extra = [{**spec, "securitySchemes": list(schemes)} for spec in extra]
-    return tools + extra
+    return _with_schemes(tools, extra)
 
 
 def call_tool(name: str, arguments: dict):
@@ -83,6 +91,10 @@ def call_tool(name: str, arguments: dict):
         return finance_client.call_tool(name, arguments, caller_finance())
     if caller_finance_only():
         raise ValueError(f"Unknown tool: {name}")
+    if automation_backup.is_backup_tool(name):
+        if not automation_backup.session_allowed(caller_sessions()):
+            raise ValueError(f"Unknown tool: {name}")
+        return automation_backup.call_tool(name, arguments, caller="chatgpt")
     if nullaxis_client.is_nullaxis_tool(name):
         if not nullaxis_client.session_allowed(caller_sessions()):
             raise ValueError(f"Unknown tool: {name}")

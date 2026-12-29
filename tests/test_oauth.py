@@ -266,7 +266,10 @@ class ProcessTests(OAuthFixture, unittest.TestCase):
             req=Request(base+'/connect/mcp',data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
                         headers={'Content-Type':'application/json','Authorization':'Bearer '+token})
             with urlopen(req) as r: tools=json.load(r)['result']['tools']
-            self.assertEqual(len(tools),16)
+            names = {tool['name'] for tool in tools}
+            self.assertEqual(len(tools), 20)
+            self.assertTrue({'automation_backup_put', 'automation_backup_list',
+                             'automation_backup_get', 'automation_backup_verify'} <= names)
             self.assertTrue(all(t['securitySchemes']==[{'type':'oauth2','scopes':[SCOPE]}] for t in tools))
         finally:
             proc.terminate()

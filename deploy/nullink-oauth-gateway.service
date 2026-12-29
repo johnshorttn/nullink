@@ -11,7 +11,7 @@ WorkingDirectory=/opt/nullink-master
 Environment=MASTER_OAUTH_CONFIG=/etc/nullink-master/oauth.json
 Environment=NULLINK_TOKEN_FILE=/etc/nullink-master/chat-token
 Environment=NULLINK_URL=http://127.0.0.1:8766
-Environment=MASTER_OAUTH_PORT=8769
+Environment=MASTER_OAUTH_PORT=8770
 ExecStart=/usr/bin/python3 /opt/nullink-master/oauth_gateway.py
 StateDirectory=nullink-oauth
 StateDirectoryMode=0700

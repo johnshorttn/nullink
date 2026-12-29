@@ -58,11 +58,12 @@ class Handler(master.MasterHandler):
         return value.startswith('Bearer ') and self.server.oauth.valid(value[7:].strip())
 
     def tool_sessions(self):
-        """NullAxis is only for Jinx: the OAuth client whose redirect host is chatgpt.com.
+        """Session-scoped tools are only for Jinx: the OAuth client whose redirect host is chatgpt.com.
 
         That client is the Nullink ``chatgpt`` session. Every other token, including
-        other OAuth clients and the master admin token, gets no session-scoped tools.
-        This does not grant, deny, or change an OAuth approval.
+        other OAuth clients and the master admin token, gets no session-scoped tools
+        (NullAxis and automation backups). This does not grant, deny, or change an
+        OAuth approval.
         """
         try:
             raw = self.headers.get('Authorization', '')
