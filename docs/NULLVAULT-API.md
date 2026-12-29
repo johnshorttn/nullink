@@ -280,7 +280,7 @@ Flag `NULLVAULT_GRANTS` (default OFF), under `NULLVAULT_ENABLED=1`. Off -> every
 HTTPS only (loopback HTTP is accepted for the local test server). Every response is `Cache-Control: no-store`.
 The relay stores sealed blobs, ids and public keys. It never sees snapshots, credentials or grant plaintext.
 Grant purposes (`target_pair`, `grant`, `grant_deny`, `target_revoke`) are K_dev + fingerprint every time and are not in `SESSION_PURPOSES`.
-TTL is 120 s by default and 180 s max. Grants are `max_uses: 1` and burn-after-read. Cap: 5 active paired targets per phone.
+TTL is 120 s by default and 180 s max. Grants are `max_uses: 1` and burn-after-read. Cap: 15 active paired targets per phone.
 
 Paired-target store: `data/nullvault/grant_targets.json` (mode 600). Fields: `target_id` (`nvt-` + 16 hex), `kind` (`browser`|`desktop`),
 owning `device_id`, `target_pub_x`, `target_pub_sig`, `kid`, `label`, `host`, `created_at`, `last_used_at`, `status`, and **SHA-256 only**
@@ -294,7 +294,7 @@ of the scoped token `nvgt_…`. The raw token is returned once, at claim, and is
   `{target_kind, target_pub_x, target_pub_sig, kid, label, host?, os_user?, app_or_ext_id?, import_key?}`.
   `import_key` is the phone X25519 publication (`{v:1, alg:"X25519", pub, kid}`), same shape as bot-import.
   `200 {"ok":true,"target_id":"nvt-…"}`. Errors: `400 bad_target` / `bad_import_key`, `409 target_cap` / `already_paired` / `no_import_key`.
-- `GET /api/vault/grant/target/list` -> `{targets:[{target_id, kind, label, host, kid, target_pub_x, target_pub_sig, status, created_at, last_used_at}], cap:5}`.
+- `GET /api/vault/grant/target/list` -> `{targets:[{target_id, kind, label, host, kid, target_pub_x, target_pub_sig, status, created_at, last_used_at}], cap:15}`.
   Never returns token hashes.
 - `POST /api/vault/grant/target/<target_id>/revoke` signed, purpose `target_revoke`, payload `grant_revoke: {target_id}`.
   Immediate: pending requests/grants for that target are deleted and its `nvgt_` token is invalidated.
