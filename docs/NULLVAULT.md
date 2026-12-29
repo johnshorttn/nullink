@@ -278,7 +278,7 @@ Contract: [NULLVAULT-API.md](NULLVAULT-API.md) v18.
 
 - Pair / put / deny / revoke: K_dev signed envelopes, purpose-bound single-use nonces, never the window session key.
 - Targets claim a scoped `nvgt_` token after pair; the server stores only SHA-256 in `data/nullvault/grant_targets.json`.
-- Cap 5 active targets per phone. Revoking a target or the owning phone deletes its queue and kills the token.
+- Cap 15 active targets per phone. Revoking a target or the owning phone deletes its queue and kills the token.
 - Context blobs (`nullvault-grant-ctx-v1`, up to 3 MB ciphertext) and grant blobs (`nullvault-grant-v1`) are burn-after-read or TTL-swept (120–180 s).
 - Optional ntfy publish carries only the opaque `request_id`.
 - Audit logs ids only. Do not enable the flag or ntfy on the live server without John's OK.

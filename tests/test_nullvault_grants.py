@@ -168,7 +168,7 @@ class PairingTests(GrantBase):
         self.assertEqual(len(js["target_id"]), 20)
         st, _, listed, _ = self.req("/api/vault/grant/target/list", headers=self.bearer(self.dev))
         self.assertEqual(st, 200, listed)
-        self.assertEqual(listed["cap"], 5)
+        self.assertEqual(listed["cap"], 15)
         self.assertEqual(listed["targets"][0]["target_id"], js["target_id"])
         self.assertEqual(listed["targets"][0]["kind"], "browser")
         self.assertNotIn("token_sha256", listed["targets"][0])
@@ -183,12 +183,12 @@ class PairingTests(GrantBase):
         st, _, again, _ = self.claim(tgt)
         self.assertEqual((st, again.get("error")), (409, "already_claimed"))
 
-    def test_cap_of_five_active_targets(self):
-        for i in range(5):
+    def test_cap_of_fifteen_active_targets(self):
+        for i in range(15):
             st, js, _ = self.pair(tgt=self.new_target(label=f"T{i}"))
             self.assertEqual(st, 200, js)
-        st, js, _ = self.pair(tgt=self.new_target(label="T5"))
-        self.assertEqual((st, js.get("error"), js.get("cap")), (409, "target_cap", 5))
+        st, js, _ = self.pair(tgt=self.new_target(label="T15"))
+        self.assertEqual((st, js.get("error"), js.get("cap")), (409, "target_cap", 15))
 
     def test_revoke_drops_queue_and_invalidates_token(self):
         tgt = self.pair_and_claim()
