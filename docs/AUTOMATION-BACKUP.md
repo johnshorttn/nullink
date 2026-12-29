@@ -66,6 +66,15 @@ The GitHub deploy hook updates `/opt/nullink` and restarts `nullink.service`
 only. It does not copy files into `/opt/nullink-master` and does not restart
 the OAuth gateway.
 
+Production `/opt/nullink-master` has drifted from this repo: the live unit
+listens on `MASTER_OAUTH_PORT=8770`, and the live `mcp_http_server.py` /
+`oauth_gateway.py` include MCP Events and A2A-log support that is not in this
+public tree. Do **not** replace the live unit or copy the repo
+`mcp_http_server.py` / `oauth_gateway.py` over the live files. Install the
+live-compatible copies of those two files (Events and A2A preserved, backup
+tools added) plus `automation_backup.py`, and add backup settings with a
+systemd drop-in.
+
 1. After `/opt/nullink` is on the reviewed commit, create the key directory and key as root. Do not print the key.
 
 ```sh
@@ -86,16 +95,18 @@ sudo install -d -o nullink-master -g nullink-master -m 0700 /opt/nullink/data/au
 sudo -u nullink-master test -w /opt/nullink/data/automation_backups
 ```
 
-3. Install the updated unit so `ProtectSystem=strict` still allows writes to the backup directory and reads of the key directory.
+3. Add backup settings with a systemd drop-in. Do not replace the live unit
+   (`MASTER_OAUTH_PORT=8770` must stay).
 
 ```sh
+sudo install -d -o root -g root -m 0755 /etc/systemd/system/nullink-oauth-gateway.service.d
 sudo install -o root -g root -m 0644 \
-  /opt/nullink/deploy/nullink-oauth-gateway.service \
-  /etc/systemd/system/nullink-oauth-gateway.service
+  /opt/nullink/deploy/nullink-oauth-gateway.automation-backup.conf \
+  /etc/systemd/system/nullink-oauth-gateway.service.d/automation-backup.conf
 sudo systemctl daemon-reload
 ```
 
-The unit adds:
+The drop-in adds:
 
 - `Environment=AUTOMATION_BACKUP_DIR=/opt/nullink/data/automation_backups`
 - `Environment=AUTOMATION_BACKUP_KEY_FILE=/etc/nullink-backup/aes256.key`
@@ -105,19 +116,23 @@ The unit adds:
 The `-` prefix lets the gateway start if those paths are not created yet; the
 backup tools then fail closed.
 
-4. Copy the gateway files the OAuth process actually imports, then restart only that service.
+4. Copy `automation_backup.py` and the live-compatible gateway files that keep
+   Events and A2A, then restart only the OAuth gateway. Do not install the repo
+   `mcp_http_server.py` or `oauth_gateway.py` over the live copies.
 
 ```sh
 sudo install -o root -g root -m 0644 \
   /opt/nullink/automation_backup.py \
-  /opt/nullink/mcp_http_server.py \
-  /opt/nullink/oauth_gateway.py \
-  /opt/nullink-master/
+  /opt/nullink-master/automation_backup.py
+# Then install the live-compatible mcp_http_server.py and oauth_gateway.py
+# (Events + A2A preserved, backup tools added) into /opt/nullink-master/.
 sudo systemctl restart nullink-oauth-gateway
 ```
 
 Do not restart `nullink-mcp` or `nullink-master-gateway` for this feature. Do
-not change Caddy. `nullink.service` does not serve these tools.
+not change Caddy. `nullink.service` does not serve these tools. Confirm
+`systemctl show nullink-oauth-gateway -p Environment` still includes
+`MASTER_OAUTH_PORT=8770`.
 
 5. Confirm the static gateway still hides the tools, and that a ChatGPT OAuth
    `tools/list` includes the four `automation_backup_*` names.

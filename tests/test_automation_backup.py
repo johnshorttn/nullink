@@ -161,6 +161,7 @@ class RejectionTests(BackupTestCase):
             sample_payload(prompt="POST https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"),
             sample_payload(prompt="https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz"),
             sample_payload(prompt="https://example.com/hook?secret=supersecretvalue"),
+            sample_payload(prompt="https://example.com/hook?key=aabbccddeeff00112233445566778899"),
         ]
         for payload in cases:
             with self.assertRaises(automation_backup.BackupError) as caught:
@@ -174,6 +175,13 @@ class RejectionTests(BackupTestCase):
         payload = sample_payload(prompt=PROSE_PROMPT)
         stored = self.put(payload)
         self.assertEqual(automation_backup.get_backup("chatgpt", stored["version_id"])["payload_json"], payload)
+
+    def test_harmless_url_query_key_is_accepted(self):
+        payload = sample_payload(prompt="Search https://www.google.com/search?key=weather+today for the forecast.")
+        stored = self.put(payload)
+        self.assertEqual(automation_backup.get_backup("chatgpt", stored["version_id"])["payload_json"], payload)
+        self.assertFalse(automation_backup._url_has_secret("https://www.google.com/search?key=weather+today"))
+        self.assertTrue(automation_backup._url_has_secret("https://example.com/hook?secret=supersecretvalue"))
 
     def test_path_traversal_is_rejected(self):
         payload = sample_payload()

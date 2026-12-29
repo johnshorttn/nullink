@@ -11,9 +11,7 @@ WorkingDirectory=/opt/nullink-master
 Environment=MASTER_OAUTH_CONFIG=/etc/nullink-master/oauth.json
 Environment=NULLINK_TOKEN_FILE=/etc/nullink-master/chat-token
 Environment=NULLINK_URL=http://127.0.0.1:8766
-Environment=MASTER_OAUTH_PORT=8769
-Environment=AUTOMATION_BACKUP_DIR=/opt/nullink/data/automation_backups
-Environment=AUTOMATION_BACKUP_KEY_FILE=/etc/nullink-backup/aes256.key
+Environment=MASTER_OAUTH_PORT=8770
 ExecStart=/usr/bin/python3 /opt/nullink-master/oauth_gateway.py
 StateDirectory=nullink-oauth
 StateDirectoryMode=0700
@@ -22,8 +20,6 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=-/opt/nullink/data/automation_backups
-ReadOnlyPaths=-/etc/nullink-backup
 Restart=on-failure
 RestartSec=3
 

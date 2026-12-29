@@ -87,8 +87,9 @@ _SECRET_VALUE_RES = (
 _URL_RE = re.compile(r"https?://[^\s\"']+", re.I)
 _URL_SECRET_PARAMS = frozenset({
     "token", "secret", "password", "passwd", "api_key", "apikey", "access_token",
-    "refresh_token", "auth", "key", "sig", "signature", "webhook_secret",
+    "refresh_token", "webhook_secret", "client_secret", "private_key",
 })
+_URL_WEAK_PARAMS = frozenset({"key", "auth", "sig", "signature"})
 
 
 class BackupError(ValueError):
@@ -316,10 +317,47 @@ def _url_has_secret(url: str) -> bool:
         if len(segs) >= 4 and len(segs[-1]) >= 10:
             return True
     for name, value in parse_qsl(parts.query, keep_blank_values=False):
-        if name.lower() in _URL_SECRET_PARAMS and len(value) >= 8:
+        if _query_param_looks_secret(name, value):
             return True
     if parts.password:
         return True
+    return False
+
+
+def _query_value_looks_secret(value: str) -> bool:
+    """True when a query value looks like a credential rather than ordinary text."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if len(text) < 8 or any(ch.isspace() for ch in text):
+        return False
+    if _SECRET_VALUE_RES and any(pattern.search(text) for pattern in _SECRET_VALUE_RES):
+        return True
+    if re.fullmatch(r"[0-9a-fA-F]{16,}", text):
+        return True
+    if len(text) >= 16 and re.fullmatch(r"[A-Za-z0-9_\-+/=.]+", text):
+        classes = sum((
+            any(ch.islower() for ch in text),
+            any(ch.isupper() for ch in text),
+            any(ch.isdigit() for ch in text),
+            any(ch in "_-+/=." for ch in text),
+        ))
+        if classes >= 2 or len(text) >= 24:
+            return True
+        # Opaque lowercase tokens such as supersecretvalue.
+        if text.isalpha() and text.islower() and len(text) >= 16:
+            return True
+    return False
+
+
+def _query_param_looks_secret(name: str, value: str) -> bool:
+    lowered = name.strip().lower()
+    if lowered in _URL_SECRET_PARAMS:
+        return _query_value_looks_secret(value) or (
+            isinstance(value, str) and len(value.strip()) >= 8 and not any(ch.isspace() for ch in value)
+        )
+    if lowered in _URL_WEAK_PARAMS:
+        return _query_value_looks_secret(value)
     return False
 
 
