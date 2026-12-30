@@ -825,35 +825,147 @@ def set_detector(fn) -> None:
     _detector = fn
 
 
-_DETECT_PS = (
-    "$ErrorActionPreference='SilentlyContinue';"
-    "$cs=Get-CimInstance Win32_ComputerSystem;"
-    "$user=[string]$cs.UserName;"
-    "$logon=[bool](Get-Process -Name LogonUI);"
-    "$lu=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI';"
-    "$last=[string]$lu.LastLoggedOnUser;"
-    "$pol=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System';"
-    "$hide=0; if($pol -and $pol.dontdisplaylastusername){$hide=[int]$pol.dontdisplaylastusername};"
-    "Write-Output ('console_user='+$user);"
-    "Write-Output ('logonui='+$(if($logon){'1'}else{'0'}));"
-    "Write-Output ('last_user='+$last);"
-    "Write-Output ('hide_last='+$hide);"
-)
+# Read the physical console session with WTS. A standard user can call these
+# APIs, but Windows returns access denied for another user's session unless
+# that account has Query Information on the Console connection. Any failure
+# is printed as status=error. An empty username is reported only after the
+# console session was queried successfully and had no user.
+_DETECT_PS = r"""
+$ErrorActionPreference = 'Stop'
+function Fail([string]$reason) {
+  Write-Output 'status=error'
+  Write-Output ('reason=' + $reason)
+  exit 2
+}
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class NullinkWts {
+  [DllImport("kernel32.dll")]
+  public static extern uint WTSGetActiveConsoleSessionId();
+  [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytes);
+  [DllImport("wtsapi32.dll")]
+  public static extern void WTSFreeMemory(IntPtr buffer);
+  static IntPtr Query(uint sessionId, int infoClass, out uint bytes) {
+    IntPtr buffer;
+    if (!WTSQuerySessionInformation(IntPtr.Zero, sessionId, infoClass, out buffer, out bytes)) {
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+    return buffer;
+  }
+  public static string QueryString(uint sessionId, int infoClass) {
+    uint bytes;
+    IntPtr buffer = Query(sessionId, infoClass, out bytes);
+    try {
+      if (buffer == IntPtr.Zero || bytes <= 2) return "";
+      return Marshal.PtrToStringUni(buffer) ?? "";
+    } finally { WTSFreeMemory(buffer); }
+  }
+  public static int QueryInt(uint sessionId, int infoClass) {
+    uint bytes;
+    IntPtr buffer = Query(sessionId, infoClass, out bytes);
+    try { return Marshal.ReadInt32(buffer); }
+    finally { WTSFreeMemory(buffer); }
+  }
+  public static int QuerySessionFlags(uint sessionId) {
+    uint bytes;
+    IntPtr buffer = Query(sessionId, 25, out bytes);
+    try {
+      if (Marshal.ReadInt32(buffer) != 1) throw new InvalidOperationException("session flags");
+      // WTSINFOEXW: Level at 0, LEVEL1 union at 8, SessionFlags at 16.
+      return Marshal.ReadInt32(buffer, 16);
+    } finally { WTSFreeMemory(buffer); }
+  }
+}
+"@
+} catch {
+  Fail 'wts_unavailable'
+}
+$sid = [NullinkWts]::WTSGetActiveConsoleSessionId()
+if ($sid -eq [uint32]::MaxValue) { Fail 'no_console_session' }
+try {
+  $user = [NullinkWts]::QueryString($sid, 5)
+  $domain = [NullinkWts]::QueryString($sid, 7)
+  $state = [NullinkWts]::QueryInt($sid, 8)
+  $flags = [NullinkWts]::QuerySessionFlags($sid)
+} catch {
+  Fail 'console_query_denied'
+}
+if ($state -ne 0 -and $state -ne 1) { Fail 'console_not_active' }
+$last = ''
+$hide = 0
+try {
+  $lu = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
+  $last = [string]$lu.LastLoggedOnUser
+} catch {
+  Fail 'last_user_unreadable'
+}
+try {
+  $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+  if ($null -ne $pol.dontdisplaylastusername) { $hide = [int]$pol.dontdisplaylastusername }
+} catch {
+  Fail 'policy_unreadable'
+}
+$console = ''
+if ($user) {
+  if ($domain) { $console = $domain + '\' + $user } else { $console = $user }
+}
+if (-not $user) {
+  Write-Output 'status=ok'
+  Write-Output 'signed_out=1'
+  Write-Output 'session_lock=signed_out'
+  Write-Output 'console_user='
+  Write-Output ('connect_state=' + $state)
+  Write-Output ('last_user=' + $last)
+  Write-Output ('hide_last=' + $hide)
+  exit 0
+}
+$lock = 'unknown'
+if ($flags -eq 0) { $lock = 'locked' }
+elseif ($flags -eq 1) { $lock = 'unlocked' }
+if ($lock -eq 'unknown') { Fail 'lock_state_unknown' }
+Write-Output 'status=ok'
+Write-Output 'signed_out=0'
+Write-Output ('session_lock=' + $lock)
+Write-Output ('console_user=' + $console)
+Write-Output ('connect_state=' + $state)
+Write-Output ('last_user=' + $last)
+Write-Output ('hide_last=' + $hide)
+"""
 
 
 def parse_detect_output(text: str) -> dict:
+    """Accept only a complete successful console query. Anything else is not ok."""
     fields = {}
     for line in str(text or "").splitlines():
         if "=" not in line:
             continue
         key, value = line.split("=", 1)
         fields[key.strip()] = value.strip()
-    if "console_user" not in fields or "logonui" not in fields:
+    if fields.get("status") == "error":
+        reason = fields.get("reason") or "unreadable"
+        return {"ok": False, "reason": reason}
+    if fields.get("status") != "ok":
+        return {"ok": False, "reason": "unreadable"}
+    lock = fields.get("session_lock") or ""
+    signed_out = fields.get("signed_out") == "1"
+    console = fields.get("console_user") or ""
+    if lock not in ("locked", "unlocked", "signed_out"):
+        return {"ok": False, "reason": "unreadable"}
+    if signed_out:
+        if lock != "signed_out" or console:
+            return {"ok": False, "reason": "unreadable"}
+    elif lock == "signed_out" or not console:
+        return {"ok": False, "reason": "console_user_unknown"}
+    if "last_user" not in fields or "hide_last" not in fields:
         return {"ok": False, "reason": "unreadable"}
     return {
         "ok": True,
-        "console_user": fields.get("console_user") or "",
-        "logonui": fields.get("logonui") == "1",
+        "console_user": console,
+        "signed_out": signed_out,
+        "session_lock": lock,
         "last_user": fields.get("last_user") or "",
         "hide_last": fields.get("hide_last") == "1",
     }
@@ -876,15 +988,21 @@ def ssh_detect() -> dict:
         "-o", "ConnectTimeout=8",
         "-o", "StrictHostKeyChecking=yes",
         f"{user}@{host}",
-        "powershell", "-NoProfile", "-NonInteractive", "-Command", _DETECT_PS,
+        "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+        base64.b64encode(_DETECT_PS.encode("utf-16le")).decode("ascii"),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {"ok": False, "reason": "unreachable"}
+    parsed = parse_detect_output(proc.stdout)
+    if parsed.get("ok") and proc.returncode == 0:
+        return parsed
+    if not parsed.get("ok") and parsed.get("reason") not in (None, "unreadable"):
+        return parsed
     if proc.returncode != 0:
         return {"ok": False, "reason": "unreachable"}
-    return parse_detect_output(proc.stdout)
+    return {"ok": False, "reason": parsed.get("reason") or "unreadable"}
 
 
 def detect_console() -> dict:
@@ -900,32 +1018,43 @@ def decide_signin(account_username: str, snap: dict) -> dict:
     if not want:
         return {"action": "refuse", "message": "Account has no username — not sending password"}
     if not snap or not snap.get("ok"):
-        if snap and snap.get("reason") == "unconfigured":
+        reason = (snap or {}).get("reason") or ""
+        if reason == "unconfigured":
             return {"action": "refuse",
                     "message": "Windows user check is not configured — not sending password"}
+        if reason == "console_query_denied":
+            return {"action": "refuse",
+                    "message": "Couldn't read the console session — not sending password"}
+        if reason == "lock_state_unknown":
+            return {"action": "refuse",
+                    "message": "Couldn't confirm whether the session is locked — not sending password"}
         return {"action": "refuse", "message": "Couldn't confirm user — not sending password"}
     console = normalize_windows_user(snap.get("console_user") or "")
     last = normalize_windows_user(snap.get("last_user") or "")
-    logonui = bool(snap.get("logonui"))
     hide_last = bool(snap.get("hide_last"))
-    shown = console or ("" if hide_last else last)
-    if console and console != want:
+    lock = snap.get("session_lock") or ""
+    signed_out = bool(snap.get("signed_out"))
+    # An empty username is signed-out only when the console query said so.
+    # LogonUI running is not proof of a lock screen.
+    if signed_out:
+        if lock != "signed_out" or console:
+            return {"action": "refuse", "message": "Couldn't confirm user — not sending password"}
+        if hide_last or not last:
+            return {"action": "select"}
+        if last == want:
+            return {"action": "password"}
+        shown = last
+        return {"action": "refuse",
+                "message": f"Sign-in screen is {shown}, not {want} — not sending password"}
+    if lock not in ("locked", "unlocked") or not console:
+        return {"action": "refuse", "message": "Couldn't confirm user — not sending password"}
+    if console != want:
         return {"action": "refuse",
                 "message": f"Signed-in user is {console}, not {want} — not sending password"}
-    if console and console == want:
-        if not logonui:
-            return {"action": "refuse",
-                    "message": f"{want} is signed in and not at a password prompt — not sending password"}
-        return {"action": "password"}
-    if not logonui:
-        return {"action": "refuse", "message": "Couldn't confirm user — not sending password"}
-    # Signed out, sign-in screen is up.
-    if hide_last or not last:
-        return {"action": "select"}
-    if last == want:
-        return {"action": "password"}
-    return {"action": "refuse",
-            "message": f"Sign-in screen is {shown or last}, not {want} — not sending password"}
+    if lock == "unlocked":
+        return {"action": "refuse",
+                "message": f"{want} is signed in and the desktop is unlocked — not sending password"}
+    return {"action": "password"}
 
 
 def plan_wake(wake: str) -> list[tuple[bytes, float]]:
