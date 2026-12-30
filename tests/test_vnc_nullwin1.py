@@ -388,6 +388,64 @@ class VncCryptoTests(unittest.TestCase):
         self.assertEqual(login["password"], "LegacyWin1")
         self.assertFalse(login["type_username"])
 
+    def test_detect_parser_rejects_failed_and_empty_console_queries(self):
+        live_failure = (
+            "console_user=\n"
+            "logonui=1\n"
+            "last_user=.\\Administrator\n"
+            "hide_last=0\n"
+        )
+        parsed = vnc_win.parse_detect_output(live_failure)
+        self.assertFalse(parsed["ok"])
+        denied = vnc_win.parse_detect_output("status=error\nreason=console_query_denied\n")
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["reason"], "console_query_denied")
+        empty = vnc_win.parse_detect_output(
+            "status=ok\nsigned_out=0\nsession_lock=locked\nconsole_user=\n"
+            "last_user=Administrator\nhide_last=0\n"
+        )
+        self.assertFalse(empty["ok"])
+        self.assertEqual(empty["reason"], "console_user_unknown")
+        locked = vnc_win.parse_detect_output(
+            "status=ok\nsigned_out=0\nsession_lock=locked\n"
+            "console_user=WIN\\Administrator\nconnect_state=0\n"
+            "last_user=.\\Administrator\nhide_last=0\n"
+        )
+        self.assertTrue(locked["ok"])
+        self.assertEqual(locked["console_user"], "WIN\\Administrator")
+        self.assertEqual(locked["session_lock"], "locked")
+        unlocked = vnc_win.parse_detect_output(
+            "status=ok\nsigned_out=0\nsession_lock=unlocked\n"
+            "console_user=.\\Administrator\nlast_user=.\\Administrator\nhide_last=0\n"
+        )
+        self.assertTrue(unlocked["ok"])
+        self.assertEqual(unlocked["session_lock"], "unlocked")
+        signed_out = vnc_win.parse_detect_output(
+            "status=ok\nsigned_out=1\nsession_lock=signed_out\nconsole_user=\n"
+            "last_user=\nhide_last=1\n"
+        )
+        self.assertTrue(signed_out["ok"])
+        self.assertTrue(signed_out["signed_out"])
+
+    def test_decide_signin_refuses_unlocked_and_unconfirmed_empty_user(self):
+        unlocked = vnc_win.decide_signin("Administrator", {
+            "ok": True, "console_user": ".\\Administrator", "signed_out": False,
+            "session_lock": "unlocked", "last_user": "Administrator", "hide_last": False,
+        })
+        self.assertEqual(unlocked["action"], "refuse")
+        self.assertIn("unlocked", unlocked["message"])
+        # The live bug: WMI access denied left console_user empty while LogonUI ran.
+        stale = vnc_win.decide_signin("Administrator", {
+            "ok": True, "console_user": "", "logonui": True,
+            "last_user": ".\\Administrator", "hide_last": False,
+        })
+        self.assertEqual(stale["action"], "refuse")
+        denied = vnc_win.decide_signin("Administrator", {
+            "ok": False, "reason": "console_query_denied",
+        })
+        self.assertEqual(denied["action"], "refuse")
+        self.assertIn("Couldn't read the console session", denied["message"])
+
 
 class VncHttpTests(AuthBase):
     def setUp(self):
@@ -670,8 +728,8 @@ class VncHttpTests(AuthBase):
             cookie=self.owner, headers={"Origin": ORIGIN})
         self.assertEqual(st, 200, js)
         vnc_win.set_detector(lambda: {
-            "ok": True, "console_user": "WIN\\Administrator", "logonui": True,
-            "last_user": "Administrator", "hide_last": False,
+            "ok": True, "console_user": "WIN\\Administrator", "signed_out": False,
+            "session_lock": "locked", "last_user": "Administrator", "hide_last": False,
         })
         st, _, js, _ = self.req("/api/vnc/nullwin1/windows-login", "POST",
                                 {"connection": "missing-connection"},
@@ -727,8 +785,8 @@ class VncHttpTests(AuthBase):
                 }})
                 named = next(a for a in added["windows_accounts"] if a["username"] == "Ab")
                 vnc_win.set_detector(lambda: {
-                    "ok": True, "console_user": "", "logonui": True,
-                    "last_user": "", "hide_last": True,
+                    "ok": True, "console_user": "", "signed_out": True,
+                    "session_lock": "signed_out", "last_user": "", "hide_last": True,
                 })
                 st, _, js, raw = self.req(
                     "/api/vnc/nullwin1/windows-login", "POST",
@@ -793,8 +851,8 @@ class VncHttpTests(AuthBase):
             "username": "Administrator", "password": "Secret9", "make_default": True,
         }, "windows_wake": "none"})
         vnc_win.set_detector(lambda: {
-            "ok": True, "console_user": ".\\Administrator", "logonui": True,
-            "last_user": "Administrator", "hide_last": False,
+            "ok": True, "console_user": ".\\Administrator", "signed_out": False,
+            "session_lock": "locked", "last_user": "Administrator", "hide_last": False,
         })
         left, right = self._live_pair()
         try:
@@ -818,8 +876,8 @@ class VncHttpTests(AuthBase):
         left, right = self._live_pair()
         try:
             vnc_win.set_detector(lambda: {
-                "ok": True, "console_user": "other", "logonui": True,
-                "last_user": "other", "hide_last": False,
+                "ok": True, "console_user": "other", "signed_out": False,
+                "session_lock": "locked", "last_user": "other", "hide_last": False,
             })
             with self.assertRaises(vnc_win.SignInRefused) as ctx:
                 vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
@@ -843,8 +901,8 @@ class VncHttpTests(AuthBase):
             "username": "john", "password": "pw", "make_default": True,
         }, "windows_wake": "none"})
         vnc_win.set_detector(lambda: {
-            "ok": True, "console_user": "", "logonui": True,
-            "last_user": "", "hide_last": True,
+            "ok": True, "console_user": "", "signed_out": True,
+            "session_lock": "signed_out", "last_user": "", "hide_last": True,
         })
         left, right = self._live_pair()
         try:
@@ -857,6 +915,41 @@ class VncHttpTests(AuthBase):
             right.close()
         self.assertIn((1, vnc_win.XK_TAB), events)
         self.assertEqual(events[0], (1, ord("j")))
+
+    def test_user_check_refuses_unlocked_desktop_and_failed_query(self):
+        vnc_win.apply_update({"account": {
+            "username": "Administrator", "password": "Secret9", "make_default": True,
+        }, "windows_wake": "none"})
+        left, right = self._live_pair()
+        try:
+            vnc_win.set_detector(lambda: {
+                "ok": True, "console_user": "Administrator", "signed_out": False,
+                "session_lock": "unlocked", "last_user": "Administrator", "hide_last": False,
+            })
+            with self.assertRaises(vnc_win.SignInRefused) as ctx:
+                vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            self.assertIn("unlocked", ctx.exception.message)
+            self.assertEqual(self._drain(right), [])
+
+            vnc_win.set_detector(lambda: {
+                "ok": True, "console_user": "", "logonui": True,
+                "last_user": ".\\Administrator", "hide_last": False,
+            })
+            with self.assertRaises(vnc_win.SignInRefused) as ctx:
+                vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            self.assertIn("not sending password", ctx.exception.message)
+            self.assertEqual(self._drain(right), [])
+
+            vnc_win.set_detector(lambda: {"ok": False, "reason": "console_query_denied"})
+            with self.assertRaises(vnc_win.SignInRefused) as ctx:
+                vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            self.assertIn("Couldn't read the console session", ctx.exception.message)
+            self.assertEqual(self._drain(right), [])
+        finally:
+            vnc_win.set_detector(None)
+            vnc_win.unregister_live("conn-user-check", vnc_win._live.get("conn-user-check"))
+            left.close()
+            right.close()
 
     def test_choose_account_when_no_default(self):
         vnc_win.apply_update({"account": {
