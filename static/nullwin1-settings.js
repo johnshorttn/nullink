@@ -182,11 +182,20 @@
       makeDefault.textContent = "Set default";
       makeDefault.disabled = !!account.is_default;
       makeDefault.addEventListener("click", () => postBody({ default_account_id: account.id }));
+      if (account.is_default) {
+        const clearDefault = document.createElement("button");
+        clearDefault.type = "button";
+        clearDefault.textContent = "Clear default";
+        clearDefault.addEventListener("click", () => postBody({ clear_default_account: true }));
+        row.append(edit, makeDefault, clearDefault);
+      } else {
+        row.append(edit, makeDefault);
+      }
       const remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = "Remove";
       remove.addEventListener("click", () => removeAccount(account));
-      row.append(edit, makeDefault, remove);
+      row.append(remove);
       card.append(name, meta, row);
       list.appendChild(card);
     }

@@ -68,6 +68,22 @@ class NoAccount(LookupError):
     """The requested Windows account id is not saved."""
 
 
+class ChooseAccount(Exception):
+    """Several accounts are saved and none is the default. The caller must pick one."""
+
+    def __init__(self, accounts: list[dict]):
+        super().__init__("choose_account")
+        self.accounts = accounts
+
+
+class SignInRefused(Exception):
+    """The console user could not be confirmed. No password was typed."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
 class CryptoError(VncError):
     pass
 
@@ -251,12 +267,15 @@ def normalize_username(username) -> str:
 
 
 def _sync_default_password(secrets_doc: dict) -> None:
-    """Keep windows_password equal to the default account so older readers still work."""
+    """Keep windows_password equal to the default account so older readers still work.
+
+    A cleared default stays cleared. Sign-in asks which account to use.
+    """
     accounts = secrets_doc.get("windows_accounts") or []
     default_id = secrets_doc.get("default_account_id") or ""
-    if default_id not in {a.get("id") for a in accounts}:
-        default_id = accounts[0]["id"] if accounts else ""
-        secrets_doc["default_account_id"] = default_id
+    if default_id and default_id not in {a.get("id") for a in accounts}:
+        default_id = ""
+        secrets_doc["default_account_id"] = ""
     password = ""
     for acc in accounts:
         if acc.get("id") == default_id:
@@ -382,7 +401,11 @@ def decrypt_secrets(blob: dict) -> dict:
             })
         default_id = str(data.get("default_account_id") or "")
         if default_id not in {a["id"] for a in accounts}:
-            default_id = accounts[0]["id"] if accounts else ""
+            # Older single-password files had no account list. Keep that one account as the default.
+            if accounts and not isinstance(raw_accounts, list):
+                default_id = accounts[0]["id"]
+            else:
+                default_id = ""
         doc = {
             "vnc_password": vnc_pw,
             "windows_password": "",
@@ -560,7 +583,9 @@ def apply_update(body: dict) -> dict:
     if isinstance(body.get("remove_account_id"), str) and body.get("remove_account_id"):
         rid = body["remove_account_id"]
         current["windows_accounts"] = [a for a in current["windows_accounts"] if a["id"] != rid]
-    if isinstance(body.get("default_account_id"), str) and body.get("default_account_id"):
+    if body.get("clear_default_account"):
+        current["default_account_id"] = ""
+    elif isinstance(body.get("default_account_id"), str) and body.get("default_account_id"):
         want = body["default_account_id"]
         if any(a["id"] == want for a in current["windows_accounts"]):
             current["default_account_id"] = want
@@ -616,7 +641,7 @@ def _apply_account(secrets_doc: dict, spec: dict) -> None:
         "type_username": type_username,
         "updated_at": _now(),
     })
-    if spec.get("make_default") or not secrets_doc.get("default_account_id"):
+    if spec.get("make_default") or (len(accounts) == 1 and not secrets_doc.get("default_account_id")):
         secrets_doc["default_account_id"] = new_id
 
 
@@ -652,6 +677,11 @@ def resolve_windows_account(secrets_doc: dict, account_id: str = "") -> dict:
         chosen = next((a for a in accounts if a.get("id") == default_id), None)
         if chosen is None and len(accounts) == 1:
             chosen = accounts[0]
+        elif chosen is None and len(accounts) > 1:
+            raise ChooseAccount([
+                {"id": a.get("id"), "username": a.get("username") or ""}
+                for a in accounts
+            ])
     if chosen is None or not chosen.get("password"):
         raise PasswordMissing()
     return chosen
@@ -774,28 +804,192 @@ def unregister_live(conn_id: str, live: LiveVnc | None) -> None:
             _live.pop(conn_id, None)
 
 
-def windows_login(conn_id: str, owner_id: str, account_id: str = "", sleeper=time.sleep) -> None:
-    """Type one saved Windows account into the live upstream VNC socket."""
-    with _live_guard:
-        live = _live.get(conn_id)
-        if not live or live.closed or live.owner_id != owner_id:
-            raise LookupError("no_connection")
-        upstream = live.upstream
-        lock = live.lock
-    login = load_windows_login(account_id)
-    planned = plan_windows_login(
-        login["password"], login["wake"], login["username"], login["type_username"])
+def normalize_windows_user(name: str) -> str:
+    """DOMAIN\\user, .\\user, user@domain, and user compare as the same account."""
+    name = str(name or "").strip()
+    if not name:
+        return ""
+    if "\\" in name:
+        name = name.rsplit("\\", 1)[-1]
+    if "@" in name:
+        name = name.split("@", 1)[0]
+    return name.casefold()
+
+
+_detector = None
+
+
+def set_detector(fn) -> None:
+    """Test hook. Production uses SSH when the key and user are configured."""
+    global _detector
+    _detector = fn
+
+
+_DETECT_PS = (
+    "$ErrorActionPreference='SilentlyContinue';"
+    "$cs=Get-CimInstance Win32_ComputerSystem;"
+    "$user=[string]$cs.UserName;"
+    "$logon=[bool](Get-Process -Name LogonUI);"
+    "$lu=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI';"
+    "$last=[string]$lu.LastLoggedOnUser;"
+    "$pol=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System';"
+    "$hide=0; if($pol -and $pol.dontdisplaylastusername){$hide=[int]$pol.dontdisplaylastusername};"
+    "Write-Output ('console_user='+$user);"
+    "Write-Output ('logonui='+$(if($logon){'1'}else{'0'}));"
+    "Write-Output ('last_user='+$last);"
+    "Write-Output ('hide_last='+$hide);"
+)
+
+
+def parse_detect_output(text: str) -> dict:
+    fields = {}
+    for line in str(text or "").splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        fields[key.strip()] = value.strip()
+    if "console_user" not in fields or "logonui" not in fields:
+        return {"ok": False, "reason": "unreadable"}
+    return {
+        "ok": True,
+        "console_user": fields.get("console_user") or "",
+        "logonui": fields.get("logonui") == "1",
+        "last_user": fields.get("last_user") or "",
+        "hide_last": fields.get("hide_last") == "1",
+    }
+
+
+def ssh_detect() -> dict:
+    """Ask nullwin1 who owns the console. Fail closed when SSH is not configured."""
+    import subprocess
+    user = os.environ.get("NULLINK_VNC_NULLWIN1_SSH_USER", "").strip()
+    key = os.environ.get("NULLINK_VNC_NULLWIN1_SSH_KEY", "").strip()
+    if not user or not key or not os.path.isfile(key):
+        return {"ok": False, "reason": "unconfigured"}
+    host = nullwin1_target()[0]
+    port = os.environ.get("NULLINK_VNC_NULLWIN1_SSH_PORT", "22").strip() or "22"
+    if not port.isdigit():
+        return {"ok": False, "reason": "unconfigured"}
+    cmd = [
+        "ssh", "-i", key, "-p", port,
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=yes",
+        f"{user}@{host}",
+        "powershell", "-NoProfile", "-NonInteractive", "-Command", _DETECT_PS,
+    ]
     try:
-        with lock:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"ok": False, "reason": "unreachable"}
+    if proc.returncode != 0:
+        return {"ok": False, "reason": "unreachable"}
+    return parse_detect_output(proc.stdout)
+
+
+def detect_console() -> dict:
+    if _detector is not None:
+        snap = _detector()
+        return snap if isinstance(snap, dict) else {"ok": False, "reason": "unreadable"}
+    return ssh_detect()
+
+
+def decide_signin(account_username: str, snap: dict) -> dict:
+    """Return action password|select, or refuse. Never includes a password."""
+    want = normalize_windows_user(account_username)
+    if not want:
+        return {"action": "refuse", "message": "Account has no username — not sending password"}
+    if not snap or not snap.get("ok"):
+        if snap and snap.get("reason") == "unconfigured":
+            return {"action": "refuse",
+                    "message": "Windows user check is not configured — not sending password"}
+        return {"action": "refuse", "message": "Couldn't confirm user — not sending password"}
+    console = normalize_windows_user(snap.get("console_user") or "")
+    last = normalize_windows_user(snap.get("last_user") or "")
+    logonui = bool(snap.get("logonui"))
+    hide_last = bool(snap.get("hide_last"))
+    shown = console or ("" if hide_last else last)
+    if console and console != want:
+        return {"action": "refuse",
+                "message": f"Signed-in user is {console}, not {want} — not sending password"}
+    if console and console == want:
+        if not logonui:
+            return {"action": "refuse",
+                    "message": f"{want} is signed in and not at a password prompt — not sending password"}
+        return {"action": "password"}
+    if not logonui:
+        return {"action": "refuse", "message": "Couldn't confirm user — not sending password"}
+    # Signed out, sign-in screen is up.
+    if hide_last or not last:
+        return {"action": "select"}
+    if last == want:
+        return {"action": "password"}
+    return {"action": "refuse",
+            "message": f"Sign-in screen is {shown or last}, not {want} — not sending password"}
+
+
+def plan_wake(wake: str) -> list[tuple[bytes, float]]:
+    wake = normalize_wake(wake)
+    if wake == "ctrl_alt_del":
+        chord = [
+            key_event(True, XK_CONTROL_L), key_event(True, XK_ALT_L), key_event(True, XK_DELETE),
+            key_event(False, XK_DELETE), key_event(False, XK_ALT_L), key_event(False, XK_CONTROL_L),
+        ]
+        return _pause_last(chord, WAKE_PAUSE["ctrl_alt_del"])
+    if wake == "space":
+        return _pause_last([key_event(True, XK_SPACE), key_event(False, XK_SPACE)], WAKE_PAUSE["space"])
+    return []
+
+
+def plan_password_entry(password: str, username: str = "", select_user: bool = False) -> list[tuple[bytes, float]]:
+    password = normalize_windows_password(password)
+    planned: list[tuple[bytes, float]] = []
+    if select_user:
+        typed = normalize_username(username)
+        if not typed:
+            raise ValueError("invalid_username")
+        planned.extend(_type_text(typed))
+        planned.extend(_pause_last([key_event(True, XK_TAB), key_event(False, XK_TAB)], KEY_PAUSE))
+    planned.extend(_type_text(password))
+    planned.extend(_pause_last([key_event(True, XK_RETURN), key_event(False, XK_RETURN)], 0.0))
+    return planned
+
+
+def _send_plan(live: LiveVnc, planned: list[tuple[bytes, float]], sleeper) -> None:
+    try:
+        with live.lock:
             if live.closed:
                 raise LookupError("no_connection")
             for frame, pause in planned:
-                upstream.sendall(frame)
+                live.upstream.sendall(frame)
                 if pause:
                     sleeper(pause)
     except OSError as exc:
         raise ConnectionError("vnc closed") from exc
-    audit("windows_login_sent", wake=login["wake"], account=login["id"], user=login["username"])
+
+
+def windows_login(conn_id: str, owner_id: str, account_id: str = "", sleeper=time.sleep) -> None:
+    """Wake, confirm the console user, then type only what that screen should receive."""
+    login = load_windows_login(account_id)
+    with _live_guard:
+        live = _live.get(conn_id)
+        if not live or live.closed or live.owner_id != owner_id:
+            raise LookupError("no_connection")
+    decision = decide_signin(login["username"], detect_console())
+    if decision["action"] == "refuse":
+        audit("windows_login_refused", account=login["id"], user=login["username"])
+        raise SignInRefused(decision["message"])
+    _send_plan(live, plan_wake(login["wake"]), sleeper)
+    if login["wake"] != "none":
+        sleeper(0.8)
+    again = decide_signin(login["username"], detect_console())
+    if again["action"] != decision["action"]:
+        audit("windows_login_refused", account=login["id"], user=login["username"])
+        raise SignInRefused(again.get("message") or "Couldn't confirm user — not sending password")
+    select_user = again["action"] == "select"
+    _send_plan(live, plan_password_entry(login["password"], login["username"], select_user), sleeper)
+    audit("windows_login_sent", wake=login["wake"], account=login["id"], user=login["username"],
+          mode=again["action"])
 
 
 def ws_accept(key: str) -> str:

@@ -354,7 +354,8 @@ class VncCryptoTests(unittest.TestCase):
         vnc_win.apply_update({"remove_account_id": john_id})
         left = vnc_win.status()["windows_accounts"]
         self.assertEqual([a["username"] for a in left], ["Administrator"])
-        self.assertTrue(left[0]["is_default"])
+        self.assertFalse(left[0]["is_default"])
+        self.assertEqual(vnc_win.status()["default_account_id"], "")
         raw = vnc_win.cred_path().read_text(encoding="utf-8")
         self.assertNotIn("AdminSecret1", raw)
         self.assertNotIn("OtherSecret2", raw)
@@ -664,9 +665,14 @@ class VncHttpTests(AuthBase):
     def test_windows_login_injects_key_events(self):
         st, _, js, _ = self.req(
             "/api/vnc/nullwin1", "POST",
-            {"vnc_password": PASSWORD, "windows_password": "A!", "windows_wake": "ctrl_alt_del"},
+            {"vnc_password": PASSWORD, "windows_wake": "ctrl_alt_del",
+             "account": {"username": "Administrator", "password": "A!", "make_default": True}},
             cookie=self.owner, headers={"Origin": ORIGIN})
         self.assertEqual(st, 200, js)
+        vnc_win.set_detector(lambda: {
+            "ok": True, "console_user": "WIN\\Administrator", "logonui": True,
+            "last_user": "Administrator", "hide_last": False,
+        })
         st, _, js, _ = self.req("/api/vnc/nullwin1/windows-login", "POST",
                                 {"connection": "missing-connection"},
                                 cookie=self.owner, headers={"Origin": ORIGIN})
@@ -720,6 +726,10 @@ class VncHttpTests(AuthBase):
                     "username": "Ab", "password": "a", "type_username": True, "make_default": False,
                 }})
                 named = next(a for a in added["windows_accounts"] if a["username"] == "Ab")
+                vnc_win.set_detector(lambda: {
+                    "ok": True, "console_user": "", "logonui": True,
+                    "last_user": "", "hide_last": True,
+                })
                 st, _, js, raw = self.req(
                     "/api/vnc/nullwin1/windows-login", "POST",
                     {"connection": conn, "account_id": named["id"]},
@@ -728,9 +738,10 @@ class VncHttpTests(AuthBase):
                 self.assertNotIn(b"Ab", raw)  # username may be absent; password must be
                 self.assertNotIn(b"\"a\"", raw)
         finally:
+            vnc_win.set_detector(None)
             if sock is not None:
                 sock.close()
-        self.assertTrue(mock.finished.wait(6))
+        self.assertTrue(mock.finished.wait(12))
         self.assertIsNone(mock.error, mock.error)
         self.assertEqual(mock.selected, 2)
         self.assertEqual(mock.response, DES_RESPONSE)
@@ -756,6 +767,121 @@ class VncHttpTests(AuthBase):
         audit = (server.DATA / "vnc_audit.jsonl").read_text(encoding="utf-8")
         self.assertNotIn("A!", audit)
         self.assertNotIn(PASSWORD, audit)
+
+    def _live_pair(self):
+        left, right = socket.socketpair()
+        lock = threading.Lock()
+        vnc_win.register_live("conn-user-check", "owner-1", left, lock)
+        return left, right
+
+    def _drain(self, sock):
+        sock.settimeout(0.2)
+        buf = bytearray()
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        except socket.timeout:
+            pass
+        events, _marks = _parse_login_stream(bytes(buf))
+        return events
+
+    def test_user_check_password_only_when_session_matches(self):
+        vnc_win.apply_update({"account": {
+            "username": "Administrator", "password": "Secret9", "make_default": True,
+        }, "windows_wake": "none"})
+        vnc_win.set_detector(lambda: {
+            "ok": True, "console_user": ".\\Administrator", "logonui": True,
+            "last_user": "Administrator", "hide_last": False,
+        })
+        left, right = self._live_pair()
+        try:
+            vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            events = self._drain(right)
+        finally:
+            vnc_win.set_detector(None)
+            vnc_win.unregister_live("conn-user-check", vnc_win._live.get("conn-user-check"))
+            left.close()
+            right.close()
+        keysyms = [sym for _down, sym in events]
+        self.assertNotIn(vnc_win.XK_TAB, keysyms)
+        self.assertIn(vnc_win.XK_RETURN, keysyms)
+        self.assertEqual(vnc_win.normalize_windows_user("DOMAIN\\John"), "john")
+        self.assertEqual(vnc_win.normalize_windows_user("john@nullwin1"), "john")
+
+    def test_user_check_refuses_mismatch_and_unknown(self):
+        vnc_win.apply_update({"account": {
+            "username": "Administrator", "password": "Secret9", "make_default": True,
+        }, "windows_wake": "none"})
+        left, right = self._live_pair()
+        try:
+            vnc_win.set_detector(lambda: {
+                "ok": True, "console_user": "other", "logonui": True,
+                "last_user": "other", "hide_last": False,
+            })
+            with self.assertRaises(vnc_win.SignInRefused) as ctx:
+                vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            self.assertIn("other", ctx.exception.message)
+            self.assertIn("not sending password", ctx.exception.message)
+            self.assertEqual(self._drain(right), [])
+
+            vnc_win.set_detector(lambda: {"ok": False, "reason": "unconfigured"})
+            with self.assertRaises(vnc_win.SignInRefused) as ctx:
+                vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            self.assertIn("not configured", ctx.exception.message)
+            self.assertEqual(self._drain(right), [])
+        finally:
+            vnc_win.set_detector(None)
+            vnc_win.unregister_live("conn-user-check", vnc_win._live.get("conn-user-check"))
+            left.close()
+            right.close()
+
+    def test_signed_out_types_username_only_when_prompt_confirmed(self):
+        vnc_win.apply_update({"account": {
+            "username": "john", "password": "pw", "make_default": True,
+        }, "windows_wake": "none"})
+        vnc_win.set_detector(lambda: {
+            "ok": True, "console_user": "", "logonui": True,
+            "last_user": "", "hide_last": True,
+        })
+        left, right = self._live_pair()
+        try:
+            vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            events = self._drain(right)
+        finally:
+            vnc_win.set_detector(None)
+            vnc_win.unregister_live("conn-user-check", vnc_win._live.get("conn-user-check"))
+            left.close()
+            right.close()
+        self.assertIn((1, vnc_win.XK_TAB), events)
+        self.assertEqual(events[0], (1, ord("j")))
+
+    def test_choose_account_when_no_default(self):
+        vnc_win.apply_update({"account": {
+            "username": "Administrator", "password": "Secret9", "make_default": True,
+        }})
+        vnc_win.apply_update({"account": {
+            "username": "john", "password": "Other9", "make_default": False,
+        }})
+        vnc_win.apply_update({"clear_default_account": True})
+        st = vnc_win.status()
+        self.assertEqual(st["default_account_id"], "")
+        self.assertFalse(any(a["is_default"] for a in st["windows_accounts"]))
+        with self.assertRaises(vnc_win.ChooseAccount) as ctx:
+            vnc_win.load_windows_login()
+        names = sorted(a["username"] for a in ctx.exception.accounts)
+        self.assertEqual(names, ["Administrator", "john"])
+        dumped = json.dumps(ctx.exception.accounts)
+        self.assertNotIn("Secret9", dumped)
+        self.assertNotIn("Other9", dumped)
+        st_code, _, js, raw = self.req(
+            "/api/vnc/nullwin1/windows-login", "POST", {"connection": "conn-user-check"},
+            cookie=self.owner, headers={"Origin": ORIGIN})
+        self.assertEqual(st_code, 409, js)
+        self.assertEqual(js["error"], "choose_account")
+        self.assertNotIn(b"Secret9", raw)
 
 
 class CaptureRfb(threading.Thread):

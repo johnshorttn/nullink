@@ -116,15 +116,25 @@ function accountLabel(account) {
   return (account && account.username) || "Saved account";
 }
 
+let defaultAccountId = "";
+
 function selectedAccount() {
-  if (accountSel && windowsAccounts.length > 1) {
-    return windowsAccounts.find((a) => a.id === accountSel.value) || windowsAccounts[0];
+  if (windowsAccounts.length === 1) return windowsAccounts[0];
+  if (accountSel && windowsAccounts.length > 1 && defaultAccountId) {
+    return windowsAccounts.find((a) => a.id === accountSel.value)
+      || windowsAccounts.find((a) => a.is_default)
+      || null;
   }
-  return windowsAccounts.find((a) => a.is_default) || windowsAccounts[0] || null;
+  return windowsAccounts.find((a) => a.is_default) || null;
+}
+
+function needsChooser() {
+  return windowsAccounts.length > 1 && !defaultAccountId;
 }
 
 function noteWindows(data) {
   windowsAccounts = (data && data.windows_accounts) || [];
+  defaultAccountId = (data && data.default_account_id) || "";
   if (accountSel) {
     const previous = accountSel.value;
     accountSel.replaceChildren();
@@ -143,7 +153,8 @@ function noteWindows(data) {
   }
   const chosen = selectedAccount();
   if (winBtn) {
-    winBtn.textContent = chosen && chosen.username ? "Sign in: " + chosen.username : "Windows Sign-In";
+    if (needsChooser()) winBtn.textContent = "Windows Sign-In";
+    else winBtn.textContent = chosen && chosen.username ? "Sign in: " + chosen.username : "Windows Sign-In";
   }
 }
 
@@ -173,37 +184,79 @@ if (accountSel) {
   });
 }
 
+async function sendWindowsLogin(account) {
+  if (!account || !account.password_configured) {
+    setStatus("Save a Windows account, then press Windows Sign-In.");
+    openSettings(false, "windows");
+    return;
+  }
+  setStatus("Checking the signed-in user...");
+  winBtn.disabled = true;
+  try {
+    const r = await fetch("/api/vnc/nullwin1/windows-login", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ connection: connId, account_id: account.id }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      setStatus("Sent");
+    } else if (data.error === "windows_password_required" || data.error === "no_account") {
+      setStatus("Save a Windows account, then press Windows Sign-In.");
+      openSettings(false, "windows");
+    } else if (data.error === "choose_account") {
+      openChooser(data.accounts || windowsAccounts);
+    } else {
+      setStatus(data.message || data.error || "Windows sign-in failed");
+    }
+  } catch (_) {
+    setStatus("Windows sign-in failed");
+  } finally {
+    if (rfb) winBtn.disabled = false;
+  }
+}
+
+function openChooser(accounts) {
+  const box = document.getElementById("vnc-chooser");
+  const list = document.getElementById("vnc-chooser-list");
+  if (!box || !list) return;
+  list.replaceChildren();
+  for (const account of accounts) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pick";
+    btn.textContent = account.username || "Saved account";
+    btn.addEventListener("click", () => {
+      box.classList.add("hidden");
+      sendWindowsLogin(windowsAccounts.find((a) => a.id === account.id) || account);
+    });
+    list.appendChild(btn);
+  }
+  box.classList.remove("hidden");
+  setStatus("Choose which Windows user to sign in.");
+}
+
+const chooserCancel = document.getElementById("vnc-chooser-cancel");
+if (chooserCancel) {
+  chooserCancel.addEventListener("click", () => {
+    document.getElementById("vnc-chooser").classList.add("hidden");
+    setStatus("Sign-in cancelled.");
+  });
+}
+
 if (winBtn) {
   winBtn.addEventListener("click", async () => {
-    const chosen = selectedAccount();
-    if (!chosen || !chosen.password_configured) {
+    if (!windowsAccounts.length) {
       setStatus("Save a Windows account, then press Windows Sign-In.");
       openSettings(false, "windows");
       return;
     }
-    setStatus("Sending Windows sign-in...");
-    winBtn.disabled = true;
-    try {
-      const r = await fetch("/api/vnc/nullwin1/windows-login", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ connection: connId, account_id: chosen.id }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (r.ok) {
-        setStatus("Sent");
-      } else if (data.error === "windows_password_required" || data.error === "no_account") {
-        setStatus("Save a Windows account, then press Windows Sign-In.");
-        openSettings(false, "windows");
-      } else {
-        setStatus(data.message || data.error || "Windows sign-in failed");
-      }
-    } catch (_) {
-      setStatus("Windows sign-in failed");
-    } finally {
-      if (rfb) winBtn.disabled = false;
+    if (needsChooser()) {
+      openChooser(windowsAccounts);
+      return;
     }
+    await sendWindowsLogin(selectedAccount());
   });
 }
 
