@@ -77,6 +77,24 @@
       font: inherit; padding: 8px 10px;
     }
     .hidden { display: none !important; }
+    #vnc-chooser {
+      position: fixed; inset: 0; background: rgba(0,0,0,.55);
+      display: flex; align-items: flex-end; justify-content: center; z-index: 20;
+    }
+    #vnc-chooser .sheet {
+      width: min(520px, 100%); background: var(--bg2); color: var(--text);
+      border-radius: 16px 16px 0 0; padding: 16px 16px 20px;
+    }
+    #vnc-chooser h2 { margin: 0 0 12px; font-size: 1.1rem; }
+    #vnc-chooser button.pick {
+      display: block; width: 100%; min-height: 52px; margin: 0 0 8px;
+      border-radius: 12px; border: 1px solid var(--line); background: var(--bg);
+      color: var(--text); font: inherit; font-size: 1.05rem; text-align: left; padding: 12px 14px;
+    }
+    #vnc-chooser button.cancel {
+      width: 100%; min-height: 48px; margin-top: 4px; border-radius: 12px;
+      border: 1px solid var(--line); background: var(--bg3); color: var(--text); font: inherit;
+    }
   </style>
 </head>
 <body>
@@ -99,7 +117,14 @@
              enterkeyhint="done" aria-label="Type to the Windows desktop" />
     </div>
   </div>
-  <script src="/nullwin1-settings.js?v=vnc3"></script>
-  <script type="module" src="/vnc/nullwin1.js?v=vnc3"></script>
+  <div id="vnc-chooser" class="hidden" role="dialog" aria-modal="true" aria-labelledby="vnc-chooser-title">
+    <div class="sheet">
+      <h2 id="vnc-chooser-title">Which Windows user?</h2>
+      <div id="vnc-chooser-list"></div>
+      <button type="button" class="cancel" id="vnc-chooser-cancel">Cancel</button>
+    </div>
+  </div>
+  <script src="/nullwin1-settings.js?v=vnc4"></script>
+  <script type="module" src="/vnc/nullwin1.js?v=vnc4"></script>
 </body>
 </html>

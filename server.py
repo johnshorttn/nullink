@@ -7051,6 +7051,12 @@ class Handler(BaseHTTPRequestHandler):
         account_id = str((body or {}).get("account_id") or "")
         try:
             vnc_win.windows_login(conn_id, str(rec.get("id") or ""), account_id)
+        except vnc_win.ChooseAccount as exc:
+            return self._json(409, {"error": "choose_account",
+                                    "message": "Choose a Windows account.",
+                                    "accounts": exc.accounts})
+        except vnc_win.SignInRefused as exc:
+            return self._json(409, {"error": "user_unconfirmed", "message": exc.message})
         except vnc_win.NoAccount:
             return self._json(404, {"error": "no_account",
                                     "message": "That Windows account is not saved."})
