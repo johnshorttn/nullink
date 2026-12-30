@@ -427,6 +427,42 @@ class VncCryptoTests(unittest.TestCase):
         self.assertTrue(signed_out["ok"])
         self.assertTrue(signed_out["signed_out"])
 
+    def test_ssh_detect_sends_script_on_stdin(self):
+        key = Path("/tmp/nullwin1-detect-test-key")
+        key.write_text("not-a-real-key\n", encoding="utf-8")
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["input"] = kwargs.get("input")
+            class Proc:
+                returncode = 1
+                stdout = ""
+                stderr = "The command line is too long.\r\n"
+            return Proc()
+
+        prev_user = os.environ.get("NULLINK_VNC_NULLWIN1_SSH_USER")
+        prev_key = os.environ.get("NULLINK_VNC_NULLWIN1_SSH_KEY")
+        os.environ["NULLINK_VNC_NULLWIN1_SSH_USER"] = "nullcheck"
+        os.environ["NULLINK_VNC_NULLWIN1_SSH_KEY"] = str(key)
+        try:
+            with patch("subprocess.run", fake_run):
+                result = vnc_win.ssh_detect()
+        finally:
+            if prev_user is None:
+                os.environ.pop("NULLINK_VNC_NULLWIN1_SSH_USER", None)
+            else:
+                os.environ["NULLINK_VNC_NULLWIN1_SSH_USER"] = prev_user
+            if prev_key is None:
+                os.environ.pop("NULLINK_VNC_NULLWIN1_SSH_KEY", None)
+            else:
+                os.environ["NULLINK_VNC_NULLWIN1_SSH_KEY"] = prev_key
+            key.unlink(missing_ok=True)
+        self.assertEqual(result, {"ok": False, "reason": "detect_script_failed"})
+        self.assertEqual(seen["input"], vnc_win._DETECT_PS)
+        self.assertLess(len(seen["cmd"][-1]), 2000)
+        self.assertNotIn("EncodedCommand", " ".join(seen["cmd"]))
+
     def test_decide_signin_refuses_unlocked_and_unconfirmed_empty_user(self):
         unlocked = vnc_win.decide_signin("Administrator", {
             "ok": True, "console_user": ".\\Administrator", "signed_out": False,
@@ -445,6 +481,30 @@ class VncCryptoTests(unittest.TestCase):
         })
         self.assertEqual(denied["action"], "refuse")
         self.assertIn("Couldn't read the console session", denied["message"])
+        failed = vnc_win.decide_signin("Administrator", {
+            "ok": False, "reason": "detect_script_failed",
+        })
+        self.assertEqual(failed["action"], "refuse")
+        self.assertIn("could not run", failed["message"])
+
+    def test_detect_remote_command_stays_short_and_launch_failures_are_clear(self):
+        remote = vnc_win.DETECT_REMOTE_COMMAND
+        self.assertLess(len(remote), 2000)
+        self.assertNotIn("EncodedCommand", remote)
+        self.assertNotIn("$", remote)
+        argv = vnc_win.detect_ssh_argv("nullcheck", "100.113.198.24", "22", "/tmp/nullwin1-test-key")
+        self.assertEqual(argv[-1], remote)
+        self.assertIn("-T", argv)
+        self.assertEqual(
+            vnc_win.classify_detect_failure(1, "", "The command line is too long.\r\n"),
+            "detect_script_failed",
+        )
+        self.assertEqual(
+            vnc_win.classify_detect_failure(
+                1, "", "'powershell' is not recognized as an internal or external command\r\n"),
+            "detect_script_failed",
+        )
+        self.assertEqual(vnc_win.classify_detect_failure(255, "", "Connection timed out"), "unreachable")
 
 
 class VncHttpTests(AuthBase):

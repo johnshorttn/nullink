@@ -830,6 +830,16 @@ def set_detector(fn) -> None:
 # that account has Query Information on the Console connection. Any failure
 # is printed as status=error. An empty username is reported only after the
 # console session was queried successfully and had no user.
+# Sent on SSH stdin. The remote command line stays short: Windows rejects a
+# long `powershell -EncodedCommand` with "The command line is too long."
+# `-Command -` reads stdin one line at a time, so a multiline script never
+# runs. This launcher reads the whole script, including when SSH allocates
+# no TTY. No `$` in the command, so a PowerShell default shell will not expand it.
+DETECT_REMOTE_COMMAND = (
+    'powershell -NoProfile -NonInteractive -Command '
+    '"Invoke-Expression ([Console]::In.ReadToEnd())"'
+)
+
 _DETECT_PS = r"""
 $ErrorActionPreference = 'Stop'
 function Fail([string]$reason) {
@@ -935,6 +945,18 @@ Write-Output ('last_user=' + $last)
 Write-Output ('hide_last=' + $hide)
 """
 
+# `powershell -Command -` can continue after an error and still exit 0.
+# Wrap the query so a crash still prints status=error and a non-zero exit.
+_DETECT_PS = (
+    "try {\n"
+    + _DETECT_PS
+    + "\n} catch {\n"
+    + "  Write-Output 'status=error'\n"
+    + "  Write-Output 'reason=detect_script_failed'\n"
+    + "  exit 2\n"
+    + "}\n"
+)
+
 
 def parse_detect_output(text: str) -> dict:
     """Accept only a complete successful console query. Anything else is not ok."""
@@ -982,17 +1004,11 @@ def ssh_detect() -> dict:
     port = os.environ.get("NULLINK_VNC_NULLWIN1_SSH_PORT", "22").strip() or "22"
     if not port.isdigit():
         return {"ok": False, "reason": "unconfigured"}
-    cmd = [
-        "ssh", "-i", key, "-p", port,
-        "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=8",
-        "-o", "StrictHostKeyChecking=yes",
-        f"{user}@{host}",
-        "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-        base64.b64encode(_DETECT_PS.encode("utf-16le")).decode("ascii"),
-    ]
+    cmd = detect_ssh_argv(user, host, port, key)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        # Script goes on stdin. The launcher needs no TTY (PermitTTY no).
+        proc = subprocess.run(
+            cmd, input=_DETECT_PS, capture_output=True, text=True, timeout=20, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {"ok": False, "reason": "unreachable"}
     parsed = parse_detect_output(proc.stdout)
@@ -1000,9 +1016,40 @@ def ssh_detect() -> dict:
         return parsed
     if not parsed.get("ok") and parsed.get("reason") not in (None, "unreadable"):
         return parsed
-    if proc.returncode != 0:
-        return {"ok": False, "reason": "unreachable"}
-    return {"ok": False, "reason": parsed.get("reason") or "unreadable"}
+    return {"ok": False, "reason": classify_detect_failure(proc.returncode, proc.stdout, proc.stderr)}
+
+
+def detect_ssh_argv(user: str, host: str, port: str, key: str) -> list[str]:
+    """SSH argv. The remote command is only the short PowerShell launcher."""
+    return [
+        "ssh", "-i", key, "-p", port,
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=yes",
+        "-T",
+        f"{user}@{host}",
+        DETECT_REMOTE_COMMAND,
+    ]
+
+
+def classify_detect_failure(returncode: int, stdout: str, stderr: str) -> str:
+    """Separate a broken remote launcher from an SSH transport failure."""
+    blob = f"{stdout or ''}\n{stderr or ''}".lower()
+    launch_failed = (
+        "command line is too long",
+        "is not recognized as an internal or external command",
+        "is not recognized as the name of a cmdlet",
+        "powershell : the term",
+        "cannot find the file",
+    )
+    if any(marker in blob for marker in launch_failed):
+        return "detect_script_failed"
+    # OpenSSH uses 255 for its own connection and authentication failures.
+    if returncode == 255:
+        return "unreachable"
+    if returncode != 0 or (stderr or "").strip():
+        return "detect_script_failed"
+    return "unreadable"
 
 
 def detect_console() -> dict:
@@ -1028,6 +1075,9 @@ def decide_signin(account_username: str, snap: dict) -> dict:
         if reason == "lock_state_unknown":
             return {"action": "refuse",
                     "message": "Couldn't confirm whether the session is locked — not sending password"}
+        if reason == "detect_script_failed":
+            return {"action": "refuse",
+                    "message": "Windows user check could not run — not sending password"}
         return {"action": "refuse", "message": "Couldn't confirm user — not sending password"}
     console = normalize_windows_user(snap.get("console_user") or "")
     last = normalize_windows_user(snap.get("last_user") or "")
