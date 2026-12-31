@@ -1,10 +1,10 @@
 """Fixture-only regression tests; no SMTP, private messages or external APIs."""
-import copy, hashlib, json, os, pathlib, sys, unittest
+import copy, hashlib, json, os, pathlib, sqlite3, sys, types, unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-import app, rules, api_v1
-from workspace import Workspace, permissions, routing, require_read, reply_identity
+import app, cases, rules, api_v1
+from workspace import OWNER, Workspace, permissions, routing, require_read, reply_identity
 import test_nullmail as base
 
 
@@ -63,6 +63,54 @@ class StateTests(base.CoreTests):
             with self.assertRaises(OSError):self.state.process_new(self.mail,self.ids)
         self.assertEqual(self.state.history()[0]['status'],'interrupted')
         self.assertEqual(self.state.process_new(self.mail,self.ids),0)
+
+    def add(self,*names):
+        src=self.mail.locate('inbox',self.key).read_bytes();keys=[]
+        for i,n in enumerate(names):
+            f=self.root/'mail/new'/n;f.write_bytes(src);os.utime(f,(1000-i,1000-i));keys.append(self.mail.key(f))
+        return keys
+    def broken_case(self):
+        """A case whose linked message vanished without a tombstone (e.g. removed outside Nullmail)."""
+        service=cases.Cases(self.state,self.mail,self.ids,OWNER,permissions(OWNER,self.ids));key,=self.add('linked')
+        case=service.create({'title':'Gone','request_id':'fixture-broken-case','message':cases.reference(key)})['case'];self.mail.locate('inbox',key).unlink()
+        with self.assertRaises(FileNotFoundError):service.accessible(case['id'])
+        return case['id']
+    def test_unavailable_case_skips_only_that_action(self):
+        case=self.broken_case();self.state.initialize_baseline(self.mail)
+        self.state.save_rule(rule(priority=1,name='To case',actions=[{'type':'add_to_case','value':case},{'type':'priority','value':'high'}]),OWNER,self.ids)
+        self.state.save_rule(rule(id='b'*24,priority=2,actions=[{'type':'archive'}]),OWNER,self.ids);key,=self.add('fresh')
+        self.assertEqual(self.state.process_new(self.mail,self.ids),1);self.mail.locate('archive',key)
+        run=self.state.history()[0];self.assertEqual(run['status'],'completed');self.assertEqual([a['type'] for a in run['details']['actions']],['priority','archive'])
+        self.assertEqual(run['details']['warnings'],['Case for rule "To case" is unavailable; add_to_case skipped'])
+    def test_disabled_rule_with_unavailable_case_is_ignored(self):
+        case=self.broken_case();self.state.save_rule(rule(enabled=False,actions=[{'type':'add_to_case','value':case}]),OWNER,self.ids)
+        self.assertEqual(self.state.preview(self.mail,self.ids,[self.key])['plans'][0]['warnings'],[])
+    def test_one_failing_message_does_not_block_the_rest(self):
+        self.state.save_rule(rule(actions=[{'type':'archive'}]),OWNER,self.ids);self.state.initialize_baseline(self.mail)
+        bad_preview,bad_move,good=self.add('bad-preview','bad-move','good');message,move=self.mail.message,self.mail.move
+        def read(folder,key):
+            if key==bad_preview:raise KeyError('fixture')
+            return message(folder,key)
+        def moving(folder,key,target):
+            if key==bad_move:raise OSError('fixture')
+            return move(folder,key,target)
+        with patch.object(self.mail,'message',read),patch.object(self.mail,'move',moving):
+            with self.assertRaises(KeyError):self.state.process_new(self.mail,self.ids)
+        self.mail.locate('archive',good);self.mail.locate('inbox',bad_move)
+        self.assertEqual({r['message']:r['status'] for r in self.state.history()},{bad_move:'interrupted',good:'completed'})
+        self.assertEqual(self.state.process_new(self.mail,self.ids),1);self.mail.locate('archive',bad_preview)  # unclaimed mail is retried
+    def test_store_failure_aborts_the_pass(self):
+        self.state.initialize_baseline(self.mail);self.add('one','two')
+        with patch.object(self.state,'preview',side_effect=sqlite3.OperationalError('locked')) as preview:
+            with self.assertRaises(sqlite3.OperationalError):self.state.process_new(self.mail,self.ids)
+        self.assertEqual(preview.call_count,1)
+    def test_worker_stages_are_independent(self):
+        boom=Mock(side_effect=RuntimeError('fixture'));gmail=Mock();gmail.accounts.return_value=[{'id':'g1','actor':OWNER},{'id':'g2','actor':OWNER}];gmail.sync_page=boom
+        server=types.SimpleNamespace(workspace=self.state,mail=self.mail,gmail=gmail,preview_key=b'',reviews=Mock(collect=Mock(side_effect=RuntimeError)))
+        with patch('app.control',return_value=base.FIXTURE),patch.object(self.state,'process_new',boom),patch('receipts.scan') as scan,patch('builtins.print') as out:
+            app.worker_pass(server)
+        self.assertEqual(boom.call_count,3);server.reviews.collect.assert_called_once();scan.assert_called_once()
+        self.assertNotIn('fixture',str(out.call_args_list))
 
     def test_process_new_parses_only_unseen_and_keeps_cap_and_order(self):
         self.state.save_rule(rule(actions=[{'type':'archive'}]),'local-owner',self.ids)

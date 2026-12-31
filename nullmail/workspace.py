@@ -132,17 +132,19 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         selected=self.rules() if candidate is None else [rules.validate_rule(candidate,identities,[l['id'] for l in self.labels()],self.case_ids())]
         if candidate is not None: selected=[dict(candidate,id=candidate.get('id','unsaved'))]
         case_service=cases.Cases(self,mail,identities,OWNER,permissions(OWNER,identities))
-        destinations={}
+        destinations={};unavailable=set()
         for rule in selected:
+            if not rule['enabled']:continue
             for action in rule['actions']:
                 if action['type']=='add_to_case':
-                    destinations[action['value']]=case_service.accessible(action['value'])[0]['version']
+                    try:destinations[action['value']]=case_service.accessible(action['value'])[0]['version']
+                    except FileNotFoundError:unavailable.add(action['value'])
         plans=[];snapshots=[]
         for key in ids:
             message=self.enrich(mail.message(folder,key),identities);message['folder']=folder
             message['case_ids']=[c['id'] for c in case_service.badges((mail.reference(key) if hasattr(mail,'reference') else cases.reference(key)))]
             snapshots.append(message)
-            planned=rules.plan(selected,message);planned['identities']=list(identities)
+            planned=rules.plan(selected,message,unavailable_cases=unavailable);planned['identities']=list(identities)
             plans.append(planned)
         digest=hashlib.sha256(json.dumps({'rules':selected,'plans':plans,'snapshots':snapshots,'case_versions':destinations},sort_keys=True).encode()).hexdigest()
         return {'plans':plans,'digest':digest,'count':len(plans),'writes':0}
@@ -181,7 +183,9 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 if source=='new': db.execute('UPDATE seen SET status=? WHERE id=?',(status,key))
         return True
     def process_new(self,mail,identities):
-        self.initialize_baseline(mail);count=0
+        """Run rules on unseen inbox mail. One failing message never blocks the others; the first
+        failure is re-raised after the pass so the caller still reports it."""
+        self.initialize_baseline(mail);count=attempts=0;failure=None
         # Select new mail by file name + the seen table and parse only those (was: a full MIME parse of
         # every inbox message on every 15 s worker pass). Same newest-first order and 50-per-pass cap.
         with self.db() as db: seen={r[0] for r in db.execute('SELECT id FROM seen')}
@@ -202,9 +206,14 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         for _,key,p in fresh:
             try: mail.metadata(p,mail.read(p))  # same skip rule as listing(): unreadable/oversize/bad MIME
             except (OSError,ValueError,email.errors.MessageError): continue
-            preview=self.preview(mail,identities,[key])
-            self.execute_plan(mail,preview['plans'][0],'server-worker','new');count+=1
-            if count>=50: break
+            try:
+                preview=self.preview(mail,identities,[key]);attempts+=1
+                self.execute_plan(mail,preview['plans'][0],'server-worker','new');count+=1
+            except sqlite3.Error: raise  # the shared store is failing, not this message
+            except Exception as e: failure=failure or e
+            # Failed runs count too: they are claimed and never replayed, so bound them per pass.
+            if attempts>=50: break
+        if failure: raise failure
         return count
     def history(self,offset=0):
         with self.db() as db: return [dict(id=i,message=m,actor=a,source=s,created=t,status=st,details=json.loads(d)) for i,m,a,s,t,st,d in db.execute('SELECT * FROM runs ORDER BY created DESC LIMIT 100 OFFSET ?',(offset,))]

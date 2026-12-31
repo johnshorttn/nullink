@@ -100,8 +100,10 @@ def evaluate(node, message, now=None):
     actual=values(field,message,now)
     return {'field':field,'op':op,'matched':any(matches(v) for v in actual),'available':bool(actual)}
 
-def plan(rules,message,now=None):
-    """Evaluate ordered rules on a simulated copy, including preceding actions."""
+def plan(rules,message,now=None,unavailable_cases=()):
+    """Evaluate ordered rules on a simulated copy, including preceding actions.
+
+    add_to_case actions whose destination is in unavailable_cases are omitted with a warning."""
     m=dict(message,labels=list(message.get('labels',[])),case_ids=list(message.get('case_ids',[])))
     explanations=[];actions=[];writes={};warnings=[]
     for rule in sorted(rules,key=lambda r:(r['priority'],r['id'])):
@@ -113,6 +115,8 @@ def plan(rules,message,now=None):
         if not matched: continue
         for action in rule['actions']:
             kind=action['type']; value=action.get('value')
+            if kind=='add_to_case' and value in unavailable_cases:
+                warnings.append('Case for rule "'+rule['name']+'" is unavailable; add_to_case skipped');continue
             key='read' if kind in ('read','unread') else 'folder' if kind in ('archive','move') else 'label:'+str(value) if kind in ('add_label','remove_label') else kind
             if kind=='add_to_case':key='case:'+str(value)
             effect=kind if kind!='move' else value

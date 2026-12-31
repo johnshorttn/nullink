@@ -1,9 +1,10 @@
 """Only synthetic Maildir and SQLite state; never live mail or transport."""
-import copy, hashlib, json, pathlib, sqlite3, sys, tempfile, unittest
+import copy, hashlib, json, os, pathlib, sqlite3, sys, tempfile, unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 import api_v1, cases, test_nullmail as base
 from core import Drafts
+from gmail import CombinedMail, Gmail
 from workspace import Workspace, OWNER, permissions
 from test_workspace import rule
 
@@ -77,6 +78,41 @@ class CaseStoreTests(unittest.TestCase):
         self.assertEqual(self.service.detail(c['id'])['total'],1)
         events=self.service.history(c['id'])['events'];self.assertTrue(any(e['kind']=='linked' and e['data']['source'].startswith('rule:') for e in events))
         self.store.execute_plan(self.mail,preview['plans'][0],OWNER,'explicit');self.assertEqual(self.service.detail(c['id'])['total'],1)
+    def combined(self):
+        """Production mail store; the Gmail side is an empty cache."""
+        self.mail=CombinedMail(self.mail,Gmail(self.store,{}));self.service.mail=self.mail
+    def test_permanent_delete_keeps_case_and_shows_deleted_member(self):
+        self.combined();ref=cases.reference(self.key);c=self.create(message=ref)
+        self.service.add_note({'id':c['id'],'body':'Keep me','request_id':'fixture-kept-note'})
+        self.mail.move('inbox',self.key,'trash')
+        with self.assertRaises(ValueError):self.mail.delete('trash',self.key)
+        self.mail.delete('trash',self.key,True)
+        self.assertEqual(self.service.listing()['total'],1);self.assertEqual(self.service.notes(c['id'])['total'],1);self.assertTrue(self.service.history(c['id'])['total'])
+        m,=self.service.detail(c['id'])['members']
+        self.assertEqual((m['deleted'],m['folder'],m['message_ref'],m['accounts']),(True,None,ref,['john@nullverse.cloud','hello@nullverse.cloud']))
+        self.assertNotIn('Fixture',json.dumps(m))
+        change=lambda linked:self.service.membership({'id':c['id'],'message':ref,'linked':linked})
+        self.assertTrue(change(False)['changed']);self.assertEqual(self.service.detail(c['id'])['total'],0)
+        with self.assertRaises(FileNotFoundError):change(True)
+    def test_deleted_member_still_requires_its_account_permission(self):
+        self.combined();actor='fixture-delegate'
+        as_reader=lambda *read:cases.Cases(self.store,self.mail,self.ids,actor,{'read':list(read),'send':[],'admin':False})
+        both=as_reader('hello@nullverse.cloud','support@nullverse.cloud')
+        c=both.create({'title':'Combined','message':cases.reference(self.key),'request_id':'fixture-tombstone-case'})['case']
+        both.membership({'id':c['id'],'message':cases.reference(self.second),'linked':True})
+        self.mail.move('inbox',self.second,'trash');self.mail.delete('trash',self.second,True)
+        self.assertEqual([m['accounts'] for m in both.detail(c['id'])['members'] if m.get('deleted')],[['support@nullverse.cloud']])
+        for reader in (as_reader('hello@nullverse.cloud'),as_reader()):
+            self.assertEqual(reader.listing()['total'],0)
+            with self.assertRaises(FileNotFoundError):reader.detail(c['id'])
+    def test_spam_purge_keeps_linked_cases_and_ignores_unlinked_mail(self):
+        self.combined();c=self.create(message=cases.reference(self.key))
+        for key in (self.key,self.second):self.mail.move('inbox',key,'spam');os.utime(self.mail.locate('spam',key),(1,1))
+        self.assertEqual(self.mail.purge_spam(),2);self.assertTrue(self.service.detail(c['id'])['members'][0]['deleted'])
+        with self.store.db() as db:self.assertEqual([r[0] for r in db.execute('SELECT message_id FROM case_tombstones')],[self.key])
+    def test_missing_message_without_tombstone_still_fails_closed(self):
+        self.combined();c=self.create(message=cases.reference(self.key));self.mail.locate('inbox',self.key).unlink()
+        with self.assertRaises(FileNotFoundError):self.service.detail(c['id'])
 
 class CaseApiTests(base.HttpTests):
     def test_case_routes_auth_csrf_independent_visibility_and_badges(self):
