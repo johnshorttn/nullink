@@ -173,8 +173,12 @@ Because titles, descriptions and notes can mention any linked mail, a case is
 withheld entirely (404, omitted from lists/badges/counts) if any current or former
 member cannot be authorized/resolved. Former references are retained as access
 guards after unlink to prevent history/free-text leakage following revocation.
-No partial restricted counts or hidden subjects are returned. Missing/ambiguous
-physical mail also fails closed; recovery requires administrator review. There is
+No partial restricted counts or hidden subjects are returned. A message
+permanently deleted from Trash or purged from Spam leaves a tombstone holding only its
+routing identity: the case stays available to principals who could read that message, and
+the member is returned as `"deleted": true` with `folder: null` and no sender, date or
+original subject. It can be unlinked but not newly linked. Otherwise missing/ambiguous
+physical mail still fails closed; recovery requires administrator review. There is
 no shared-case delegation UI or automatic cross-user sharing.
 
 Rules support explicit `{"type":"add_to_case","value":"<existing case id>"}`.

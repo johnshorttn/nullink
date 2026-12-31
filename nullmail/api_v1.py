@@ -37,10 +37,17 @@ def reviews(server):
     return server.reviews
 
 
+def authorize(handler,folder,key):
+    """The message, if this principal may read it. No content scan: use this unless findings are shown."""
+    store,ids,_,perm=context(handler)
+    m=store.enrich(handler.server.mail.message(folder,key),ids);m['folder']=folder
+    require_read(m,perm)
+    return m
+
+
 def message(handler,folder,key):
     store,ids,actor,perm=context(handler)
-    m=store.enrich(handler.server.mail.message(folder,key),ids);m['folder']=folder
-    require_read(m,perm);m['reply_identity']=reply_identity(m,perm)
+    m=authorize(handler,folder,key);m['reply_identity']=reply_identity(m,perm)
     try:
         parsed=handler.server.mail.read(handler.server.mail.locate(folder,key));m.update(reader.details(parsed))
         m['has_html']=any(p.get_content_type()=='text/html' and p.get_content_disposition()!='attachment' for p in parsed.walk() if not p.is_multipart())
@@ -111,14 +118,14 @@ def read(handler,path,q):
         return {'version':'1','principal':actor,'permissions':perm,'features':{'accounts':True,'cases':True,'case_statuses':list(cases.STATUSES),'case_sharing':False,'rules':perm['admin'],'labels':'local-only','regex':False,'gmail':hasattr(server,'gmail'),'android_apk':False,'threading':'references','scheduled_actions':False,'ai_actions':False},'rule_fields':rules.FIELDS,'rule_actions':rules.ACTIONS,'limits':{'page':100,'preview':50,'condition_nodes':64,'condition_depth':6},'gmail':gmail_status(server,actor)}
     if path=='gmail/status':return gmail_status(server,actor)
     if path=='message/html':
-        m=message(handler,arg('folder','inbox'),arg('id'));sender=(reader.addresses(m.get('from')) or [''])[0].lower()
+        m=authorize(handler,arg('folder','inbox'),arg('id'));sender=(reader.addresses(m.get('from')) or [''])[0].lower()
         with store.db() as db:always=bool(sender) and db.execute('SELECT 1 FROM meta WHERE key=?',('remote-images:'+sender,)).fetchone() is not None
         remote=arg('remote')=='1' or always
         out=reader.render(server.mail.read(server.mail.locate(m['folder'],m['id'])),remote)
         if out is None:return {'html':None}
         return dict(out,remote=remote,remote_always=always,sender=sender)
     if path=='message/source':
-        m=message(handler,arg('folder','inbox'),arg('id'));raw,parts=server.mail.source(m['folder'],m['id'])
+        m=authorize(handler,arg('folder','inbox'),arg('id'));raw,parts=server.mail.source(m['folder'],m['id'])
         return {'raw':raw.decode('utf-8','replace'),'size':len(raw),'segmented':bool(parts),'external_parts':parts}
     if path=='gmail/details':return {'accounts':server.gmail.details(actor) if hasattr(server,'gmail') else [],'export':{'available':False,'reason':'Export (mbox / .eml zip) is not built yet'}}
     if path=='gmail/labels':return {'accounts':server.gmail.label_catalog(actor) if hasattr(server,'gmail') else [],'provider':'gmail','read_only':True}
@@ -157,7 +164,7 @@ def read(handler,path,q):
             m['mdn_request']=dict(req,answered=receipts.mdn_state(db,m['id'])) if req else None
         return m
     if path=='thread':
-        original=message(handler,arg('folder','inbox'),arg('id'))
+        original=authorize(handler,arg('folder','inbox'),arg('id'))
         # References are message identifiers, not subject-based guesses. Return
         # only messages this principal may read; cap scan and result explicitly.
         def refs(m): return set((m.get('references','')+' '+m.get('in_reply_to','')+' '+m.get('message_id','')).split())
@@ -255,7 +262,7 @@ def write(handler,path,data):
             else:db.execute('DELETE FROM meta WHERE key=?',('remote-images:'+sender,))
         return {'sender':sender,'allow':data['allow']}
     if path=='message/labels':
-        m=message(handler,data.get('folder','inbox'),data.get('id'));labels=data.get('labels')
+        m=authorize(handler,data.get('folder','inbox'),data.get('id'));labels=data.get('labels')
         known=[l['id'] for l in store.labels()]
         if not isinstance(labels,list) or any(l not in known for l in labels): raise ValueError('Invalid labels')
         store.set_state(m['id'],list(dict.fromkeys(labels)),m['priority'])

@@ -176,11 +176,11 @@ class Handler(BaseHTTPRequestHandler):
             result['outbound'].update(paused=not enabled, reason=('Send submits to the authenticated local queue. Accepted means queued; delivery is unverified. No automatic app retries.' if enabled else 'Sending is paused. Nothing is transmitted.'))
             return self.reply(200,result)
         if path=='/api/message/eml':
-            m=api_v1.message(self,folder,q.get('id',[''])[0])
+            m=api_v1.authorize(self,folder,q.get('id',[''])[0])
             body,_=self.server.mail.eml(folder,m['id'])
             return self.reply(200,body,'message/rfc822',{'Content-Disposition':'attachment; filename="message-'+m['id'][:12]+'.eml"'})
         if path=='/api/attachment':
-            api_v1.message(self,folder,q.get('id',[''])[0])
+            api_v1.authorize(self,folder,q.get('id',[''])[0])
             name,body=self.server.mail.attachment(folder,q.get('id',[''])[0],int(q.get('part',['-1'])[0]))
             return self.reply(200,body,'application/octet-stream',{'Content-Disposition':f'attachment; filename="{name}"'})
         if path=='/api/drafts':
@@ -210,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
             store.own_draft(key,actor)
         for m in messages:
             if not isinstance(m,dict) or not isinstance(m.get('id'),str) or m.get('folder') not in ('sent','trash'): raise ValueError('Only Sent or Trash messages can be deleted here')
-            api_v1.message(self,m['folder'],m['id'])
+            api_v1.authorize(self,m['folder'],m['id'])
         results=[]
         for key in drafts:
             try:
@@ -235,7 +235,7 @@ class Handler(BaseHTTPRequestHandler):
         import receipts
         if data.get('action') not in ('send','ignore'):raise ValueError('action must be send or ignore')
         if data['action']=='send' and data.get('confirm') is not True:raise ValueError('Confirm sending the read receipt')
-        m=api_v1.message(self,data.get('folder'),data.get('id'))
+        m=api_v1.authorize(self,data.get('folder'),data.get('id'))
         original=self.server.mail.read(self.server.mail.locate(data['folder'],m['id']))
         req=receipts.mdn_request(original)
         if not req:raise ValueError('This message did not request a read receipt')
@@ -270,15 +270,15 @@ class Handler(BaseHTTPRequestHandler):
             import prefs
             with store.db() as db: return self.reply(200,{'prefs':prefs.put(db,actor,data),'server_time':time.time()*1000})
         if path=='/api/message/read':
-            api_v1.message(self,data['folder'],data['id'])
+            api_v1.authorize(self,data['folder'],data['id'])
             if not isinstance(data.get('read'),bool): raise ValueError('read must be boolean')
             self.server.mail.flag(data['folder'],data['id'],data['read']);return self.reply(200,{'ok':True})
         if path=='/api/message/move':
-            api_v1.message(self,data['folder'],data['id'])
+            api_v1.authorize(self,data['folder'],data['id'])
             self.provider_trash_check(data['folder'],data['id'],data['target'],data.get('confirm_provider'))
             self.server.mail.move(data['folder'],data['id'],data['target']);return self.reply(200,{'ok':True})
         if path=='/api/message/delete':
-            api_v1.message(self,data['folder'],data['id'])
+            api_v1.authorize(self,data['folder'],data['id'])
             self.server.mail.delete(data['folder'],data['id'],data.get('confirm'));return self.reply(200,{'ok':True})
         if path in ('/api/outbound/delete','/api/outbound/restore'):
             return self.reply(200,self.outbound(path.rsplit('/',1)[1],data,store,actor))
@@ -380,6 +380,29 @@ def send_due(server,now=None):
 
 TRACK_ORIGIN=ORIGIN
 
+def worker_pass(server):
+    """One background pass. Stages are independent: a failure in one never stops the later ones."""
+    import receipts
+    workspace=api_v1.state(server)
+    def stage(name,run):
+        # No message content or credentials in logs. A claimed run is
+        # never retried automatically after an uncertain filesystem step.
+        try:run()
+        except Exception as e:print('Nullmail %s failed (%s); inspect run history'%(name,type(e).__name__),flush=True)
+    def sync():
+        for account in server.gmail.accounts():
+            stage('Gmail sync',lambda:server.gmail.sync_page(account['actor'],account['id']))
+    def run_rules():
+        identities=[a for p in control({'op':'status'})['projects'] for a in p['aliases']]
+        identities+=[a['id'] for a in server.gmail.accounts('local-owner')]
+        workspace.process_new(server.mail,identities)
+    def scan_receipts():
+        with workspace.db() as db:receipts.scan(db,server.mail)
+    stage('Gmail sync',sync)
+    stage('rule scan',run_rules)
+    stage('review collection',lambda:api_v1.reviews(server).collect())
+    stage('receipt scan',scan_receipts)
+
 def serve(mailroot='/var/lib/nullmail/john/Maildir',state='/var/lib/nullmail/app',port=8789):
     os.umask(0o077);Path(state).mkdir(parents=True,exist_ok=True,mode=0o700)
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
@@ -399,20 +422,7 @@ def serve(mailroot='/var/lib/nullmail/john/Maildir',state='/var/lib/nullmail/app
                         n=server.mail.purge_spam()
                     if n:print('Nullmail spam retention purged %d message(s)'%n,flush=True)
                 except Exception:print('Nullmail spam retention purge failed',flush=True)
-            try:
-                with MUTATION:
-                    identities=[a for p in control({'op':'status'})['projects'] for a in p['aliases']]
-                    for account in server.gmail.accounts():
-                        server.gmail.sync_page(account['actor'],account['id'])
-                    identities += [a['id'] for a in server.gmail.accounts('local-owner')]
-                    workspace.process_new(server.mail,identities)
-                    api_v1.reviews(server).collect()
-                    import receipts
-                    with workspace.db() as db:receipts.scan(db,server.mail)
-            except Exception:
-                # No message content or credentials in logs. A claimed run is
-                # never retried automatically after an uncertain filesystem step.
-                print('Nullmail rule scan failed; inspect run history',flush=True)
+            with MUTATION:worker_pass(server)
     def scheduler():
         while True:
             time.sleep(1)

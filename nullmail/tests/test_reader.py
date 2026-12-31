@@ -1,4 +1,4 @@
-import email, email.policy, json, pathlib, sys, tempfile, unittest
+import email, email.message, email.policy, json, pathlib, sys, tempfile, time, unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'deploy'))
@@ -40,6 +40,21 @@ class ScanTests(unittest.TestCase):
   self.assertIn('risky attachment',kinds);self.assertIn('Office macro',kinds);self.assertIn('obfuscated script',kinds)
  def test_clean_mail_has_no_findings(self):
   self.assertEqual(reader.scan(parse(b'Subject: x\r\nContent-Type: text/html\r\n\r\n<p>Hello <b>there</b> <a href="https://a.test">a</a></p>')),[])
+
+ def html(self,body):
+  m=email.message.EmailMessage();m.set_content('x');m.set_payload(body.decode('latin-1'));m.replace_header('Content-Type','text/html');return m
+ def test_scan_time_is_linear_on_hostile_html(self):
+  # Each of these took seconds to hours at this size with a backtracking pattern.
+  size=1024*1024
+  for unit,lead in ((b'<meta ',b''),(b'<',b''),(b'<a ',b''),(b' onabc ',b'<a'),(b' ',b'href='),(b' ',b'<meta http-equiv='),(b'<meta http-equiv=',b''),(b' ',b'<')):
+   with self.subTest(unit=unit,lead=lead):
+    m=self.html(lead+unit*(size//len(unit)));start=time.process_time();reader.scan(m);self.assertLess(time.process_time()-start,2)
+ def test_detection_is_kept_for_split_and_quoted_tags(self):
+  for body,kind in ((b'<META\n name=x http-equiv = "Refresh" content=0>','meta refresh'),(b'<meta content="<" http-equiv=refresh>','meta refresh'),
+                    (b'<img alt="<" onerror=x()>','inline event handler'),(b'<img '+b'a'*5000+b' onerror = x()>','inline event handler'),
+                    (b'<a href = " javascript:x()">','javascript: URL'),(b"<a href='vbscript:x'>",'javascript: URL'),(b'<a href=javascript:x>','javascript: URL')):
+   with self.subTest(body=body[:40]):self.assertIn(kind,{f['kind'] for f in reader.scan(self.html(body))})
+  self.assertEqual(reader.scan(self.html(b'<meta charset=utf-8> http-equiv=refresh <b>x</b> onclick = y')),[])
 
 class ReviewQueueTests(unittest.TestCase):
  def setUp(self):
@@ -92,4 +107,12 @@ class ReaderHttpTests(_Base):
   self.assertTrue(self.req('/api/v1/message/html?folder=inbox&id='+mid)[1]['remote_always'])
   self.assertEqual(self.req('/api/v1/message/remote-images',{'sender':'not an address','allow':True})[0],400)
   self.assertEqual(self.req('/api/v1/message/html?folder=inbox&id='+mid,cookie='')[0],401)
+ def test_only_opening_and_review_scan_content(self):
+  mid=self.mid()
+  with patch('reader.scan',side_effect=AssertionError('scanned')):
+   self.assertEqual(self.req('/api/v1/message/read',{'folder':'inbox','id':mid,'read':True})[0],200)
+   self.assertEqual(self.req('/api/v1/message/labels',{'folder':'inbox','id':mid,'labels':[]})[0],200)
+   self.assertEqual(self.req('/api/v1/message/html?folder=inbox&id='+mid)[0],200)
+   self.assertEqual(self.req('/api/v1/message/move',{'folder':'inbox','id':mid,'target':'trash'})[0],200)
+   self.assertEqual(self.req('/api/v1/message/delete',{'folder':'trash','id':mid,'confirm':True})[0],200)
 if __name__=='__main__':unittest.main()

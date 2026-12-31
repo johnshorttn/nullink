@@ -3,8 +3,9 @@
 Cases are private to their creator. Every read and mutation revalidates all current
 member permissions, including notes/history. Fail closed on missing or inaccessible
 members: free text may refer to any member, so filtering just a message count is unsafe.
+Permanently deleted members leave a tombstone, which is authorized like the original message.
 """
-import hashlib, json, re, secrets, time
+import email.errors, hashlib, json, re, secrets, time
 from core import FOLDERS
 
 STATUSES=('Open','In progress','Waiting','Closed')
@@ -26,6 +27,10 @@ CREATE TABLE IF NOT EXISTS case_members (
 CREATE TABLE IF NOT EXISTS case_access_refs (
  case_id TEXT NOT NULL, provider TEXT NOT NULL, account_id TEXT NOT NULL,
  message_id TEXT NOT NULL, PRIMARY KEY(case_id,provider,account_id,message_id));
+CREATE TABLE IF NOT EXISTS case_tombstones (
+ provider TEXT NOT NULL, account_id TEXT NOT NULL, message_id TEXT NOT NULL,
+ envelope_recipient TEXT, deleted REAL NOT NULL,
+ PRIMARY KEY(provider,account_id,message_id));
 CREATE INDEX IF NOT EXISTS case_member_message ON case_members(provider,account_id,message_id);
 CREATE TABLE IF NOT EXISTS case_notes (
  id TEXT PRIMARY KEY, case_id TEXT NOT NULL, actor TEXT NOT NULL,
@@ -57,6 +62,17 @@ def text(value,name,limit,empty=False):
 def reference(message_id):
     return {'provider':'local','account_id':LOCAL_ACCOUNT,'id':message_id}
 
+def record_deletion(store,mail,path):
+    """Call before permanently removing a message file. For case-linked messages, keep only the
+    routing facts that decide who may read it; no subject, sender or content is retained."""
+    ref=mail.reference(mail.key(path));values=(ref['provider'],ref['account_id'],ref['id'])
+    with store.db() as db:
+        if not db.execute('SELECT 1 FROM case_access_refs WHERE provider=? AND account_id=? AND message_id=?',values).fetchone():return
+    # Unreadable mail has no trusted envelope: only the physical mailbox may read it (see routing()).
+    try:envelope=mail.metadata(path,mail.read(path))['envelope_recipient']
+    except (OSError,ValueError,email.errors.MessageError):envelope=None
+    with store.db() as db:db.execute('INSERT OR REPLACE INTO case_tombstones VALUES (?,?,?,?,?)',(*values,envelope,time.time()))
+
 def validate_ref(ref):
     if not isinstance(ref,dict) or set(ref)!={'provider','account_id','id'}: raise ValueError('message requires provider, account_id and id')
     if not ((ref['provider']=='local' and ref['account_id']==LOCAL_ACCOUNT) or (ref['provider']=='gmail' and isinstance(ref['account_id'],str) and re.fullmatch('gmail:[a-f0-9]{32}',ref['account_id']))):raise ValueError('Provider/account is not available')
@@ -86,6 +102,20 @@ class Cases:
             except FileNotFoundError:continue
         if len(found)!=1:raise FileNotFoundError('Message unavailable or ambiguous')
         return found[0]
+    def deleted(self,ref):
+        """Placeholder for a permanently deleted message, authorized with the live message's rules."""
+        from workspace import require_read, routing
+        with self.store.db() as db:
+            row=db.execute('SELECT envelope_recipient,deleted FROM case_tombstones WHERE provider=? AND account_id=? AND message_id=?',(ref['provider'],ref['account_id'],ref['id'])).fetchone()
+        if not row:raise FileNotFoundError()
+        m=routing({'id':ref['id'],'envelope_recipient':row[0],'gmail_account':ref['account_id'] if ref['provider']=='gmail' else None},self.identities)
+        require_read(m,self.permissions)
+        return {'id':ref['id'],'deleted':True,'subject':'(Deleted message)','from':'','to':'','date':'','timestamp':row[1],'unread':False,'labels':[],
+                'folder':None,'accounts':[a for a in m['accounts'] if a in self.permissions['read']],'message_ref':ref}
+    def member(self,ref):
+        """A linked message: live if it still exists, otherwise its tombstone."""
+        try:return self.resolve(ref)
+        except FileNotFoundError:return self.deleted(ref)
     def row(self,key):
         identifier(key)
         with self.store.db() as db:
@@ -96,13 +126,13 @@ class Cases:
     def members(self,key):
         with self.store.db() as db:
             refs=[{'provider':p,'account_id':a,'id':i} for p,a,i in db.execute('SELECT provider,account_id,message_id FROM case_members WHERE case_id=?',(key,))]
-        return [self.resolve(ref) for ref in refs]
+        return [self.member(ref) for ref in refs]
     def accessible(self,key):
         row=self.row(key)
         try:
             with self.store.db() as db:
                 guards=[{'provider':p,'account_id':a,'id':i} for p,a,i in db.execute('SELECT provider,account_id,message_id FROM case_access_refs WHERE case_id=?',(key,))]
-            for ref in guards:self.resolve(ref)
+            for ref in guards:self.member(ref)
             members=self.members(key)
         except (PermissionError,FileNotFoundError,ValueError):raise FileNotFoundError() from None
         # Even an empty case is unavailable to a principal with no mail rights.
@@ -187,7 +217,10 @@ class Cases:
         return True
     def membership(self,data,audit_actor=None,source='manual'):
         if set(data)!={'id','message','linked'} or type(data.get('linked')) is not bool:raise ValueError('Membership requires id, message and boolean linked')
-        self.accessible(data['id']);self.resolve(data['message'])
+        self.accessible(data['id'])
+        validate_ref(data['message'])
+        # A deleted message can be unlinked but never newly linked.
+        (self.resolve if data['linked'] else self.member)(data['message'])
         with self.store.db() as db:
             db.execute('BEGIN IMMEDIATE');changed=self._link(db,data['id'],data['message'],data['linked'],audit_actor,source)
         return {'ok':True,'changed':changed,'case':self.accessible(data['id'])[0]}
