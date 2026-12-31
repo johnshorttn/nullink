@@ -1,6 +1,8 @@
 """deploy_worker safe update (2026-10-21): ff-only, refusals + alert, backup, --keep rollback."""
+import os
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +32,7 @@ class WorkerTests(unittest.TestCase):
         cfg = {"path": str(self.prod), "branch": "main", "services": ["x.service"],
                "health_checks": [{"url": "http://127.0.0.1:1/health"}], "test_commands": [],
                "resolved_path": self.prod}
+        self.cfg = cfg
         self.health = [True]
         self.patches = [
             patch.object(dw, "STATE", self.state),
@@ -102,6 +105,82 @@ class WorkerTests(unittest.TestCase):
     def test_no_hard_reset_in_source(self):
         src = Path(dw.__file__).read_text()
         self.assertNotIn('"--hard"', src)
+
+    def test_malicious_hooks_and_fsmonitor_do_not_run(self):
+        marker = Path(self.tmp.name) / "pwned"
+        script = Path(self.tmp.name) / "evil.sh"
+        script.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        script.chmod(0o755)
+        for hook in ("post-merge", "post-checkout", "reference-transaction"):
+            (self.prod / ".git" / "hooks" / hook).symlink_to(script)
+        sh(self.prod, "config", "core.fsmonitor", str(script))
+        marker.unlink(missing_ok=True)
+        dw.deploy("o/r", self.push("v2\n"))
+        self.assertFalse(marker.exists())
+
+    def test_as_root_only_git_and_tests_run_and_both_drop_privileges(self):
+        """Fake root: record what each child would be started with, then run it as ourselves."""
+        self.cfg["test_commands"] = [["/bin/sh", "-c", "test -f a.txt"]]
+        seen, chowned = [], []
+        real = subprocess.run
+
+        def fake_run(args, **kw):
+            seen.append((args[0], {k: kw.pop(k, None) for k in ("user", "group", "extra_groups", "env")}))
+            return real(args, **kw)
+
+        commit = self.push("v2\n")
+        account = dw.pwd.struct_passwd(("deployer", "x", os.getuid(), 4242, "", "/", "/bin/sh"))
+        with patch.object(dw.os, "geteuid", return_value=0), patch.object(dw.pwd, "getpwuid", return_value=account), \
+                patch.object(dw.os, "chown", lambda p, u, g: chowned.append((u, g))), \
+                patch.dict(os.environ, ROOT_SECRET="x"), patch.object(dw.subprocess, "run", fake_run):
+            dw.deploy("o/r", commit)
+        uid = (self.prod / ".git").stat().st_uid
+        self.assertEqual({program for program, _ in seen}, {"/usr/bin/git", "/bin/sh"})
+        for program, kw in seen:
+            self.assertEqual((kw["user"], kw["group"], kw["extra_groups"]), (uid, 4242, []), program)
+            self.assertNotIn("ROOT_SECRET", kw["env"])
+        self.assertEqual(chowned, [(uid, 4242)])
+
+    def test_root_owned_git_dir_is_refused(self):
+        with patch.object(dw.os, "geteuid", return_value=0), \
+                patch.object(dw.os, "lstat", return_value=types.SimpleNamespace(st_uid=0)), \
+                patch.object(dw.subprocess, "run") as started:
+            with self.assertRaisesRegex(RuntimeError, "owned by root"):
+                dw.git(self.prod, "status")
+        started.assert_not_called()
+
+    def test_refuses_paths_the_deploy_user_does_not_own(self):
+        before = sh(self.prod, "rev-parse", "HEAD")
+        commit = self.push("v2\n")
+        real = os.lstat
+        for foreign in (self.prod / ".git" / "HEAD", self.prod):
+            def lstat(path, **kw):
+                st = real(path, **kw)
+                return types.SimpleNamespace(st_uid=st.st_uid + 1) if str(path) == str(foreign) else st
+            with self.subTest(foreign), patch.object(dw.os, "lstat", lstat):
+                with self.assertRaises(dw.Refused):
+                    dw.deploy("o/r", commit)
+                self.assertIn(str(foreign), self.alerts[-1])
+        self.assertEqual(sh(self.prod, "rev-parse", "HEAD"), before)
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root to really drop privileges")
+    def test_real_privilege_drop(self):
+        os.chmod(self.tmp.name, 0o755)
+        account = dw.pwd.getpwnam("nobody")
+        self.cfg["test_commands"] = [["/bin/sh", "-c", f'test "$(id -u)" = {account.pw_uid} && touch written']]
+        commit = self.push("v2\n")
+        for root in (self.prod, self.origin):  # origin is a local path, so git checks its owner too
+            for path in (root, *root.rglob("*")):
+                os.chown(path, account.pw_uid, account.pw_gid, follow_symlinks=False)
+        dw.deploy("o/r", commit)
+        self.assertEqual((self.prod / "a.txt").stat().st_uid, account.pw_uid)
+
+    def test_root_service_does_not_run_code_from_the_checkout(self):
+        deploy = Path(dw.__file__).parent
+        for line in (deploy / "nullink-deploy-hook.service").read_text().splitlines():
+            if line.startswith(("ExecStart=", "Environment=NULLINK_DEPLOY_WORKER=")):
+                self.assertIn("/usr/local/lib/nullink-deploy/", line)
+                self.assertNotIn("/opt/nullink", line)
 
 
 if __name__ == "__main__":
