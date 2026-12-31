@@ -53,7 +53,7 @@ Give John a working public HTTPS URL + a fresh 6-digit PIN so he can open **Null
   - `data/files/` vault for registered copies
   - `scratch/<id>-preview.txt` for Preview / Ask Morc
 - Click text file → editor; binary → download
-- Register helper (Morc): only paths under `/workspace/chat-bridge/` or `/workspace/athenaeum/` — **copied** into vault (no arbitrary FS exposure)
+- Register helper (Morc): only `/workspace/athenaeum/`, files directly in `/workspace/chat-bridge/`, or its `docs/ out/ playground/ scratch/ screenshots/ static/ uploads/` — **copied** into vault. `secrets/`, `data/`, hidden and credential files are refused
   ```
   python3 /workspace/chat-bridge/register_file.py /path/to/file.txt nullink
   ```

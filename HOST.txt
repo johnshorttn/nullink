@@ -86,7 +86,7 @@ Files:
   PATCH /api/files/<id>    {"name"?:,"labels"?:[]}
   DELETE /api/files/<id>
   POST /api/files/register {"path":"/workspace/...","name"?:,"labels"?:[]}
-       (localhost or session; copies into data/files/ vault)
+       (localhost, or owner session + step-up; no Bearer; copies into data/files/ vault)
   POST /api/files/preview  {"content"?:,"file_id"?:,"scratch_id"?:,"name"?:}
   POST /api/files/ask-morc {"scratch_id"?:,"content"?:,"file_id"?:,"message"?:,"labels"?:[]}
   POST /api/files/pull-scratch   {"scratch_id":"..."}
