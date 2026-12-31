@@ -1053,6 +1053,20 @@ def create_labeled_paste(text: str, label_id: str, name: str | None = None) -> d
     return entry
 
 
+def link_scratch_to_file(sid: str, fid: str) -> None:
+    """Point a scratch made from an unsaved buffer at the file it was saved as."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+        return
+    mp = SCRATCH / f"{sid}-meta.json"
+    try:
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and not meta.get("file_id"):
+            meta["file_id"] = fid
+            mp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
 def scratch_base_content(meta: dict) -> tuple[str, str | None, str]:
     """Return (base_text, file_id_or_None, base_label) for diff vs vault/saved."""
     fid = str(meta.get("file_id") or "").strip() or None
@@ -5644,6 +5658,7 @@ class Handler(BaseHTTPRequestHandler):
             file_dates.stamp(entry, now_iso=entry["updated_at"])
             files.append(entry)
             save_files(files)
+            link_scratch_to_file(str(body.get("scratch_id") or ""), fid)
             return self._json(200, {"ok": True, "file": entry, **file_version(dest)})
 
         fp = resolve_file_path(entry)
@@ -6161,6 +6176,10 @@ class Handler(BaseHTTPRequestHandler):
                 meta = json.loads(mp.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 pass
+        body_fid = str(body.get("file_id") or "").strip()
+        if body_fid and body_fid != str(meta.get("file_id") or "").strip():
+            return self._json(409, {"error": "scratch_file_mismatch", "message":
+                                    "This scratch was not made from the open file. Nothing was written."})
         if save_explicit is None:
             save = bool(str(body.get("file_id") or meta.get("file_id") or "").strip())
         else:
@@ -6211,6 +6230,7 @@ class Handler(BaseHTTPRequestHandler):
                 files.append(entry)
                 save_files(files)
                 file_out = entry
+                meta["file_id"] = fid  # later accepts of this scratch update the same file
         if mp.exists():
             try:
                 meta["accepted_at"] = iso_now()
