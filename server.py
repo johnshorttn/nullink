@@ -1541,20 +1541,29 @@ def revoke_session(token: str | None) -> bool:
         sessions = load_sessions()
         if key not in sessions:
             return False
-        del sessions[key]
+        rec = sessions.pop(key)
         save_sessions(_prune_sessions(sessions, time.time()))
-        return True
+    if isinstance(rec, dict) and rec.get("id"):
+        vnc_win.close_live(str(rec["id"]))
+    return True
 
 
 def revoke_all_sessions() -> int:
     with _auth_lock:
         n = len(_prune_sessions(load_sessions(), time.time()))
         save_sessions({})
-        return n
+    vnc_win.close_live()
+    return n
 
 
 def verify_session(token: str | None) -> bool:
     return get_session(token) is not None
+
+
+def owner_session_live(token: str | None) -> bool:
+    """Is this cookie still a live owner session? Never touches or extends it."""
+    rec = get_session(token)
+    return rec is not None and rec.get("method") != "guest"
 
 
 
@@ -1578,7 +1587,7 @@ GUEST_OWNER_ONLY_PREFIXES = (
     "/api/auth/tokens", "/api/auth/sessions", "/api/auth/logout-all", "/api/auth/stepup",
     "/api/auth/totp", "/api/auth/gate", "/api/vault", "/api/desktop", "/api/admin",
     "/api/guest", "/api/auth/guest", "/guest-audit", "/api/ssh", "/ssh",
-    "/api/vnc", "/vnc",
+    "/api/vnc", "/vnc", "/api/phone",
 )
 GUEST_READ_ALLOWED_WRITES = ("/api/auth/logout",)
 # John 2026-10-14: guests see the app shell only, not chat history / files / notes.
@@ -2900,6 +2909,28 @@ def append_message(role: str, text: str, session_id: str = "morc", sender: str |
             mid = sum(1 for _ in f)
     msg["id"] = mid
     return msg
+
+
+# Places /api/files/register may copy from. Files directly in BASE are allowed too, but not
+# its other subdirectories.
+REGISTER_BASE_DIRS = ("docs", "out", "playground", "scratch", "screenshots", "static", "uploads")
+REGISTER_EXTRA_ROOTS = (Path("/workspace/athenaeum"),)
+
+
+def register_source_allowed(src: Path) -> bool:
+    """src must already be resolved, so a symlink is judged by its target."""
+    if any(src.is_relative_to(p.resolve()) for p in (SECRETS, DATA)):
+        return False
+    base = BASE.resolve()
+    roots = [base / d for d in REGISTER_BASE_DIRS] + [p.resolve() for p in REGISTER_EXTRA_ROOTS]
+    if src.parent == base:
+        rel = src.relative_to(base)
+    else:
+        root = next((r for r in roots if src.is_relative_to(r)), None)
+        if root is None:
+            return False
+        rel = src.relative_to(root)
+    return not any(seg.startswith(".") or server_drive.name_blocked(seg) for seg in rel.parts)
 
 
 def is_localhost(handler: BaseHTTPRequestHandler) -> bool:
@@ -4624,12 +4655,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_static("phone-drive.html", "text/html; charset=utf-8")
 
         if path == "/api/phone/devices":
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             return self._json(200, {"devices": get_bridge(PHONE_DATA_DIR, PHONE_STAGING_DIR).list_devices()})
 
         if path == "/api/phone/screen/frame":
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             device_id = (qs.get("device_id") or [""])[0]
             try:
@@ -4658,7 +4689,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._phone_error(e if isinstance(e, PhoneBridgeError) else PhoneBridgeError("invalid_wait"))
 
         if path == "/api/phone/browse":
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             device_id = (qs.get("device_id") or [""])[0]
             root_id = (qs.get("root_id") or [""])[0]
@@ -4672,14 +4703,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._phone_error(e)
 
         if path == "/api/phone/staged":
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             bridge = get_bridge(PHONE_DATA_DIR, PHONE_STAGING_DIR)
             return self._json(200, {"files": bridge.list_staged()})
 
         m = re.match(r"^/api/phone/staged/([a-f0-9]{32})/download$", path)
         if m:
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             item = get_bridge(PHONE_DATA_DIR, PHONE_STAGING_DIR).consume_staged(m.group(1))
             if not item:
@@ -4817,7 +4848,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/auth/tokens":
             return self._create_token()
         if path == "/api/phone/pairing-code":
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             return self._json(200, get_bridge(PHONE_DATA_DIR, PHONE_STAGING_DIR).create_pairing_code())
         if path == "/api/phone/pair":
@@ -4849,7 +4880,7 @@ class Handler(BaseHTTPRequestHandler):
             except PhoneBridgeError as e:
                 return self._phone_error(e)
         if path == "/api/phone/control":
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                 return self._json(415, {"error": "json_required"})
@@ -4937,7 +4968,7 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/api/phone/stage$", path)
         if m:
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             body = self._read_json()
             device_id = str(body.get("device_id") or "")
@@ -5062,7 +5093,7 @@ class Handler(BaseHTTPRequestHandler):
             return nullaudit_gate.handle(self, "DELETE", path)
         m = re.match(r"^/api/phone/devices/([a-f0-9]{32})$", path)
         if m:
-            if not self._require_auth():
+            if self._require_owner() is None:
                 return
             deleted = get_bridge(PHONE_DATA_DIR, PHONE_STAGING_DIR).revoke(m.group(1))
             return self._json(200 if deleted else 404, {"ok": deleted})
@@ -5798,25 +5829,25 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _file_register(self) -> None:
-        """Morc/local helper: copy a box path into the vault and register it."""
-        if not (is_localhost(self) or self._authed()):
-            return self._json(403, {"error": "forbidden"})
+        """Morc/local helper: copy a box path into the vault and register it.
+
+        Direct local callers, or an owner cookie session with step-up. Bearer tokens are refused."""
+        if not is_localhost(self):
+            if not self._authed():
+                return self._json(403, {"error": "forbidden"})
+            if self._require_owner() is None or not self._require_stepup():
+                return
         body = self._read_json()
         src = str(body.get("path") or "").strip()
         if not src:
             return self._json(400, {"error": "path_required"})
         src_p = Path(src).expanduser().resolve()
-        allowed_roots = [BASE.resolve(), Path("/workspace/athenaeum").resolve()]
-        ok_root = False
-        for root in allowed_roots:
-            try:
-                if str(src_p).startswith(str(root) + os.sep) or src_p == root:
-                    ok_root = True
-                    break
-            except OSError:
-                continue
-        if not ok_root or not src_p.is_file():
-            return self._json(400, {"error": "path_not_allowed", "message": "Only under chat-bridge/ or athenaeum/."})
+        if not register_source_allowed(src_p) or not src_p.is_file():
+            return self._json(400, {
+                "error": "path_not_allowed",
+                "message": "Only athenaeum/, files directly in chat-bridge/, or chat-bridge/{"
+                           + ",".join(REGISTER_BASE_DIRS) + "}/. Hidden and credential files are refused.",
+            })
 
         name = str(body.get("name") or src_p.name).strip()
         labels = body.get("labels") if isinstance(body.get("labels"), list) else ["inbox"]
@@ -7099,6 +7130,7 @@ class Handler(BaseHTTPRequestHandler):
         if conn_id and not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", conn_id):
             return self._json(400, {"error": "bad_connection"})
         owner_id = str(rec.get("id") or "")
+        token = self._cookie_token()
         try:
             password = vnc_win.load_password()
         except vnc_win.PasswordMissing:
@@ -7123,7 +7155,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             vnc_win.proxy_session(self.connection, self.rfile, password,
-                                  conn_id=conn_id, owner_id=owner_id)
+                                  conn_id=conn_id, owner_id=owner_id,
+                                  session_valid=lambda: owner_session_live(token))
         finally:
             password = b""
 

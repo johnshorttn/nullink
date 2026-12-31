@@ -305,8 +305,13 @@ def _route(h, method, path, qs) -> bool:
         return _trash(h, b)
     if path == "/api/fm/restore":
         return _restore(h, b)
-    if path in ("/api/fm/empty-trash", "/api/fm/purge"):
-        return _empty_trash(h, b, only=None if path == "/api/fm/empty-trash" else b.get("ids"))
+    if path == "/api/fm/empty-trash":
+        return _empty_trash(h)
+    if path == "/api/fm/purge":
+        ids = _ids(b)
+        if not ids:
+            raise _Err(400, "ids_required")
+        return _empty_trash(h, only=set(ids))
     raise _Err(404, "not_found")
 
 
@@ -467,8 +472,8 @@ def _restore(h, b) -> bool:
 DELETABLE_PREFIXES = ("uploads/", "data/files/", "scratch/", "playground/")
 
 
-def _empty_trash(h, b, only) -> bool:
-    only = set(str(x) for x in only) if isinstance(only, list) else None
+def _empty_trash(h, only: set[str] | None = None) -> bool:
+    """Delete the trashed entries in `only`, or the whole Trash when it is None."""
     with _lock:
         files = S.load_files()
         keep, gone = [], []
