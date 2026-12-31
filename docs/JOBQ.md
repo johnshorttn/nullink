@@ -87,6 +87,8 @@ way as codex. Either you or jinx can send jobs to it."; 11:04 PM ET: "You two ar
   signature, requires project_lead/co_lead (others get `not_lead`, audited `job.submit_denied`), checks the
   prompt hash, then relays to the master worker (`jobq_lead_submit`, accepted only from the nullink-jobq uid).
   The master worker creates the job held, and the intake records `requested_by` = the submitting lead.
+  If the intake fails, the master worker refuses the lead job; it never falls back to direct execution.
+  A repeat of a submission that is still waiting on the master worker gets `in_progress`.
   Config `/etc/nullink-jobq/submit.json`: `enabled`, `workers.codex`, `workers.cursor`.
 * **Cursor worker.** Cursor jobs use module `cursor`, where `cursor` holds the worker role, so they are
   dispatched to `cursor`; `nullink-jobq-cursor.service` (user nullink-codex, executor master) releases them.

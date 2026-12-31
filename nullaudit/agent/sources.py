@@ -164,8 +164,12 @@ class SshKeyMap:
         return "unmapped", None
 
 
-_SSH_OK = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port (\d+)(?: \S+)?(?: (\S+) (\S+))?")
-_SSH_FAIL = re.compile(r"(?:Failed (\S+) for (?:invalid user )?(\S+)|Invalid user (\S+)) from (\S+)")
+# The username is chosen by the remote client and may contain spaces or whole fake log lines. Both patterns
+# must match the entire message, and the greedy user group makes the LAST " from <ip> port <n>" the real one.
+_SSH_OK = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port (\d+)(?: ssh2(?:: (?:(\S+) (\S+))?.*)?)?")
+_SSH_FAIL = re.compile(r"(?:Failed (?P<auth>\S+) for (?:invalid user )?(?P<user>.*)|Invalid user (?P<unknown>.*))"
+                       r" from (?P<ip>\S+) port \d+(?: ssh2(?:: \S+ \S+(?P<extra> .*)?)?)?(?: \[preauth\])?", re.S)
+_SSH_FROM = re.compile(r" from \S+ port \d+")
 _SUDO = re.compile(r"^\s*(\S+) : (?:(.*?) ; )?TTY=(\S+) ; PWD=(\S+) ; USER=(\S+) ; (?:.*?; )?COMMAND=(.*)$")
 
 
@@ -182,7 +186,7 @@ def parse_journal(rec: dict, key_map: "SshKeyMap | None" = None) -> dict | None:
         ts = int(rec["__REALTIME_TIMESTAMP"]) / 1_000_000
     base = {"ts_utc": ts, "source": {"name": "journald", "unit": rec.get("_SYSTEMD_UNIT"), "cursor": rec.get("__CURSOR")}}
     if ident.startswith("sshd"):
-        m = _SSH_OK.search(msg)
+        m = _SSH_OK.fullmatch(msg)
         if m:
             ev = {**base, "action": "ssh.login", "category": "ssh", "actor_id": m.group(2), "identity_source": "os_user",
                   "identity_ref": m.group(2), "src_ip": m.group(3), "result": "ok", "target": "sshd",
@@ -212,13 +216,16 @@ def parse_journal(rec: dict, key_map: "SshKeyMap | None" = None) -> dict | None:
                     else:
                         ev["tags"] = ["ssh-unmapped-key"]
             return ev
-        m = _SSH_FAIL.search(msg)
+        m = _SSH_FAIL.fullmatch(msg)
         if m:
-            user = m.group(2) or m.group(3)
+            user = m["user"] if m["user"] is not None else m["unknown"]
+            ip = m["ip"]
+            if m["extra"] and _SSH_FROM.search(user):
+                ip = None  # certificate key IDs are client-chosen too: the real address is ambiguous, see details.line
             return {**base, "action": "ssh.login_failed", "category": "ssh", "actor_id": "external",
-                    "actor_kind": "external", "identity_source": "unverified", "src_ip": m.group(4), "result": "denied",
-                    "target": f"user:{user}", "summary": f"Failed SSH login for {user} from {m.group(4)}",
-                    "details": {"user": user, "auth": m.group(1), "line": msg}}
+                    "actor_kind": "external", "identity_source": "unverified", "src_ip": ip, "result": "denied",
+                    "target": f"user:{user}", "summary": f"Failed SSH login for {user} from {ip or 'an ambiguous address'}",
+                    "details": {"user": user, "auth": m["auth"], "line": msg}}
         return None
     if ident == "sudo":
         m = _SUDO.search(msg)
