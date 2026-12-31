@@ -37,7 +37,12 @@ _MAX_FRAME = 8 * 1024 * 1024
 WAKE_MODES = ("ctrl_alt_del", "space", "none")
 DEFAULT_WAKE = "ctrl_alt_del"
 WAKE_PAUSE = {"ctrl_alt_del": 0.8, "space": 0.6, "none": 0.0}
-KEY_PAUSE = 0.025
+KEY_PAUSE = 0.05
+# Extra settle after the wake chord. Windows 11 can take longer than the
+# chord pause before the password box has focus.
+WAKE_SETTLE = {"ctrl_alt_del": 1.5, "space": 1.0, "none": 0.0}
+SIGNIN_ATTEMPT_LIMIT = 3
+SIGNIN_ATTEMPT_WINDOW = 15 * 60
 XK_SHIFT_L = 0xffe1
 XK_CONTROL_L = 0xffe3
 XK_ALT_L = 0xffe9
@@ -46,14 +51,10 @@ XK_RETURN = 0xff0d
 XK_TAB = 0xff09
 XK_SPACE = 0x0020
 MAX_WINDOWS_ACCOUNTS = 12
-# Shifted character -> the unshifted key that produces it with Shift held.
-_SHIFT_BASE = {
-    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
-    "*": "8", "(": "9", ")": "0", "_": "-", "+": "=", "{": "[", "}": "]",
-    "|": "\\", ":": ";", '"': "'", "<": ",", ">": ".", "?": "/", "~": "`",
-}
 _live_guard = threading.Lock()
 _live: dict[str, "LiveVnc"] = {}
+_signin_guard = threading.Lock()
+_signin_inflight: set[str] = set()
 
 
 class VncError(Exception):
@@ -713,15 +714,12 @@ def _pause_last(frames: list[bytes], pause: float) -> list[tuple[bytes, float]]:
 
 
 def _char_frames(ch: str) -> list[bytes]:
-    if ch in _SHIFT_BASE or ("A" <= ch <= "Z"):
-        base = _SHIFT_BASE.get(ch) or ch.lower()
-        keysym = ord(base)
-        return [
-            key_event(True, XK_SHIFT_L),
-            key_event(True, keysym),
-            key_event(False, keysym),
-            key_event(False, XK_SHIFT_L),
-        ]
+    """One printable character as its own keysym. No manual Shift.
+
+    UltraVNC passes the keysym to VkKeyScan and presses Shift itself when the
+    character needs it. If Shift is already down and the keysym is the
+    unshifted key, UltraVNC releases Shift and types the unshifted character.
+    """
     code = ord(ch)
     if code <= 0xFF:
         keysym = code
@@ -1147,28 +1145,106 @@ def _send_plan(live: LiveVnc, planned: list[tuple[bytes, float]], sleeper) -> No
         raise ConnectionError("vnc closed") from exc
 
 
+def _attempt_path() -> Path:
+    return _server().DATA / "vnc" / "nullwin1-attempts.json"
+
+
+def reset_signin_attempts() -> None:
+    """Test helper. Production only expires attempts by time."""
+    path = _attempt_path()
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    with _signin_guard:
+        _signin_inflight.clear()
+
+
+def _load_attempts() -> dict:
+    path = _attempt_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _recent_attempts(account_id: str, now: float) -> list[float]:
+    raw = _load_attempts().get(account_id) or []
+    recent = []
+    if isinstance(raw, list):
+        for item in raw:
+            try:
+                stamp = float(item)
+            except (TypeError, ValueError):
+                continue
+            if now - stamp < SIGNIN_ATTEMPT_WINDOW:
+                recent.append(stamp)
+    return recent
+
+
+def reserve_signin_attempt(account_id: str, now: float | None = None) -> None:
+    """Record one password attempt. A fourth try inside 15 minutes is refused."""
+    now = time.time() if now is None else now
+    with _signin_guard:
+        recent = _recent_attempts(account_id, now)
+        if len(recent) >= SIGNIN_ATTEMPT_LIMIT:
+            raise SignInRefused(
+                "Too many sign-in attempts — wait 15 minutes before trying again")
+        data = _load_attempts()
+        data[account_id] = recent + [now]
+        path = _attempt_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
 def windows_login(conn_id: str, owner_id: str, account_id: str = "", sleeper=time.sleep) -> None:
-    """Wake, confirm the console user, then type only what that screen should receive."""
+    """Wake, confirm the console user, then type only what that screen should receive.
+
+    One call types at most once. There is no automatic retry.
+    """
     login = load_windows_login(account_id)
     with _live_guard:
         live = _live.get(conn_id)
         if not live or live.closed or live.owner_id != owner_id:
             raise LookupError("no_connection")
-    decision = decide_signin(login["username"], detect_console())
-    if decision["action"] == "refuse":
-        audit("windows_login_refused", account=login["id"], user=login["username"])
-        raise SignInRefused(decision["message"])
-    _send_plan(live, plan_wake(login["wake"]), sleeper)
-    if login["wake"] != "none":
-        sleeper(0.8)
-    again = decide_signin(login["username"], detect_console())
-    if again["action"] != decision["action"]:
-        audit("windows_login_refused", account=login["id"], user=login["username"])
-        raise SignInRefused(again.get("message") or "Couldn't confirm user — not sending password")
-    select_user = again["action"] == "select"
-    _send_plan(live, plan_password_entry(login["password"], login["username"], select_user), sleeper)
-    audit("windows_login_sent", wake=login["wake"], account=login["id"], user=login["username"],
-          mode=again["action"])
+    account_key = login["id"] or login["username"]
+    with _signin_guard:
+        if account_key in _signin_inflight:
+            raise SignInRefused("Sign-in already in progress — not sending password")
+        if len(_recent_attempts(account_key, time.time())) >= SIGNIN_ATTEMPT_LIMIT:
+            raise SignInRefused(
+                "Too many sign-in attempts — wait 15 minutes before trying again")
+        _signin_inflight.add(account_key)
+    try:
+        decision = decide_signin(login["username"], detect_console())
+        if decision["action"] == "refuse":
+            audit("windows_login_refused", account=login["id"], user=login["username"])
+            raise SignInRefused(decision["message"])
+        _send_plan(live, plan_wake(login["wake"]), sleeper)
+        settle = WAKE_SETTLE.get(login["wake"], 0.0)
+        if settle:
+            sleeper(settle)
+        again = decide_signin(login["username"], detect_console())
+        if again["action"] != decision["action"]:
+            audit("windows_login_refused", account=login["id"], user=login["username"])
+            raise SignInRefused(again.get("message") or "Couldn't confirm user — not sending password")
+        reserve_signin_attempt(account_key)
+        select_user = again["action"] == "select"
+        _send_plan(live, plan_password_entry(login["password"], login["username"], select_user), sleeper)
+        audit("windows_login_sent", wake=login["wake"], account=login["id"], user=login["username"],
+              mode=again["action"])
+    finally:
+        with _signin_guard:
+            _signin_inflight.discard(account_key)
 
 
 def ws_accept(key: str) -> str:

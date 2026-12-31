@@ -184,12 +184,16 @@ if (accountSel) {
   });
 }
 
+let signInBusy = false;
+
 async function sendWindowsLogin(account) {
+  if (signInBusy) return;
   if (!account || !account.password_configured) {
     setStatus("Save a Windows account, then press Windows Sign-In.");
     openSettings(false, "windows");
     return;
   }
+  signInBusy = true;
   setStatus("Checking the signed-in user...");
   winBtn.disabled = true;
   try {
@@ -213,6 +217,7 @@ async function sendWindowsLogin(account) {
   } catch (_) {
     setStatus("Windows sign-in failed");
   } finally {
+    signInBusy = false;
     if (rfb) winBtn.disabled = false;
   }
 }

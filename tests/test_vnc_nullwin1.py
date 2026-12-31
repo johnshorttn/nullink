@@ -283,17 +283,14 @@ class VncCryptoTests(unittest.TestCase):
     def test_login_plan_wake_modes_and_shift(self):
         none = self._events(vnc_win.plan_windows_login("A!", "none"))
         self.assertEqual(none, [
-            (1, vnc_win.XK_SHIFT_L, 0.0),
-            (1, ord("a"), 0.0),
-            (0, ord("a"), 0.0),
-            (0, vnc_win.XK_SHIFT_L, vnc_win.KEY_PAUSE),
-            (1, vnc_win.XK_SHIFT_L, 0.0),
-            (1, ord("1"), 0.0),
-            (0, ord("1"), 0.0),
-            (0, vnc_win.XK_SHIFT_L, vnc_win.KEY_PAUSE),
+            (1, ord("A"), 0.0),
+            (0, ord("A"), vnc_win.KEY_PAUSE),
+            (1, ord("!"), 0.0),
+            (0, ord("!"), vnc_win.KEY_PAUSE),
             (1, vnc_win.XK_RETURN, 0.0),
             (0, vnc_win.XK_RETURN, 0.0),
         ])
+        self.assertNotIn(vnc_win.XK_SHIFT_L, [item[1] for item in none])
         space = self._events(vnc_win.plan_windows_login("a", "space"))
         self.assertEqual(space[0], (1, vnc_win.XK_SPACE, 0.0))
         self.assertEqual(space[1], (0, vnc_win.XK_SPACE, 0.6))
@@ -312,10 +309,8 @@ class VncCryptoTests(unittest.TestCase):
         self.assertNotIn(vnc_win.XK_SHIFT_L, [item[1] for item in plain])
         named = self._events(vnc_win.plan_windows_login("a", "none", username="Ab", type_username=True))
         self.assertEqual(named, [
-            (1, vnc_win.XK_SHIFT_L, 0.0),
-            (1, ord("a"), 0.0),
-            (0, ord("a"), 0.0),
-            (0, vnc_win.XK_SHIFT_L, vnc_win.KEY_PAUSE),
+            (1, ord("A"), 0.0),
+            (0, ord("A"), vnc_win.KEY_PAUSE),
             (1, ord("b"), 0.0),
             (0, ord("b"), vnc_win.KEY_PAUSE),
             (1, vnc_win.XK_TAB, 0.0),
@@ -325,6 +320,18 @@ class VncCryptoTests(unittest.TestCase):
             (1, vnc_win.XK_RETURN, 0.0),
             (0, vnc_win.XK_RETURN, 0.0),
         ])
+
+    def test_password_keysyms_are_the_characters_themselves(self):
+        password = 'Ab1!@#$%^&*()_+{}|:"<>?~'
+        events = self._events(vnc_win.plan_password_entry(password))
+        expected = []
+        for ch in password:
+            expected.append((1, ord(ch), 0.0))
+            expected.append((0, ord(ch), vnc_win.KEY_PAUSE))
+        expected.append((1, vnc_win.XK_RETURN, 0.0))
+        expected.append((0, vnc_win.XK_RETURN, 0.0))
+        self.assertEqual(events, expected)
+        self.assertNotIn(vnc_win.XK_SHIFT_L, [item[1] for item in events])
 
     def test_multiple_accounts_keep_blank_password_and_hide_secrets(self):
         vnc_win.apply_update({"account": {
@@ -822,17 +829,20 @@ class VncHttpTests(AuthBase):
                     ws.send(0x2, b"MARK")
 
                 threading.Thread(target=push_mark, daemon=True).start()
+                vnc_win.reset_signin_attempts()
                 st, _, js, raw = self.req(
                     "/api/vnc/nullwin1/windows-login", "POST", {"connection": conn},
                     cookie=self.owner, headers={"Origin": ORIGIN})
                 self.assertEqual(st, 200, js)
                 self.assertTrue(js["sent"])
                 self.assertNotIn(b"A!", raw)
+                vnc_win.reset_signin_attempts()
                 vnc_win.apply_update({"windows_password": "a", "windows_wake": "space"})
                 st, _, js, _ = self.req(
                     "/api/vnc/nullwin1/windows-login", "POST", {"connection": conn},
                     cookie=self.owner, headers={"Origin": ORIGIN})
                 self.assertEqual(st, 200, js)
+                vnc_win.reset_signin_attempts()
                 vnc_win.apply_update({"windows_password": "b", "windows_wake": "none"})
                 self.age_stepup(600)
                 st, _, js, _ = self.req(
@@ -844,6 +854,7 @@ class VncHttpTests(AuthBase):
                     "username": "Ab", "password": "a", "type_username": True, "make_default": False,
                 }})
                 named = next(a for a in added["windows_accounts"] if a["username"] == "Ab")
+                vnc_win.reset_signin_attempts()
                 vnc_win.set_detector(lambda: {
                     "ok": True, "console_user": "", "signed_out": True,
                     "session_lock": "signed_out", "last_user": "", "hide_last": True,
@@ -868,15 +879,15 @@ class VncHttpTests(AuthBase):
         self.assertEqual(events, [
             (1, vnc_win.XK_CONTROL_L), (1, vnc_win.XK_ALT_L), (1, vnc_win.XK_DELETE),
             (0, vnc_win.XK_DELETE), (0, vnc_win.XK_ALT_L), (0, vnc_win.XK_CONTROL_L),
-            (1, vnc_win.XK_SHIFT_L), (1, ord("a")), (0, ord("a")), (0, vnc_win.XK_SHIFT_L),
-            (1, vnc_win.XK_SHIFT_L), (1, ord("1")), (0, ord("1")), (0, vnc_win.XK_SHIFT_L),
+            (1, ord("A")), (0, ord("A")),
+            (1, ord("!")), (0, ord("!")),
             (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
             (1, vnc_win.XK_SPACE), (0, vnc_win.XK_SPACE),
             (1, ord("a")), (0, ord("a")),
             (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
             (1, ord("b")), (0, ord("b")),
             (1, vnc_win.XK_RETURN), (0, vnc_win.XK_RETURN),
-            (1, vnc_win.XK_SHIFT_L), (1, ord("a")), (0, ord("a")), (0, vnc_win.XK_SHIFT_L),
+            (1, ord("A")), (0, ord("A")),
             (1, ord("b")), (0, ord("b")),
             (1, vnc_win.XK_TAB), (0, vnc_win.XK_TAB),
             (1, ord("a")), (0, ord("a")),
@@ -926,6 +937,8 @@ class VncHttpTests(AuthBase):
         keysyms = [sym for _down, sym in events]
         self.assertNotIn(vnc_win.XK_TAB, keysyms)
         self.assertIn(vnc_win.XK_RETURN, keysyms)
+        self.assertIn((1, ord("S")), events)
+        self.assertNotIn(vnc_win.XK_SHIFT_L, keysyms)
         self.assertEqual(vnc_win.normalize_windows_user("DOMAIN\\John"), "john")
         self.assertEqual(vnc_win.normalize_windows_user("john@nullwin1"), "john")
 
@@ -1010,6 +1023,39 @@ class VncHttpTests(AuthBase):
             vnc_win.unregister_live("conn-user-check", vnc_win._live.get("conn-user-check"))
             left.close()
             right.close()
+
+    def test_signin_cooldown_blocks_a_fourth_attempt(self):
+        vnc_win.reset_signin_attempts()
+        vnc_win.apply_update({"account": {
+            "username": "Administrator", "password": "Secret9", "make_default": True,
+        }, "windows_wake": "none"})
+        vnc_win.set_detector(lambda: {
+            "ok": True, "console_user": "Administrator", "signed_out": False,
+            "session_lock": "locked", "last_user": "Administrator", "hide_last": False,
+        })
+        left, right = self._live_pair()
+        try:
+            for _ in range(3):
+                vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+                self.assertTrue(self._drain(right))
+            with self.assertRaises(vnc_win.SignInRefused) as ctx:
+                vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            self.assertIn("Too many sign-in attempts", ctx.exception.message)
+            self.assertEqual(self._drain(right), [])
+            account_id = vnc_win.load_windows_login()["id"]
+            old = time.time() - vnc_win.SIGNIN_ATTEMPT_WINDOW - 5
+            vnc_win._attempt_path().write_text(
+                json.dumps({account_id: [old, old + 1, old + 2]}), encoding="utf-8")
+            vnc_win.windows_login("conn-user-check", "owner-1", sleeper=lambda _s: None)
+            self.assertTrue(self._drain(right))
+        finally:
+            vnc_win.set_detector(None)
+            vnc_win.reset_signin_attempts()
+            vnc_win.unregister_live("conn-user-check", vnc_win._live.get("conn-user-check"))
+            left.close()
+            right.close()
+        audit = (server.DATA / "vnc_audit.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("Secret9", audit)
 
     def test_choose_account_when_no_default(self):
         vnc_win.apply_update({"account": {
