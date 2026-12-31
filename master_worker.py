@@ -26,7 +26,8 @@ OPEN = ('queued', 'held', 'running', 'cancelling')
 #   shadow  the queue records each job; this worker still runs it right away
 #   queue   the job is created 'held'; it runs only after the Codex adapter (this worker's own uid,
 #           holding Codex's queue lease) calls queue_release. If the queue cannot take the job, the
-#           job falls back to the direct path (never silently stuck).
+#           job falls back to the direct path (never silently stuck). Exception: a lead submission is
+#           refused instead, because it must never run outside the queue.
 # Rollback: write 'direct' to the mode file (nullink-jobq-mode direct also releases held jobs).
 SAFE_TITLE = re.compile(r"^[A-Za-z0-9 .,:;()/#'_+-]{1,80}$")
 
@@ -162,6 +163,10 @@ class Worker:
             if mode == 'queue':
                 if r.get('ok'):
                     state = 'held'
+                elif lead is not None:
+                    self.audit('queue_intake_failed_refused')  # no job id: the progress feed looks up every id it sees
+                    self.db.commit()
+                    raise ValueError('queue intake failed (' + str(r.get('error') or 'no answer')[:64] + '); lead job not created')
                 else:
                     self.audit('queue_intake_failed_direct', job)
         self.db.execute('INSERT INTO jobs(id,project,prompt,parent,state,created,updated,session,request_key,runner,submitted_by) VALUES(?,?,?,?,?,?,?,?,?,?,?)',

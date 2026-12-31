@@ -1,4 +1,16 @@
 """co_lead role and lead submission intake (2026-12-15: Morc co-lead beside Jinx; leads submit to Codex/Cursor)."""
+import json
+import os
+import pwd
+import socketserver
+import tempfile
+import threading
+import time
+from unittest.mock import patch
+
+import master_worker
+from nullink_jobq import service as S
+from nullink_jobq.agents import Client
 from tests.jobq.helpers import *   # noqa
 from nullink_jobq.errors import PermissionDenied
 
@@ -44,3 +56,103 @@ class LeadSubmitTests(unittest.TestCase):
     def test_plain_intake_unchanged(self):
         r = self.w.queue.intake_master("d" * 32, P, "t", H("p"), "queue")
         self.assertEqual(self.w.row(r["job_id"])["requested_by"], "system:master-intake")
+
+
+class LeadSubmitSocketTests(unittest.TestCase):
+    """The real queue service and the real master worker, each on its own socket, calling each other."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = self.tmp.name
+        path = lambda n: os.path.join(d, n)
+        me = pwd.getpwuid(os.getuid()).pw_name
+        with open(path("mode"), "w") as f:
+            f.write("queue\n")
+        with open(path("submit.json"), "w") as f:
+            json.dump({"enabled": True, "master_socket": path("m.sock")}, f)
+        self.w = World(path=path("q.sqlite3"))
+        self.addCleanup(self.w.store.close)
+        self.svc = S.Service({"dsn": path("q.sqlite3"), "mode_file": path("mode"), "wake_dir": path("wake"),
+                              "submit_config": path("submit.json"), "lease_secret": b"x" * 40, "intake_users": [me]})
+        self.addCleanup(self.svc.store.close)
+        self.master = master_worker.Worker({
+            "state_dir": path("state"), "projects": {P: d}, "codex_bin": "/bin/false", "jobq_user": me,
+            "queue_gate": {"projects": [P], "mode_file": path("mode"), "socket": path("q.sock")}})
+        self.addCleanup(self.master.close)
+        self._serve(S.Server(path("q.sock"), S.Handler), svc=self.svc)
+        self._serve(socketserver.ThreadingUnixStreamServer(path("m.sock"), master_worker.Handler), worker=self.master)
+        self.client = Client(path("q.sock"), "jinx", self.w.keyring.get("jinx"))
+
+    def _serve(self, srv, **attrs):
+        for k, v in attrs.items():
+            setattr(srv, k, v)
+        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+    def request(self, key="r1"):
+        return {"op": "submit", "prompt": "do it", "envelope": self.client.envelope(
+            "job.submit", {"project": P, "worker": "codex", "prompt_hash": H("do it"), "request_key": key})}
+
+    def test_intake_callback_completes_during_submit(self):
+        req = self.request()
+        t0 = time.monotonic()
+        r = self.client.request(req)
+        self.assertLess(time.monotonic() - t0, 2.5)      # the master gives up on the queue after 3 s
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["result"]["master_state"], r["result"]["requested_by"]), ("held", "jinx"))
+        self.assertIsNotNone(r["result"]["queue_state"])
+        again = self.client.request(req)
+        self.assertEqual((again["duplicate"], again["result"]["job_id"]), (True, r["result"]["job_id"]))
+        self.assertEqual(len(self.master.call("agent_list_tasks", {})), 1)
+
+    def test_core_is_free_and_submission_guarded_while_master_is_busy(self):
+        entered, release, out = threading.Event(), threading.Event(), []
+        real = self.svc._master_call
+
+        def slow(name, args, timeout=20.0):
+            entered.set()
+            release.wait(5)
+            return real(name, args, timeout)
+        req, other = self.request(), self.request("r2")
+        with patch.object(self.svc, "_master_call", slow):
+            t = threading.Thread(target=lambda: out.append(self.svc.lead_submit(req)))
+            t.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(self.svc.core.acquire(timeout=1))
+                self.svc.core.release()
+                self.assertEqual(self.client.request(req)["error"], "in_progress")
+            finally:
+                release.set()
+                t.join(5)
+        self.assertTrue(out[0]["ok"])
+        self.assertEqual(self.svc.submitting, {})
+        self.assertTrue(self.client.request(req)["duplicate"])
+        self.assertTrue(self.client.request(other)["ok"])
+
+    def test_failed_master_call_releases_the_guard(self):
+        req = self.request()
+        with patch.object(self.svc, "_master_call", side_effect=ConnectionRefusedError):
+            self.assertEqual(self.client.request(req)["error"], "master_unreachable")
+        self.assertEqual(self.svc.submitting, {})
+        self.assertTrue(self.client.request(req)["ok"])
+
+    def test_status_does_not_hold_core_during_master_call(self):
+        jid = self.client.request(self.request())["result"]["job_id"]
+        free = []
+
+        def call(name, args, timeout=20.0):
+            def probe():
+                got = self.svc.core.acquire(timeout=1)
+                free.append(got)
+                if got:
+                    self.svc.core.release()
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join()
+            return {"id": jid, "state": "held"}
+        with patch.object(self.svc, "_master_call", call):
+            r = self.client.request({"op": "job_status", "envelope": self.client.envelope("job.status", {"job_id": jid})})
+        self.assertEqual((r["result"]["master"]["state"], free), ("held", [True]))

@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import pwd
 import socketserver
 import tempfile
 import threading
@@ -76,6 +77,19 @@ class MasterGateTests(unittest.TestCase):
         j = self.submit("k2", answer={"ok": False, "error": "queue_unreachable"})
         self.assertEqual(j["state"], "queued")
         self.assertIn("queue_intake_failed_direct", self.actions(j["id"]))
+
+    def test_lead_submission_fails_closed_when_intake_fails(self):
+        self.mode.write_text("queue\n")
+        self.w.config["jobq_user"] = pwd.getpwuid(os.getuid()).pw_name
+        args = {"project": "nbis", "prompt": "hello", "request_key": "lead-1", "submitted_by": "jinx", "runner": "codex"}
+        with patch.object(self.w, "queue_call", lambda obj, timeout=3.0: {"ok": False, "error": "queue_unreachable"}):
+            with self.assertRaisesRegex(ValueError, "queue intake failed"):
+                self.w.call("jobq_lead_submit", args, peer_uid=os.getuid())
+        self.assertEqual(self.w.call("agent_list_tasks", {}), [])
+        last = self.w.call("master_audit", {})[0]
+        self.assertEqual((last["action"], last["job"]), ("queue_intake_failed_refused", ""))
+        with patch.object(self.w, "queue_call", lambda obj, timeout=3.0: {"ok": True}):   # same key can be retried
+            self.assertEqual(self.w.call("jobq_lead_submit", args, peer_uid=os.getuid())["state"], "held")
 
     def test_shadow_mode_dispatches_as_before(self):
         self.mode.write_text("shadow\n")
