@@ -1585,6 +1585,16 @@ GUEST_READ_ALLOWED_WRITES = ("/api/auth/logout",)
 GUEST_HIDE_HISTORY = True
 GUEST_HISTORY_PREFIXES = ("/api/messages", "/api/files", "/api/fm", "/api/inbox", "/api/session-memory",
                           "/api/playground", "/api/tasks", "/uploads", "/api/replit")
+# _require_auth refuses guests unless the route is listed here (exact path or, for *_PREFIXES,
+# anything below it). guest_path_blocked still applies on top (owner-only paths, read scope).
+GUEST_SAFE_PATHS = ("/api/presence", "/api/apps", "/api/selection/label")
+GUEST_SAFE_PREFIXES = ("/api/labels",)
+# Opted in only while GUEST_HIDE_HISTORY is off.
+GUEST_HISTORY_SAFE_PREFIXES = ("/api/files", "/api/inbox", "/api/session-memory", "/api/tasks", "/api/scratch")
+
+
+def is_guest_session(rec: dict | None) -> bool:
+    return bool(rec) and (rec.get("method") == "guest" or bool(rec.get("guest")))
 
 
 def _guest_clean(value, limit: int) -> str:
@@ -2572,6 +2582,14 @@ def guest_path_blocked(method: str, path: str, scope: str) -> bool:
     if method != "GET" and scope != "full" and path not in GUEST_READ_ALLOWED_WRITES:
         return True
     return False
+
+
+def guest_route_allowed(method: str, path: str, scope: str) -> bool:
+    """Default-deny allowlist for guest sessions on _require_auth routes."""
+    prefixes = GUEST_SAFE_PREFIXES + (() if GUEST_HIDE_HISTORY else GUEST_HISTORY_SAFE_PREFIXES)
+    if path not in GUEST_SAFE_PATHS and not any(path == p or path.startswith(p + "/") for p in prefixes):
+        return False
+    return not guest_path_blocked(method, path, scope)
 
 
 # ---------- Scoped Bearer tokens (agent auth) ----------
@@ -4023,6 +4041,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return auth
+        if self.headers.get("Authorization") is not None:
+            # Any other Authorization header is invalid; it must not fall through to cookie either.
+            self.auth = None
+            return None
         rec = get_session(self._cookie_token(), touch=True)
         if rec:
             auth = {"type": "session", "session_id": rec.get("id"), "session_record": rec}
@@ -4035,9 +4057,16 @@ class Handler(BaseHTTPRequestHandler):
         return self._resolve_auth() is not None
 
     def _require_auth(self) -> bool:
-        """Human cookie session required (UI / files / vault / admin)."""
+        """Human cookie session required (UI / files / vault / admin).
+
+        Guests are refused unless the route is opted in via GUEST_SAFE_*."""
         auth = self._resolve_auth()
         if auth and auth.get("type") == "session":
+            rec = auth.get("session_record") or {}
+            if is_guest_session(rec) and not guest_route_allowed(
+                    self.command, urllib.parse.urlparse(self.path).path, rec.get("scope") or "read"):
+                self._json(403, {"error": "guest_forbidden", "message": "Guest sessions cannot do this."})
+                return False
             return True
         if auth and auth.get("type") == "bearer":
             self._json(403, {"error": "forbidden", "message": "cookie session required"})
@@ -4276,10 +4305,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/gate":
             # Caddy forward_auth target for proxied apps (/android, /desktop) on the
-            # Nullink hosts. Human cookie session only: Bearer tokens never pass.
+            # Nullink hosts. Owner cookie session only: Bearer tokens and guests never pass.
             if self.portal_host:
                 return self._json(404, {"error": "not_found"})
-            if verify_session(self._cookie_token()):
+            rec = get_session(self._cookie_token())
+            if rec and not is_guest_session(rec):
                 return self._send(204, b"", extra_headers=[("Vary", "Cookie")])
             accept = self.headers.get("Accept") or ""
             if self.headers.get("Sec-Fetch-Mode") == "navigate" or "text/html" in accept:
@@ -5801,6 +5831,8 @@ class Handler(BaseHTTPRequestHandler):
         """Morc/local helper: copy a box path into the vault and register it."""
         if not (is_localhost(self) or self._authed()):
             return self._json(403, {"error": "forbidden"})
+        if is_guest_session((getattr(self, "auth", None) or {}).get("session_record")):
+            return self._json(403, {"error": "guest_forbidden"})  # reads server paths: never for guests
         body = self._read_json()
         src = str(body.get("path") or "").strip()
         if not src:
@@ -6536,10 +6568,12 @@ class Handler(BaseHTTPRequestHandler):
     # ----- Guest access (handler side) -----
     def _guest_gate(self, method: str, path: str) -> bool:
         """True (and response sent) if the caller is a guest session that may not do this."""
-        if self.headers.get("Authorization") is not None:
+        # Only a live Bearer token replaces the cookie identity. The mere presence of an
+        # Authorization header (Basic, malformed, unknown token) must not skip this check.
+        if lookup_bearer_token(self._bearer_token() or ""):
             return False
         rec = get_session(self._cookie_token())
-        if not rec or rec.get("method") != "guest":
+        if not is_guest_session(rec):
             return False
         scope = rec.get("scope") or "read"
         if GUEST_HIDE_HISTORY and any(path == p or path.startswith(p + "/") for p in GUEST_HISTORY_PREFIXES):
