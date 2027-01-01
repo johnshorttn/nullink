@@ -159,6 +159,9 @@ class Service:
         self.admin_view_uids = _uids(cfg.get("admin_view_users", ["nullink"])) | {0}
         self.digest_uids = _uids(cfg.get("digest_users", ["morc", "jinx"])) | {0}
         self.last_digest = 0.0
+        self.timer_thread = None
+        self.timer_ok_at = None     # last timer pass that finished without an error
+        self.timer_errors = 0       # failed passes in a row
 
     @staticmethod
     def _read_secret(path):
@@ -246,8 +249,10 @@ class Service:
     def health(self):
         seq, h = self.store.audit.head()
         counts = {r["state"]: r["n"] for r in self.store.all("SELECT state, COUNT(*) n FROM jobs GROUP BY state")}
+        timer = {"alive": self.timer_thread is not None and self.timer_thread.is_alive(),
+                 "errors": self.timer_errors, "last_ok": self.timer_ok_at}
         return {"ok": True, "result": {"mode": read_mode(self.cfg.get("mode_file", "/etc/nullink-jobq/nbis-mode")),
-                                       "subscribers": self.subs.count(), "jobs": counts, "audit_seq": seq,
+                                       "timer": timer, "subscribers": self.subs.count(), "jobs": counts, "audit_seq": seq,
                                        "audit_head": h[:16], "nullaudit_sent": self.mirror.sent,
                                        "nullaudit_failed": self.mirror.failed, "backend": self.store.kind}}
 
@@ -268,17 +273,21 @@ class Service:
 
     # ------------------------------------------------------------ timer (one armed deadline, no polling)
     def timer_loop(self):
+        self.timer_thread = threading.current_thread()
         while not self.stop.is_set():
-            with self.core:
-                nd = self.queue.next_deadline()
-            now = time.time()
-            wait = 3600.0 if nd is None else max(0.2, min(3600.0, nd - now + 0.05))
-            wait = min(wait, max(1.0, self.last_digest + 3600.0 - now))
-            self.tick.wait(wait)
-            self.tick.clear()
-            if self.stop.is_set():
-                break
             try:
+                if self.timer_errors:       # a pass failed: run it again soon, whatever the next deadline is
+                    self.stop.wait(min(30.0, 2.0 ** min(self.timer_errors, 5)))
+                else:
+                    with self.core:
+                        nd = self.queue.next_deadline()
+                    now = time.time()
+                    wait = 3600.0 if nd is None else max(0.2, min(3600.0, nd - now + 0.05))
+                    wait = min(wait, max(1.0, self.last_digest + 3600.0 - now))
+                    self.tick.wait(wait)
+                    self.tick.clear()
+                if self.stop.is_set():
+                    break
                 with self.core:
                     r = self.queue.sweep()
                     self.queue.dispatch()
@@ -287,10 +296,10 @@ class Service:
                         log("sweep " + json.dumps(r))
                     if time.time() - self.last_digest >= 3600.0:
                         self.write_digest()
+                self.timer_errors, self.timer_ok_at = 0, time.time()
             except Exception as e:      # keep the timer alive; the error is in the journal
+                self.timer_errors += 1
                 log(f"timer error {type(e).__name__}: {e}")
-                time.sleep(2)
-
 
     # ------------------------------------------------------------------ lead job submission (2026-12-15)
     # John 11:00 PM ET "I do want you to be able to post to codex"; 11:03 PM ET Cursor works the same way;
@@ -347,8 +356,11 @@ class Service:
                 return actor, payload, json.loads(prior["response"] or "{}")
             if c.execute("SELECT 1 FROM events WHERE sender=? AND nonce=?", (actor.id, env["nonce"])).fetchone():
                 raise AuthError("nonce already used", "replay")
-        project = payload.get("project", "nbis")
-        if not self.queue._has(actor, project, LEAD_ROLES):
+        # job.status names no project: leading any fronted project gets past here, and lead_status
+        # then checks the project the job really belongs to.
+        projects = (payload["project"],) if "project" in payload else self.qcfg.intake_projects
+        if not any(self.queue._has(actor, x, LEAD_ROLES) for x in projects):
+            project = ", ".join(projects)
             with self.store.tx() as c:
                 self.store.audit.add(actor.id, "job.submit_denied", target=project, result="not_lead",
                                      reason=f"{actor.id} is not a project lead of {project}",
@@ -427,12 +439,24 @@ class Service:
         self.after_change()
         return resp
 
+    def _require_status_lead(self, actor, jid, project):
+        """Caller holds self.core. The job's own project must be fronted here and led by actor."""
+        if project in self.qcfg.intake_projects and self.queue._has(actor, project, LEAD_ROLES):
+            return
+        with self.store.tx():
+            self.store.audit.add(actor.id, "job.status_denied", target=jid, result="not_lead",
+                                 reason=f"{actor.id} may not read a job of this project",
+                                 actor_kind=actor.kind, identity_source=actor.identity_source)
+        raise PermissionDenied(f"{actor.id} is not a project lead of this job's project", "not_lead")
+
     def lead_status(self, req):
         env = req.get("envelope")
         with self.core:
-            _, p, _ = self._verify_lead_request(env, "job.status")
+            actor, p, _ = self._verify_lead_request(env, "job.status")
             jid = p["job_id"]
             job = self.store.one("SELECT * FROM jobs WHERE id=?", (jid,))
+            if job is not None:
+                self._require_status_lead(actor, jid, job["project"])
         out = {"job_id": jid, "queue": None, "master": None}
         if job is not None:
             keys = ("id", "project", "module", "title", "state", "block_reason", "revision", "requested_by",
@@ -442,6 +466,8 @@ class Service:
         mid = (job["master_job_id"] if job is not None else None) or jid
         try:
             row = self._master_call("agent_task_status", {"job_id": mid})
+            with self.core:
+                self._require_status_lead(actor, jid, row.get("project"))
             out["master"] = {k: row.get(k) for k in ("id", "project", "state", "exit_code", "created", "updated",
                                                     "runner", "submitted_by")}
             if row.get("state") in ("succeeded", "failed", "cancelled", "timed_out", "interrupted"):
@@ -536,9 +562,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 def make_reader(dsn):
     """Second connection confined to the read-only role jobq_reader (SELECT on v_progress_* only)."""
     from .db import PgConn
-    c = PgConn(dsn)
-    c.raw.execute("SET ROLE jobq_reader")
-    c.raw.execute("SET default_transaction_read_only = on")
+    c = PgConn(dsn, setup=("SET ROLE jobq_reader", "SET default_transaction_read_only = on"))
     lock = threading.Lock()
 
     def q(sql, args=()):

@@ -33,6 +33,9 @@ from .keys import load_private
 
 LIMIT_RE = re.compile(r"usage limit|hit your (usage )?limit|rate limit(ed)?|quota (exceeded|reached)|plan limit", re.I)
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "interrupted"}
+# Master worker replies that asking again cannot change. Anything else that goes wrong is retried.
+DEFINITE = ("Unknown job", "Unknown tool", "queue_release is only for")
+MASTER_RETRY_MAX = 30.0
 
 
 def log(who, msg):
@@ -61,7 +64,9 @@ class Master:
         resp = json.loads(line or b"{}")
         if "error" in resp:
             raise RuntimeError(resp["error"])
-        return resp.get("result")
+        if not isinstance(resp.get("result"), dict):
+            raise ValueError("bad reply from the master worker")
+        return resp["result"]
 
 
 class BotAgent:
@@ -137,21 +142,38 @@ class BotAgent:
                                                    summary=f"{self.id} completed the built-in test job"))
             log(self.id, f"job {w['job_id']}: completed test job -> {res.get('state')}")
             return
-        self.run_master_job(job, lease)
+        self.run_master_job(job, lease, resume)
 
-    def run_master_job(self, job, lease):
+    def run_master_job(self, job, lease, resume=False):
         mid = job.get("master_job_id")
         if not mid or not self.master:
-            self.c.send("job.complete", dict(lease, completion_key=f"{self.id}-{job['id']}-{lease['epoch']}", status="failed",
-                                             result_hash=hashlib.sha256(b"no-master-link").hexdigest(),
-                                             summary="no master job linked", retryable=False))
+            self._fail(job, lease, b"no-master-link", "no master job linked")
             return
-        row = self.master.call("queue_release", {"job_id": mid, "epoch": lease["epoch"]})
-        log(self.id, f"job {job['id']}: master job released (state {row.get('state')})")
-        last_hb = 0.0
+        released, retried, last_hb = False, 0, 0.0
         while True:
-            row = self.master.call("agent_task_status", {"job_id": mid})
-            st = row.get("state")
+            pause = self.check_s
+            try:
+                if released:
+                    row = self.master.call("agent_task_status", {"job_id": mid})
+                else:
+                    row = self.master.call("queue_release", {"job_id": mid, "epoch": lease["epoch"]})
+                    log(self.id, f"job {job['id']}: master job released (state {row.get('state')})")
+                    released = True
+                    why = self._already_over(job, lease, row, resume or retried)
+                    if why:
+                        log(self.id, f"job {job['id']}: {why}")
+                        self._fail(job, lease, (row.get("output") or "").encode("utf-8", "replace"), why)
+                        return
+                st, retried = row.get("state"), 0
+            except (OSError, ValueError, RuntimeError) as e:
+                if isinstance(e, RuntimeError) and str(e).startswith(DEFINITE):
+                    log(self.id, f"job {job['id']}: master worker refused: {str(e)[:120]}")
+                    self._fail(job, lease, b"master-refused", f"master worker: {str(e)[:60]}")
+                    return
+                # The master job may still be running: keep the lease (heartbeat below) and ask again.
+                st, retried = "no answer from it", retried + 1
+                pause = min(MASTER_RETRY_MAX, self.check_s * 2 ** min(retried, 10))
+                log(self.id, f"job {job['id']}: master worker call failed ({type(e).__name__} {str(e)[:120]}); will retry")
             if st in TERMINAL:
                 break
             now = time.time()
@@ -162,18 +184,18 @@ class BotAgent:
                 except OSError as e:          # service restarting: keep the job, try again next beat
                     log(self.id, f"job {job['id']}: heartbeat not delivered ({type(e).__name__}); will retry")
                     last_hb = now
-                    time.sleep(self.check_s)
+                    time.sleep(pause)
                     continue
                 except JobqError as e:
                     if e.code in ("rate_limited", "internal"):
                         last_hb = now
-                        time.sleep(self.check_s)
+                        time.sleep(pause)
                         continue
                     log(self.id, f"job {job['id']}: heartbeat refused ({e.code}); lease lost, cancelling the master job")
-                    self.master.call("agent_cancel_task", {"job_id": mid})
+                    self._cancel_master(job, mid)
                     return
                 last_hb = now
-            time.sleep(self.check_s)
+            time.sleep(pause)
         out = row.get("output") or ""
         rh = hashlib.sha256(out.encode("utf-8", "replace")).hexdigest()
         if st != "succeeded" and LIMIT_RE.search(out[-4000:]):
@@ -185,6 +207,35 @@ class BotAgent:
                                                result_hash=rh, artifact_ref=f"master:{mid}",
                                                summary=f"{self.id} {st} exit {row.get('exit_code')}", retryable=False))
         log(self.id, f"job {job['id']}: master {st} -> queue {res.get('state')}")
+
+    def _fail(self, job, lease, result, summary):
+        self.c.send("job.complete", dict(lease, completion_key=f"{self.id}-{job['id']}-{lease['epoch']}", status="failed",
+                                         result_hash=hashlib.sha256(result).hexdigest(), summary=summary, retryable=False))
+
+    @staticmethod
+    def _already_over(job, lease, row, maybe_ours):
+        """Why this attempt cannot use its master job, or "". A master job runs once, so on a later
+        attempt (review changes, requeue, pause, plan limit) it may already be over, and its old outcome
+        is not this attempt's. A success the queue never heard of (the adapter was down) still counts.
+        maybe_ours: the master job may have ended under this same lease (resumed, or a lost reply)."""
+        st = row.get("state")
+        if st not in TERMINAL or lease["epoch"] <= 1:
+            return ""
+        rh = hashlib.sha256((row.get("output") or "").encode("utf-8", "replace")).hexdigest()
+        if rh == job.get("result_hash") or (st != "succeeded" and not maybe_ours):
+            return f"not run again: its master job already ended ({st}); submit a new job"
+        return ""
+
+    def _cancel_master(self, job, mid):
+        for n in range(5):
+            try:
+                self.master.call("agent_cancel_task", {"job_id": mid})
+                return
+            except (OSError, ValueError, RuntimeError) as e:
+                log(self.id, f"job {job['id']}: master job not cancelled ({type(e).__name__} {str(e)[:120]})")
+                if isinstance(e, RuntimeError) and str(e).startswith(DEFINITE):
+                    return
+            time.sleep(min(MASTER_RETRY_MAX, self.check_s * 2 ** n))
 
     # -------------------------------------------------- review
     def on_review(self, w):

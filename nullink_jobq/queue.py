@@ -80,6 +80,7 @@ class Queue:
         self.principals = principals
         self.cfg = cfg or Config()
         self._secret = lease_secret
+        self._swept_at = 0.0        # time of the last committed sweep(), see next_deadline()
         roles.on_change = self._on_binding_change
         principals.on_revoke = self._on_principal_revoked
 
@@ -305,9 +306,11 @@ class Queue:
             if "title" in f or "prompt_hash" in f:
                 f["spec_hash"] = sha(canon({"p": job["project"], "m": job["module"], "t": f.get("title", job["title"]),
                                             "h": f.get("prompt_hash", job["prompt_hash"])}))
+                if job["state"] == "paused":
+                    f["paused_from"] = None   # a finished result does not answer the new spec: resume runs it again
             job = self._set(c, job, **f)
             job = self._reeval_x(c, job_id)   # a changed spec invalidates the approval -> back to awaiting_approval
-            self._log(actor, "job.update", job, detail={"fields": sorted(f), "state": job["state"]})
+            self._log(actor, "job.update", job, detail={"fields": sorted(set(f) - {"paused_from"}), "state": job["state"]})
             return {"revision": job["revision"], "state": job["state"]}
 
     def approve(self, actor, job_id, expected_revision):
@@ -509,6 +512,14 @@ class Queue:
         excluded = set(json.loads(job["excluded"]))
         cands = self.roles.candidates(job["project"], job["module"], job["assigned_worker"], now, excluded)
         if not cands:
+            # Nobody is left because they missed a wake, and nobody else is due back at a known time:
+            # 'ready' would never end, so block it (visible, escalated, and requeue() clears 'excluded').
+            if (excluded and self.roles.candidates(job["project"], job["module"], job["assigned_worker"], now)
+                    and not self.roles.candidates(job["project"], job["module"], job["assigned_worker"], float("inf"), excluded)):
+                job = self._set(c, job, state="blocked", block_reason="no_worker", blocked_since=now)
+                self._log(SYSTEM, "job.blocked", job, reason="every available worker is excluded after a missed wake", detail={"tried": sorted(excluded)})
+                self._escalate_x(c, job, "no_worker")
+                return None
             if job["block_reason"] != "no_available_worker":
                 self._set(c, job, block_reason="no_available_worker", blocked_since=now)
             return None
@@ -750,13 +761,27 @@ class Queue:
     # ------------------------------------------------------------------ pause / stop / cancel / quarantine / requeue
     def _halt_job_x(self, c, job, new_state, actor, action, reason, block_reason=""):
         self._end_lease(c, job["id"], "revoked", action)
-        paused_from = job["state"] if new_state in ("paused",) else job["paused_from"]
+        paused_from = job["paused_from"]
+        if new_state == "paused":
+            paused_from = job["state"]
+        elif new_state == "quarantined":     # a paused job goes back to paused, and still knows what it was before
+            paused_from = f"paused:{paused_from or ''}" if job["state"] == "paused" else job["state"]
         fields = dict(state=new_state, paused_from=paused_from, block_reason=block_reason)
         if new_state in TERMINAL:
             fields["finished_at"] = self.s.now()
         job = self._set(c, job, **fields)
         self._log(actor, action, job, reason=reason)
         return job
+
+    def _restore_x(self, c, job):
+        """Undo a pause or quarantine. Finished work goes back to its reviewer; the rest is re-evaluated."""
+        was = job["paused_from"] or ""
+        if was.startswith("paused:"):
+            return self._set(c, job, state="paused", block_reason="", paused_from=was[len("paused:"):] or None)
+        if was == "awaiting_review":
+            return self._set(c, job, state="awaiting_review", block_reason="", paused_from=None)
+        self._set(c, job, state="pending", block_reason="", paused_from=None)
+        return self._reeval_x(c, job["id"])
 
     def pause_job(self, actor, job_id, expected_revision, reason=""):
         with self.s.tx() as c:
@@ -775,8 +800,7 @@ class Queue:
             self._check_rev(job, expected_revision)
             if job["state"] != "paused":
                 raise InvalidTransition("job is not paused")
-            job = self._set(c, job, state="pending", block_reason="", paused_from=None)
-            job = self._reeval_x(c, job_id)
+            job = self._restore_x(c, job)
             self._log(actor, "job.resume", job, detail={"state": job["state"]})
             return {"revision": job["revision"], "state": job["state"]}
 
@@ -809,8 +833,7 @@ class Queue:
             self._check_rev(job, expected_revision)
             if job["state"] != "quarantined":
                 raise InvalidTransition("job is not quarantined")
-            job = self._set(c, job, state="pending", block_reason="")
-            job = self._reeval_x(c, job_id)
+            job = self._restore_x(c, job)
             self._log(actor, "job.release_quarantine", job, reason=reason)
             return {"revision": job["revision"], "state": job["state"]}
 
@@ -924,13 +947,20 @@ class Queue:
         for r in self.s.all("SELECT avail_until FROM principals WHERE availability<>'available' AND avail_until IS NOT NULL"):
             cands.append(r["avail_until"])
         for r in self.s.all("SELECT blocked_since FROM jobs WHERE state='ready' AND block_reason='no_available_worker' AND blocked_since IS NOT NULL"):
-            cands.append(r["blocked_since"] + self.cfg.no_worker_escalate_after)
+            due = r["blocked_since"] + self.cfg.no_worker_escalate_after
+            if due <= self._swept_at:       # already escalated: next is the following interval (see _escalate_x)
+                due = (self._swept_at // self.cfg.escalation_interval + 1) * self.cfg.escalation_interval
+            cands.append(due)
         return min(cands) if cands else None
 
     def sweep(self):
         now = self.s.now()
         res = {"ack_timeouts": 0, "lease_expiries": 0, "unblocked": 0, "escalations": 0}
         with self.s.tx() as c:
+            for p in c.execute("SELECT id FROM principals WHERE availability<>'available' AND avail_until<=?", (now,)).fetchall():
+                c.execute("UPDATE principals SET availability='available', avail_until=NULL WHERE id=?", (p["id"],))
+                self._log(SYSTEM, "principal.availability", target=p["id"], reason="limit window over",
+                          detail={"availability": "available", "until": None})
             rows = c.execute("SELECT j.id FROM jobs j JOIN leases l ON l.job_id=j.id AND l.status='active' "
                              "WHERE j.state='dispatched' AND l.ack_deadline<=?", (now,)).fetchall()
             for r in rows:
@@ -969,6 +999,7 @@ class Queue:
             for j in c.execute("SELECT * FROM jobs WHERE state='ready' AND block_reason='no_available_worker' AND blocked_since<=?",
                                (now - self.cfg.no_worker_escalate_after,)).fetchall():
                 res["escalations"] += self._escalate_x(c, j, "no_available_worker")
+        self._swept_at = now
         return res
 
     def _review_notice_x(self, c, job):

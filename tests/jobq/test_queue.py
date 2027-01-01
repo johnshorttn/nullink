@@ -287,6 +287,28 @@ class QueueTests(unittest.TestCase):
         w.queue.release_quarantine(w.a["john"], "A", w.rev("A"), "reviewed")
         self.assertEqual(w.state("A"), "ready")
 
+    def test_pause_and_quarantine_return_reviewed_work_to_its_reviewer(self):
+        w = self.w
+        w.job("A", requires_review=True); w.queue.dispatch(); w.finish("A")
+        w.queue.pause_job(w.a["morc"], "A", w.rev("A"), "hold")
+        self.assertEqual(w.queue.resume_job(w.a["morc"], "A", w.rev("A"))["state"], "awaiting_review")
+        w.queue.quarantine(w.a["sentinel"], "A", w.rev("A"), "check")
+        self.assertEqual(w.queue.release_quarantine(w.a["john"], "A", w.rev("A"), "ok")["state"], "awaiting_review")
+        w.queue.pause_job(w.a["morc"], "A", w.rev("A"), "hold")                     # quarantined while paused
+        w.queue.quarantine(w.a["sentinel"], "A", w.rev("A"), "check")
+        self.assertEqual(w.queue.release_quarantine(w.a["john"], "A", w.rev("A"), "ok")["state"], "paused")
+        self.assertEqual(w.queue.resume_job(w.a["morc"], "A", w.rev("A"))["state"], "awaiting_review")
+        self.assertEqual(w.queue.dispatch(), [])
+        w.queue.submit_review(w.a["cursor"], "A", w.rev("A"), "approve")
+        self.assertEqual(w.state("A"), "succeeded")
+
+    def test_spec_changed_while_paused_is_run_again_not_reviewed(self):
+        w = self.w
+        w.job("A", requires_review=True); w.queue.dispatch(); w.finish("A")
+        w.queue.pause_job(w.a["morc"], "A", w.rev("A"), "hold")
+        w.queue.update(w.a["jinx"], "A", w.rev("A"), prompt_hash=H("new"))
+        self.assertEqual(w.queue.resume_job(w.a["morc"], "A", w.rev("A"))["state"], "ready")
+
     # ---- worker side: leases, completion, retries ----
     def test_ack_requires_the_addressed_recipient(self):
         w = self.w
@@ -413,6 +435,37 @@ class QueueTests(unittest.TestCase):
         w.clock.advance(301)
         self.assertEqual(w.queue.sweep()["escalations"], 3)
 
+    def test_worker_that_missed_a_wake_does_not_strand_the_job(self):
+        w = self.w                                                          # default max_failovers=2, two bound workers
+        w.job("A")
+        for who in ("codex", "claude"):
+            self.assertEqual(w.queue.dispatch()[0]["recipient"], who)
+            w.clock.advance(121); w.queue.sweep()
+        self.assertEqual(w.queue.dispatch(), [])
+        self.assertEqual((w.state("A"), w.row("A")["block_reason"]), ("blocked", "no_worker"))
+        self.assertEqual({r["recipient"] for r in w.store.all("SELECT recipient FROM deliveries WHERE kind='escalation'")},
+                         {"jinx", "morc", "john"})
+        w.queue.requeue(w.a["jinx"], "A", w.rev("A"), "codex is back")
+        self.assertEqual(w.queue.dispatch()[0]["recipient"], "codex")
+
+    def test_missed_wake_waits_for_a_backup_that_is_due_back(self):
+        w = self.w
+        w.principals.set_availability(w.a["claude"], "claude", "limited", w.clock.now() + 1000)
+        w.job("A"); w.queue.dispatch()
+        w.clock.advance(121); w.queue.sweep()
+        self.assertEqual(w.queue.dispatch(), [])
+        self.assertEqual((w.state("A"), w.row("A")["block_reason"]), ("ready", "no_available_worker"))
+        w.clock.advance(1000); w.queue.sweep()
+        self.assertEqual(w.queue.dispatch()[0]["recipient"], "claude")
+
+    def test_missed_wake_with_backup_offline_for_good_blocks(self):
+        w = self.w
+        w.principals.set_availability(w.a["claude"], "claude", "offline", None)
+        w.job("A"); w.queue.dispatch()
+        w.clock.advance(121); w.queue.sweep()
+        self.assertEqual(w.queue.dispatch(), [])
+        self.assertEqual(w.state("A"), "blocked")
+
     # ---- limits and handoff ----
     def test_plan_limit_hands_off_to_backup_and_refunds_the_attempt(self):
         w = self.w
@@ -505,6 +558,34 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(w.queue.next_deadline(), w.clock.now() + 120)
         who, ack = w.take("A")
         self.assertEqual(w.queue.next_deadline(), w.clock.now() + 600)
+
+    def test_expired_availability_is_cleared_so_the_timer_does_not_spin(self):
+        w = self.w
+        until = w.clock.now() + 100
+        w.principals.set_availability(w.a["codex"], "codex", "limited", until)
+        w.principals.set_availability(w.a["claude"], "claude", "offline", None)
+        self.assertEqual(w.queue.next_deadline(), until)
+        w.clock.advance(5000); w.queue.sweep()
+        p = w.principals.get("codex")
+        self.assertEqual((p["availability"], p["avail_until"]), ("available", None))
+        self.assertEqual(w.principals.get("claude")["availability"], "offline")     # open-ended: not touched
+        self.assertIsNone(w.queue.next_deadline())
+        self.assertTrue(w.store.audit.verify()[0])
+
+    def test_no_worker_escalation_repeats_once_per_interval_without_spinning(self):
+        w = self.w
+        for who in ("codex", "claude"):
+            w.principals.set_availability(w.a[who], who, "offline", None)
+        w.job("A"); w.queue.dispatch(); w.queue.sweep()
+        self.assertEqual(w.queue.next_deadline(), w.clock.now() + 300)
+        w.clock.advance(301)
+        self.assertLess(w.queue.next_deadline(), w.clock.now())                     # due, not swept yet: fire now
+        self.assertEqual(w.queue.sweep()["escalations"], 3)
+        nd = w.queue.next_deadline()
+        self.assertGreater(nd, w.clock.now()); self.assertLessEqual(nd, w.clock.now() + 3600)
+        w.clock.t = nd
+        self.assertEqual(w.queue.sweep()["escalations"], 3)
+        self.assertEqual(w.queue.next_deadline(), nd + 3600)
 
 
 if __name__ == "__main__":

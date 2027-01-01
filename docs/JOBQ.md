@@ -40,6 +40,21 @@ A missing or unreadable mode file means `direct`. If the queue is unreachable wh
 ack 120 s, 3 attempts, 2 failovers, 3 handoffs. A usage/plan-limit report hands the job to the backup
 (Claude) automatically.
 
+## Recovery behaviour
+
+* **Missed wakes.** When every available worker has missed a wake and no other is due back at a known time,
+  the job becomes `blocked` / `no_worker` and is escalated. Requeue it once a worker is back.
+* **Master jobs run once.** If a later attempt (review changes, requeue, resume after a pause, plan limit) finds
+  its master job already over, the queue job fails with `not run again: ...` instead of repeating the old
+  result. Submit a new job to run the work again.
+* **Pause and quarantine.** Work that was awaiting review returns to its reviewer; a job quarantined while
+  paused returns to paused.
+* **Postgres restarts.** The service reconnects by itself (1 s to 30 s backoff). A request that was under way
+  fails and is not replayed.
+* **Timer.** `nullink-jobq health` reports `timer`: `alive`, `errors` (failed passes in a row), `last_ok`.
+* **Master worker.** The adapter keeps its lease and retries while the master worker is unreachable. The
+  master worker retries a database error 4 times, then exits 1 so systemd restarts it.
+
 ## Keys
 
 Each bot has its own Ed25519 key. Private keys: owner-only files (0400) under `/etc/nullink-jobq/keys/`
@@ -97,5 +112,6 @@ way as codex. Either you or jinx can send jobs to it."; 11:04 PM ET: "You two ar
   a working Cursor CLI sign-in/API key (the installed login reports OK in `status` but `-p` says
   "Authentication required").
 * **Status.** `nullink-jobq status <job>` (leads only) returns queue state plus master state and, once
-  finished, the last 6000 chars of output.
+  finished, the last 6000 chars of output. The caller must lead the job's own project, and that project must
+  be in `intake_projects` (otherwise `not_lead`, audited `job.status_denied`).
 * From the box: `/workspace/server/morc-codex-job.sh submit codex|cursor <prompt-file>` and `... status <job>`.

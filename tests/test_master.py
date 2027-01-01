@@ -1,5 +1,8 @@
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -108,6 +111,58 @@ print(json.dumps({'type':'item.completed','item':{'text':'done'}}), flush=True)
         self.worker.update(job['id'], state='running')
         self.worker.close()
         self.worker = Worker(self.config)
+        self.assertEqual(self.worker.get(job['id'])['state'], 'interrupted')
+    def fail_writes(self, match, times):
+        """Make the next `times` statements containing `match` fail like a full disk."""
+        real, left = self.worker.db, [times]
+        class Db:
+            def execute(self, sql, args=()):
+                if match in sql and left[0]:
+                    left[0] -= 1
+                    raise sqlite3.OperationalError('database or disk is full')
+                return real.execute(sql, args)
+            def __getattr__(self, name): return getattr(real, name)
+        self.worker.db = Db()
+    def run_loop_until(self, done):
+        thread = threading.Thread(target=self.worker.loop)
+        with patch.object(Worker, 'RETRY_DELAYS', (.01, .01)):
+            thread.start()
+            deadline = time.monotonic() + 5
+            while not done() and time.monotonic() < deadline: time.sleep(.01)
+            self.worker.stop.set()
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+    def test_loop_survives_error_while_starting_a_job(self):
+        job = self.submit()
+        self.fail_writes('INSERT INTO audit', 1)     # after the UPDATE to running, before its commit
+        with self.assertRaises(sqlite3.OperationalError): self.worker.run_one()
+        self.assertEqual(self.worker.get(job['id'])['state'], 'queued')
+        self.fail_writes('INSERT INTO audit', 1)
+        self.run_loop_until(lambda: self.worker.get(job['id'])['state'] == 'succeeded')
+        self.assertEqual(self.worker.get(job['id'])['state'], 'succeeded')
+    def test_final_state_is_retried_before_the_next_job(self):
+        first, second = self.submit(key='a'), self.submit(key='b')
+        self.fail_writes('exit_code=?', 2)
+        self.run_loop_until(lambda: self.worker.get(second['id'])['state'] == 'succeeded')
+        self.assertEqual([self.worker.get(j['id'])['state'] for j in (first, second)], ['succeeded'] * 2)
+        acts = [(r['action'], r['job']) for r in self.worker.call('master_audit', {})][::-1]
+        self.assertEqual(acts[2:], [(a, j['id']) for j in (first, second) for a in ('start', 'succeeded')])
+        self.assertFalse(self.worker.failed)
+    def test_persistent_error_exits_nonzero_and_restart_recovers(self):
+        job = self.submit()
+        self.worker.close()
+        config = self.root / 'config.json'
+        config.write_text(json.dumps({**self.config, 'socket': str(self.root / 'main.sock')}))
+        code = '''import sqlite3, master_worker as m
+m.Worker.RETRY_DELAYS = (.01, .01)
+def fail(self): raise sqlite3.OperationalError('disk I/O error')
+m.Worker.record_final = fail
+m.main()'''
+        r = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).resolve().parent.parent, timeout=20,
+                           env={**os.environ, 'MASTER_CONFIG': str(config)}, capture_output=True, text=True)
+        self.worker = Worker(self.config)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('giving up', r.stderr)
         self.assertEqual(self.worker.get(job['id'])['state'], 'interrupted')
     def test_single_worker_lock(self):
         with self.assertRaises(BlockingIOError): Worker(self.config)

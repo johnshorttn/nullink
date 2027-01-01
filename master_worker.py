@@ -13,9 +13,11 @@ import signal
 import socketserver
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 
 MAX_REQUEST = 262144
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'}
@@ -38,6 +40,10 @@ def _title(job_id, prompt):
 
 
 class Worker:
+    # A runner error is retried with these delays (seconds). After the last one the process exits
+    # non-zero, so systemd restarts it and __init__ marks the unfinished job interrupted.
+    RETRY_DELAYS = (1, 2, 4, 8)
+
     def __init__(self, config):
         self.config = config
         self.state = Path(config['state_dir'])
@@ -52,6 +58,9 @@ class Worker:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         self.stop = threading.Event()
+        self.failed = False         # the runner gave up
+        self.on_failed = None       # called once, from the runner thread, when it gives up
+        self.unrecorded = None      # (job, state, output, exit_code) whose final write has not committed yet
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY, project TEXT, prompt TEXT, parent TEXT,
@@ -288,20 +297,46 @@ class Worker:
             argv += ['--json', '-']
         return argv
 
-    def update(self, job, **fields):
+    @contextmanager
+    def tx(self):
+        """Commit, or roll back before the lock is released so no other thread commits half a change."""
         with self.lock:
-            fields['updated'] = time.time()
-            self.db.execute('UPDATE jobs SET ' + ','.join(k+'=?' for k in fields) + ' WHERE id=?', (*fields.values(), job))
-            self.db.commit()
+            try:
+                yield
+                self.db.commit()
+            except BaseException:
+                try: self.db.rollback()
+                except sqlite3.Error: pass
+                raise
+
+    def write(self, job, **fields):
+        """One UPDATE inside the caller's tx()."""
+        fields['updated'] = time.time()
+        self.db.execute('UPDATE jobs SET ' + ','.join(k+'=?' for k in fields) + ' WHERE id=?', (*fields.values(), job))
+
+    def update(self, job, **fields):
+        with self.tx():
+            self.write(job, **fields)
+
+    def record_final(self):
+        """Write the finished job's final state. Kept in self.unrecorded until it commits, so a retry
+        after a database error records the real outcome before another job starts."""
+        job, state, output, exit_code = self.unrecorded
+        with self.tx():
+            if self.get(job['id'])['state'] == 'cancelling': state = 'cancelled'
+            self.write(job['id'], state=state, output=output, exit_code=exit_code)
+            self.audit(state, job['id'])
+        self.unrecorded = None
+        self.notify_shadow(job, 'finished', state)
 
     def run_one(self):
-        with self.lock:
+        if self.unrecorded: self.record_final()
+        with self.tx():
             row = self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
             if row is None: return False
             job = dict(row)
-            self.update(job['id'], state='running')
+            self.write(job['id'], state='running')
             self.audit('start', job['id'])
-            self.db.commit()
         self.notify_shadow(job, 'started')
         proc = None
         output = ''
@@ -378,17 +413,28 @@ class Worker:
                 for stream in (proc.stdin, proc.stdout):
                     if stream and not stream.closed: stream.close()
             sel.close()
-        with self.lock:
-            if self.get(job['id'])['state'] == 'cancelling': state = 'cancelled'
-            self.update(job['id'], state=state, output=output, exit_code=proc.returncode if proc else None)
-            self.audit(state, job['id'])
-            self.db.commit()
-        self.notify_shadow(job, 'finished', state)
+        self.unrecorded = (job, state, output, proc.returncode if proc else None)
+        self.record_final()
         return True
 
     def loop(self):
+        errors = 0
         while not self.stop.is_set():
-            if not self.run_one(): self.stop.wait(0.2)
+            try:
+                busy = self.run_one()
+            except Exception as exc:
+                errors += 1
+                give_up = errors > len(self.RETRY_DELAYS)
+                print(f'runner error {errors} ({type(exc).__name__}: {exc}); ' + ('giving up' if give_up else 'will retry'),
+                      file=sys.stderr, flush=True)
+                if give_up:
+                    self.failed = True
+                    if self.on_failed: self.on_failed()
+                    return
+                self.stop.wait(self.RETRY_DELAYS[errors - 1])
+                continue
+            errors = 0
+            if not busy: self.stop.wait(0.2)
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -421,11 +467,13 @@ def main():
     with socketserver.ThreadingUnixStreamServer(path, Handler) as server:
         server.worker = worker
         os.chmod(path, 0o660)
-        runner = threading.Thread(target=worker.loop)
-        runner.start()
-        def stop(signum, frame):
+        def shutdown():
             worker.stop.set()
             threading.Thread(target=server.shutdown, daemon=True).start()
+        worker.on_failed = shutdown
+        runner = threading.Thread(target=worker.loop)
+        runner.start()
+        def stop(signum, frame): shutdown()
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         try: server.serve_forever()
@@ -434,6 +482,8 @@ def main():
             runner.join()
             worker.close()
             Path(path).unlink(missing_ok=True)
+    if worker.failed:
+        sys.exit(1)     # Restart=on-failure brings the service back
 
 
 if __name__ == '__main__':
