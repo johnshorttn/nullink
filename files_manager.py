@@ -19,7 +19,7 @@ import urllib.parse
 from pathlib import Path
 
 S = None  # server module
-_lock = threading.RLock()
+_lock = threading.RLock()  # shared registry lock; server.update_files() takes it too
 FM_VERSION = 1
 MAX_SEG = 120
 MAX_DEPTH = 16
@@ -128,7 +128,7 @@ def migrate() -> dict:
         ff = S.FILES_FILE
         if not ff.exists():
             return {"changed": 0, "backup": None}
-        files = S.load_files()
+        files = S.load_files(strict=True)
         changed = 0
         for e in files:
             if not isinstance(e, dict):
@@ -179,7 +179,7 @@ def backfill_dates() -> dict:
         ff = S.FILES_FILE
         if not ff.exists():
             return {"changed": 0, "backup": None}
-        files = S.load_files()
+        files = S.load_files(strict=True)
         changed = file_dates.backfill(files, safe_entry_path)
         backup = None
         if changed and not sorted(ff.parent.glob("files.json.bak-dates-*")):
@@ -380,13 +380,12 @@ def _rename(h, b) -> bool:
             h._json(200, {"ok": True, "folder": new})
             return True
         fid = str(b.get("id") or "")
-        files = S.load_files()
-        e = next((x for x in files if isinstance(x, dict) and x.get("id") == fid), None)
-        if not e:
-            raise _Err(404, "not_found")
-        e["name"] = name  # display name only; disk path untouched
-        e["updated_at"] = S.iso_now()
-        S.save_files(files)
+        with S.update_files() as files:
+            e = next((x for x in files if isinstance(x, dict) and x.get("id") == fid), None)
+            if not e:
+                raise _Err(404, "not_found")
+            e["name"] = name  # display name only; disk path untouched
+            e["updated_at"] = S.iso_now()
         h._json(200, {"ok": True, "file": _view(e)})
         return True
 
@@ -394,8 +393,10 @@ def _rename(h, b) -> bool:
 def _relocate(folders: set, old: str, new: str) -> None:
     def mv(f):
         return new + f[len(old):] if _under(f, old) else f
-    S.save_files([({**e, "folder": mv(e.get("folder") or "")} if isinstance(e, dict) else e)
-                  for e in S.load_files()])
+    with S.update_files() as files:
+        for e in files:
+            if isinstance(e, dict):
+                e["folder"] = mv(e.get("folder") or "")
     save_folders(_with_parents({mv(f) for f in folders}))
 
 
@@ -415,12 +416,11 @@ def _move(h, b) -> bool:
                 raise _Err(400, "move_into_self")
         moved = 0
         if ids:
-            files = S.load_files()
-            for e in files:
-                if isinstance(e, dict) and e.get("id") in ids and not e.get("trashed_at"):
-                    e["folder"] = dest
-                    moved += 1
-            S.save_files(files)
+            with S.update_files() as files:
+                for e in files:
+                    if isinstance(e, dict) and e.get("id") in ids and not e.get("trashed_at"):
+                        e["folder"] = dest
+                        moved += 1
         for f in flds:
             leaf = f.rsplit("/", 1)[-1]
             new = f"{dest}/{leaf}" if dest else leaf
@@ -437,15 +437,14 @@ def _trash(h, b) -> bool:
     ids, flds = set(_ids(b)), _folder_list(b)
     now = S.iso_now()
     with _lock:
-        files = S.load_files()
-        n = 0
-        for e in files:
-            if not isinstance(e, dict) or e.get("trashed_at"):
-                continue
-            if e.get("id") in ids or any(_under(e.get("folder") or "", f) for f in flds):
-                e["trashed_at"] = now
-                n += 1
-        S.save_files(files)
+        with S.update_files() as files:
+            n = 0
+            for e in files:
+                if not isinstance(e, dict) or e.get("trashed_at"):
+                    continue
+                if e.get("id") in ids or any(_under(e.get("folder") or "", f) for f in flds):
+                    e["trashed_at"] = now
+                    n += 1
         if flds:
             save_folders({f for f in load_folders() if not any(_under(f, r) for r in flds)})
     h._json(200, {"ok": True, "trashed": n})
@@ -455,15 +454,14 @@ def _trash(h, b) -> bool:
 def _restore(h, b) -> bool:
     ids = set(_ids(b))
     with _lock:
-        files = S.load_files()
-        back = set()
-        n = 0
-        for e in files:
-            if isinstance(e, dict) and e.get("trashed_at") and e.get("id") in ids:
-                e["trashed_at"] = None
-                back.add(e.get("folder") or "")
-                n += 1
-        S.save_files(files)
+        with S.update_files() as files:
+            back = set()
+            n = 0
+            for e in files:
+                if isinstance(e, dict) and e.get("trashed_at") and e.get("id") in ids:
+                    e["trashed_at"] = None
+                    back.add(e.get("folder") or "")
+                    n += 1
         save_folders(set(load_folders()) | _with_parents(back))
     h._json(200, {"ok": True, "restored": n})
     return True
@@ -475,14 +473,14 @@ DELETABLE_PREFIXES = ("uploads/", "data/files/", "scratch/", "playground/")
 def _empty_trash(h, only: set[str] | None = None) -> bool:
     """Delete the trashed entries in `only`, or the whole Trash when it is None."""
     with _lock:
-        files = S.load_files()
-        keep, gone = [], []
-        for e in files:
-            if isinstance(e, dict) and e.get("trashed_at") and (only is None or e.get("id") in only):
-                gone.append(e)
-            else:
-                keep.append(e)
-        S.save_files(keep)
+        with S.update_files() as files:
+            keep, gone = [], []
+            for e in files:
+                if isinstance(e, dict) and e.get("trashed_at") and (only is None or e.get("id") in only):
+                    gone.append(e)
+                else:
+                    keep.append(e)
+            files[:] = keep
     still_used = {str(e.get("path")) for e in keep if isinstance(e, dict)}
     removed = 0
     for e in gone:
