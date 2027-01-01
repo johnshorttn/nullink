@@ -798,10 +798,69 @@
   const inboxRefresh = document.getElementById("inbox-refresh");
 
   function showAuth() {
+    const wasSignedIn = !chatView.classList.contains("hidden");
     authView.classList.remove("hidden");
     chatView.classList.add("hidden");
     stopRealtime();
     if (rtSocket) { try { rtSocket.disconnect(); } catch (_) {} rtSocket = null; }
+    clearPrivateData();
+    if (wasSignedIn) updateAuthMethod();
+  }
+
+  // The session is over: hiding the workspace is not enough, its contents must leave the page.
+  function clearPrivateData() {
+    resetChat();
+    composeInput.value = "";
+    searchInput.value = "";
+    searchQuery = "";
+    clearSessionMemory();
+    inboxItems = [];
+    if (inboxList) inboxList.innerHTML = "";
+
+    editorGen++; // drop late responses for the document that was open
+    editorOpen = false;
+    activeFileId = null;
+    editorVersion = null;
+    savedContent = "";
+    editor.value = "";
+    editorFilename.textContent = "";
+    editorMeta.textContent = "";
+    editorDirty.classList.add("hidden");
+    gutter.textContent = "";
+    editorWrap.classList.add("hidden");
+    editorEmpty.classList.remove("hidden");
+    [btnSave, btnPreview, btnAsk, btnDownload].forEach((b) => { b.disabled = true; });
+    setScratch(null);
+    scratchStatus.textContent = "";
+    hideDiffPanel();
+    askMessage.value = "";
+    askBox.classList.add("hidden");
+    panelFiles.classList.remove("fm-editing");
+    files = [];
+    fileList.innerHTML = "";
+
+    clearVault();
+    selText = "";
+    hideSelToolbar();
+
+    totpSecret.textContent = "";
+    recoveryCodes.textContent = "";
+    totpConfirmCode.value = "";
+    totpDisableCode.value = "";
+    securityEnroll.classList.add("hidden");
+    securityRecovery.classList.add("hidden");
+    securityModal.classList.add("hidden");
+
+    // Embedded apps (desktop, mail) keep running while hidden; unload them.
+    [appsFrame, mailFrame].forEach((f) => {
+      if (!f || !f.getAttribute("src")) return;
+      f.src = "about:blank";
+      f.removeAttribute("src");
+    });
+    if (appsFrameWrap) appsFrameWrap.classList.add("hidden");
+    if (appsEmpty) appsEmpty.classList.remove("hidden");
+    // editor.js and github-drive.js hold their own copies of open documents.
+    document.dispatchEvent(new CustomEvent("nl:signed-out"));
   }
 
   function showApp() {
@@ -830,6 +889,8 @@
       if (layout.secondary === "apps") {
         loadApps().then(() => { if (activeAppId) openApp(activeAppId); });
       }
+    } else if (mode === "vault" || mode === "mail" || mode === "apps") {
+      goMode(mode); // reload the pane: showAuth() emptied it
     } else {
       setMode(mode, { keepNav: true });
     }
@@ -1252,7 +1313,7 @@ btnSplit.addEventListener("click", () => {
             askMessage.focus();
           } else {
             setMode("chat");
-            activeSession = "morc";
+            if (activeSession !== "morc") openRoom("morc");
             composeInput.focus();
           }
         });
@@ -1315,10 +1376,13 @@ btnSplit.addEventListener("click", () => {
       return;
     }
     setMode("chat");
-    activeSession = (it && it.session_id) || "morc";
-    if (chatTitle) chatTitle.textContent = "Chief of Staff (Morc)";
-    resetChat();
-    fetchMessages(true);
+    openRoom((it && it.session_id) || "morc");
+  }
+
+  // Every room change goes through selectBot so messages, cursor, socket and brief switch together.
+  function openRoom(id) {
+    selectBot(rosterBotsById[id] || { id, title: id === "morc" ? "Chief of Staff (Morc)" : id });
+    startPresencePoll(); // selectBot's realtime restart stops it
   }
 
   async function mutateInbox(id, action) {
@@ -1402,6 +1466,10 @@ btnSplit.addEventListener("click", () => {
     pinInput.dataset.method = useTotp ? "totp" : "pin";
     pinInput.value = "";
     pinInput.maxLength = useTotp ? 12 : 6;
+    // Recovery codes contain letters, so the numeric keypad/pattern only fits PIN mode.
+    pinInput.setAttribute("inputmode", useTotp ? "text" : "numeric");
+    if (useTotp) pinInput.removeAttribute("pattern");
+    else pinInput.setAttribute("pattern", "[0-9]*");
     pinInput.placeholder = useTotp ? "Authenticator code" : "6-digit PIN";
     authHelp.textContent = useTotp
       ? "Enter the code from Google, LastPass, or another authenticator app. A recovery code also works."
@@ -1419,7 +1487,7 @@ btnSplit.addEventListener("click", () => {
 
   pinInput.addEventListener("input", () => {
     if (pinInput.dataset.method === "totp") {
-      pinInput.value = pinInput.value.replace(/[^0-9a-fA-F-]/g, "").slice(0, 12).toUpperCase();
+      pinInput.value = pinInput.value.replace(/[^0-9A-Za-z-]/g, "").slice(0, 12).toUpperCase();
     } else {
       pinInput.value = pinInput.value.replace(/\D/g, "").slice(0, 6);
     }
@@ -1456,16 +1524,37 @@ btnSplit.addEventListener("click", () => {
     }
   });
 
-  logoutBtn.addEventListener("click", async () => {
-    await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+  function hasUnsavedWork() {
+    const vaultDraft = vaultDirty && !!(vaultTitleInput.value.trim() || vaultBodyInput.value.trim());
+    const gh = window.NLGitHub;
+    return (editorOpen && editor.value !== savedContent) || vaultDraft || !!(gh && gh.dirty && gh.dirty());
+  }
+
+  async function signOut(url, btn) {
+    if (hasUnsavedWork() && !window.confirm("You have unsaved changes. Sign out and discard them?")) return;
+    btn.disabled = true;
+    try {
+      const r = await fetch(url, { method: "POST", credentials: "include" });
+      if (!r.ok && r.status !== 401) { // 401: already signed out
+        const d = await r.json().catch(() => ({}));
+        throw new Error(d.message || d.error || `HTTP ${r.status}`);
+      }
+    } catch (e) {
+      showToast(`Sign out failed (${(e && e.message) || "network error"}). You are still signed in. Please try again.`, 8000);
+      return;
+    } finally {
+      btn.disabled = false;
+    }
     showAuth();
-  });
+    location.replace("/"); // a fresh page keeps nothing from the old session
+  }
+
+  logoutBtn.addEventListener("click", () => signOut("/api/auth/logout", logoutBtn));
 
   if (logoutAllBtn) {
-    logoutAllBtn.addEventListener("click", async () => {
+    logoutAllBtn.addEventListener("click", () => {
       if (!window.confirm("Sign out of Nullink on every device and browser?")) return;
-      await fetch("/api/auth/logout-all", { method: "POST", credentials: "include" });
-      showAuth();
+      return signOut("/api/auth/logout-all", logoutAllBtn);
     });
   }
 
@@ -1695,11 +1784,16 @@ btnSplit.addEventListener("click", () => {
         const cur = flat.find((s) => s.id === activeSession) || flat[0];
         if (cur) {
           chatTitle.textContent = cur.title || cur.id;
-          if (cur.id !== activeSession) activeSession = cur.id;
+          if (cur.id !== activeSession) {
+            activeSession = cur.id;
+            resetChat(); // messages already requested belong to the previous room
+            fetchMessages(true);
+            startRealtime();
+            startPresencePoll();
+          }
           updateSiteLink(activeSession);
           syncReplitStatus();
         }
-        loadSessionMemory(activeSession);
       } else {
         // backward compat: flat sessions only
         renderRoster([{
@@ -1709,6 +1803,7 @@ btnSplit.addEventListener("click", () => {
           bots: (d.sessions || []).map((s) => ({ id: s.id, title: s.title })),
         }]);
       }
+      loadSessionMemory(activeSession);
     } catch { /* ignore */ }
   }
 
@@ -1864,10 +1959,12 @@ btnSplit.addEventListener("click", () => {
       window.open(`/api/files/${encodeURIComponent(f.id)}/download`, "_blank");
       return;
     }
+    const gen = editorGen;
     try {
       const r = await fetch(`/api/files/${encodeURIComponent(f.id)}/content`, { credentials: "include" });
       if (r.status === 401) return showAuth();
       const d = await r.json();
+      if (gen !== editorGen) return; // another document was opened, or the session ended
       if (!r.ok) {
         alert(d.message || d.error || "Cannot open file");
         return;
@@ -1959,6 +2056,7 @@ btnSplit.addEventListener("click", () => {
 
   async function saveFile() {
     if (!editorOpen) return;
+    const gen = editorGen;
     const body = {
       content: editor.value,
       name: editorFilename.textContent,
@@ -1980,13 +2078,14 @@ btnSplit.addEventListener("click", () => {
     let r = await post();
     if (r.status === 401) return showAuth();
     if (r.status === 409) {
-      const overwrite = confirm("This file changed on the server since you opened it.\n\n" +
-        "OK: overwrite it with your version.\nCancel: choose whether to reload the server version.");
+      const other = gen !== editorGen; // the editor has moved on to another document
+      const overwrite = confirm(`${other ? `"${body.name}"` : "This file"} changed on the server since you opened it.\n\n` +
+        "OK: overwrite it with your version.\nCancel: " + (other ? "leave the server version as it is." : "choose whether to reload the server version."));
       if (overwrite) {
         body.force = true;
         r = await post();
       } else {
-        if (confirm("Reload the server version? Your unsaved edits will be discarded.\n\nCancel keeps editing (nothing is saved).")) {
+        if (!other && confirm("Reload the server version? Your unsaved edits will be discarded.\n\nCancel keeps editing (nothing is saved).")) {
           const keepId = activeFileId;
           await openFile({ id: keepId, name: editorFilename.textContent });
           setScratchStatus("Reloaded the server version.");
@@ -1999,9 +2098,14 @@ btnSplit.addEventListener("click", () => {
       alert(d.message || d.error || "Save failed");
       return;
     }
+    if (gen !== editorGen) { // the editor shows another document now; leave its state alone
+      showToast(`Saved ${d.file.name}.`);
+      await loadFiles();
+      return;
+    }
     activeFileId = d.file.id;
     editorVersion = d.sha256 || null;
-    savedContent = editor.value;
+    savedContent = body.content; // not editor.value: text typed during the request was not sent
     editorFilename.textContent = d.file.name;
     btnDownload.disabled = false;
     updateDirty();
@@ -2308,24 +2412,48 @@ btnSplit.addEventListener("click", () => {
     if (smUpdated) smUpdated.textContent = m.updated_at ? `Updated ${formatSmTs(m.updated_at)}` : "Not set";
   }
 
+  // Room whose brief the form holds. null = not loaded; saving then could overwrite the real brief.
+  let smRoom = null;
+  let smShown = null; // room the visible text belongs to, even while it is being reloaded
+  let smSeq = 0; // the latest load wins
+
+  function setSmRoom(id) {
+    smRoom = id;
+    if (smSaveBtn) smSaveBtn.disabled = !id;
+  }
+  setSmRoom(null);
+
+  function clearSessionMemory() {
+    smSeq++;
+    setSmRoom(null);
+    smShown = null;
+    paintSessionMemory({});
+  }
+
   async function loadSessionMemory(botId) {
     const id = botId || activeSession || "morc";
+    if (smShown !== id) clearSessionMemory(); // never show one room's brief under another
+    setSmRoom(null);
+    const seq = ++smSeq;
+    if (smUpdated) smUpdated.textContent = "Loading…";
     try {
       const r = await fetch(`/api/session-memory/${encodeURIComponent(id)}`, { credentials: "include" });
       if (r.status === 401) return showAuth();
-      if (!r.ok) {
-        paintSessionMemory({});
-        return;
-      }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d = await r.json();
+      if (seq !== smSeq || id !== activeSession) return;
       paintSessionMemory(d.memory || {});
+      smShown = id;
+      setSmRoom(id);
     } catch {
-      paintSessionMemory({});
+      if (seq === smSeq && smUpdated) smUpdated.textContent = "Could not load brief. Select the room again to retry.";
     }
   }
 
   async function saveSessionMemory() {
-    const id = activeSession || "morc";
+    const id = smRoom;
+    if (!id) return;
+    const seq = smSeq;
     const body = {
       goal: smGoal ? smGoal.value : "",
       last_decision: smLastDecision ? smLastDecision.value : "",
@@ -2345,6 +2473,7 @@ btnSplit.addEventListener("click", () => {
         alert(d.message || d.error || "Save brief failed");
         return;
       }
+      if (seq !== smSeq) return; // another room's brief is in the form now
       paintSessionMemory(d.memory || body);
     } catch {
       alert("Network error saving brief");
@@ -2794,11 +2923,20 @@ btnSplit.addEventListener("click", () => {
     messagesEl.scrollTop = messagesEl.scrollHeight;
   });
 
+  // A failed send goes back in the box, ahead of anything typed meanwhile.
+  function restoreDraft(text) {
+    const now = composeInput.value;
+    if (now.trim() !== text) composeInput.value = now.trim() ? `${text}\n\n${now}` : text;
+    autoResize();
+  }
+
   compose.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (sending) return;
     const text = composeInput.value.trim();
     if (!text) return;
+    const session = activeSession;
+    const epoch = chatEpoch;
     sending = true;
     composeInput.value = "";
     autoResize();
@@ -2807,16 +2945,21 @@ btnSplit.addEventListener("click", () => {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, session_id: activeSession }),
+        body: JSON.stringify({ text, session_id: session }),
       });
       if (r.status === 401) return showAuth();
-      const d = await r.json();
-      if (r.ok && d.message) {
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        restoreDraft(text);
+        showToast(`Message not sent: ${d.message || d.error || `HTTP ${r.status}`}`, 6000);
+      } else if (d.message && epoch === chatEpoch) { // else: another room is open now
         appendBubble(d.message);
         messagesEl.scrollTop = messagesEl.scrollHeight;
       }
     } catch {
       statusDot.style.color = "var(--danger)";
+      restoreDraft(text);
+      showToast("Message not sent: network error.", 6000);
     } finally {
       sending = false;
       composeInput.focus();
@@ -2867,6 +3010,59 @@ btnSplit.addEventListener("click", () => {
   let activeVaultId = null;
   let vaultDirty = false;
   let vaultLocked = false; // 2026-10-19: encrypted bodies; unlock = authenticator step-up (10 min)
+  const VAULT_WINDOW_SEC = 600;
+  let vaultSeq = 0; // bumped when the Vault pane shows something else; late responses compare it
+  let vaultLockAt = 0; // when the decrypted body on screen must go (ms), 0 = none shown
+  let vaultLockTimer = null;
+
+  function armVaultLock(sec) {
+    vaultLockAt = sec > 0 ? Date.now() + sec * 1000 : 0;
+    vaultLockTick();
+  }
+
+  // Also runs when the tab becomes visible: timers pause while a device sleeps.
+  function vaultLockTick() {
+    if (vaultLockTimer) clearTimeout(vaultLockTimer);
+    vaultLockTimer = null;
+    if (!vaultLockAt) return;
+    const left = vaultLockAt - Date.now();
+    if (left <= 0) return lockVaultView();
+    const warnIn = left - 60000;
+    if (warnIn <= 0 && vaultDirty) showToast("Vault locks in under a minute. Save your changes now.", 8000);
+    vaultLockTimer = setTimeout(vaultLockTick, warnIn > 0 ? warnIn : left);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") vaultLockTick();
+  });
+
+  function lockVaultView() {
+    vaultSeq++;
+    vaultLockAt = 0;
+    const wasDirty = vaultDirty;
+    showVaultEditor(Object.assign({}, vaultItems.find((i) => i.id === activeVaultId), {
+      id: activeVaultId, title: vaultTitleInput.value, tags: currentEntryTags(), body: "•".repeat(12), locked: true }));
+    if (wasDirty) markVaultDirty(); // title and labels can still be saved while locked
+    showToast(wasDirty ? "Vault locked. Unsaved text changes were discarded." : "Vault locked.", wasDirty ? 8000 : undefined);
+  }
+
+  function clearVault() {
+    vaultSeq++;
+    armVaultLock(0);
+    activeVaultId = null;
+    vaultLocked = false;
+    vaultDirty = false;
+    vaultTitleInput.value = "";
+    vaultBodyInput.value = "";
+    vaultBodyInput.onclick = null;
+    if (vaultTagEntry) vaultTagEntry.value = "";
+    setEntryTags([]);
+    if (vaultSearch) vaultSearch.value = "";
+    vaultLabelFilter = [];
+    renderVaultLabels([]);
+    renderVaultList([]);
+    showVaultEditor(null);
+  }
+
   async function vaultUnlock() {
     const code = (window.prompt("Authenticator code (unlocks Vault contents for 10 minutes)") || "").replace(/\s+/g, "");
     if (!code) return false;
@@ -3376,16 +3572,19 @@ btnSplit.addEventListener("click", () => {
 
   async function openVaultItem(vid) {
     if (!vid) return;
+    const seq = ++vaultSeq;
     try {
       const r = await fetch(`/api/vault/${encodeURIComponent(vid)}`, { credentials: "include" });
       if (r.status === 401) return showAuth();
       const d = await r.json();
+      if (seq !== vaultSeq) return;
       if (!r.ok) {
         showToast(d.error || "Not found");
         return;
       }
       activeVaultId = (d.item && d.item.id) || vid;
       showVaultEditor(d.item);
+      armVaultLock(vaultLocked ? 0 : Math.max(1, d.unlocked_for_sec == null ? VAULT_WINDOW_SEC : Number(d.unlocked_for_sec) || 0));
       renderVaultList(vaultItems);
     } catch (_) {
       showToast("Network error");
@@ -3393,6 +3592,8 @@ btnSplit.addEventListener("click", () => {
   }
 
   function newVaultSnippet() {
+    vaultSeq++;
+    armVaultLock(0);
     activeVaultId = null;
     showVaultEditor({ title: "", body: "", tags: [] });
     if (vaultTitleInput) vaultTitleInput.focus();
@@ -3412,6 +3613,7 @@ btnSplit.addEventListener("click", () => {
       showToast("Title or body required");
       return;
     }
+    const seq = vaultSeq;
     try {
       const isUpdate = !!activeVaultId;
       const r = await fetch(isUpdate ? `/api/vault/${encodeURIComponent(activeVaultId)}` : "/api/vault", {
@@ -3427,10 +3629,13 @@ btnSplit.addEventListener("click", () => {
         return;
       }
       const item = d.item || d;
-      activeVaultId = item.id;
       showToast("Vault snippet saved");
+      if (seq === vaultSeq) activeVaultId = item.id;
       await loadVaultList();
+      if (seq !== vaultSeq) return; // locked, or another entry was opened meanwhile
       showVaultEditor(item);
+      if (vaultLocked) armVaultLock(0);
+      else if (!vaultLockAt) armVaultLock(VAULT_WINDOW_SEC); // a new snippet is now a Vault entry too
     } catch (_) {
       showToast("Network error");
     }
@@ -3450,7 +3655,10 @@ btnSplit.addEventListener("click", () => {
         showToast(d.error || "Delete failed");
         return;
       }
+      vaultSeq++;
+      armVaultLock(0);
       activeVaultId = null;
+      vaultBodyInput.value = "";
       showVaultEditor(null);
       showToast("Deleted");
       loadVaultList();

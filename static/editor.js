@@ -88,6 +88,7 @@ function init() {
       ],
     }),
   });
+  const blank = view.state;
   const getDoc = () => view.state.doc.toString();
   function setDoc(v) {
     v = v == null ? "" : String(v);
@@ -245,6 +246,16 @@ function init() {
     pick(detect(nameEl && nameEl.textContent));
     view.scrollDOM.scrollTop = 0;
   }, 0));
+  // Session ended: also drop the undo history, rich-text copy and preview, not just the document.
+  document.addEventListener("nl:signed-out", () => {
+    clearTimeout(prevTimer);
+    proto.set.call(ta, "");
+    view.setState(blank);
+    wys.textContent = "";
+    prev.removeAttribute("srcdoc");
+    setWrap(state.wrap);
+    pick("text");
+  });
   setWrap(false);
   pick(detect(nameEl && nameEl.textContent));
 

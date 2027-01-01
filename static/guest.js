@@ -211,7 +211,10 @@
       return;
     }
     if (me.auth_type !== "session" || !accessBtn) return;
-    accessBtn.classList.remove("hidden"); const ab = $("guest-audit-btn"); if (ab) ab.classList.remove("hidden");
+    accessBtn.classList.remove("hidden"); const ab = $("guest-audit-btn"); if (ab) {
+      ab.classList.remove("hidden");
+      ab.addEventListener("click", () => { location.href = "/guest-audit"; }); // CSP blocks inline handlers
+    }
     accessBtn.addEventListener("click", () => { modal.classList.remove("hidden"); ownerRefresh(); });
     $("guest-close").addEventListener("click", () => modal.classList.add("hidden"));
     modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.add("hidden"); });
