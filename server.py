@@ -5874,13 +5874,6 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _file_register(self) -> None:
-<<<<<<< HEAD
-        """Morc/local helper: copy a box path into the vault and register it."""
-        if not (is_localhost(self) or self._authed()):
-            return self._json(403, {"error": "forbidden"})
-        if is_guest_session((getattr(self, "auth", None) or {}).get("session_record")):
-            return self._json(403, {"error": "guest_forbidden"})  # reads server paths: never for guests
-=======
         """Morc/local helper: copy a box path into the vault and register it.
 
         Direct local callers, or an owner cookie session with step-up. Bearer tokens are refused."""
@@ -5889,7 +5882,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"error": "forbidden"})
             if self._require_owner() is None or not self._require_stepup():
                 return
->>>>>>> pr/104
+        if is_guest_session((getattr(self, "auth", None) or {}).get("session_record")):
+            return self._json(403, {"error": "guest_forbidden"})  # reads server paths: never for guests
         body = self._read_json()
         src = str(body.get("path") or "").strip()
         if not src:
