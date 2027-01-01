@@ -1,5 +1,6 @@
 """deploy_worker safe update (2026-10-21): ff-only, refusals + alert, backup, --keep rollback."""
 import os
+import re
 import subprocess
 import tempfile
 import types
@@ -181,6 +182,60 @@ class WorkerTests(unittest.TestCase):
             if line.startswith(("ExecStart=", "Environment=NULLINK_DEPLOY_WORKER=")):
                 self.assertIn("/usr/local/lib/nullink-deploy/", line)
                 self.assertNotIn("/opt/nullink", line)
+
+    def test_push_during_a_deploy_waits_and_is_deployed(self):
+        commit = self.push("v2\n")
+        self.state.mkdir()
+        with (self.state / "deploy__o__r.lock").open("w") as held:
+            dw.fcntl.flock(held, dw.fcntl.LOCK_EX)
+            with patch.object(dw.time, "sleep", side_effect=lambda s: dw.fcntl.flock(held, dw.fcntl.LOCK_UN)) as slept:
+                dw.deploy("o/r", commit)
+        slept.assert_called_once()
+        self.assertEqual(sh(self.prod, "rev-parse", "HEAD"), commit)
+
+    def test_abandoned_wait_alerts_and_fails(self):
+        commit = self.push("v2\n")
+        self.state.mkdir()
+        with (self.state / "deploy__o__r.lock").open("w") as held, patch.object(dw, "LOCK_TIMEOUT", 0):
+            dw.fcntl.flock(held, dw.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                dw.deploy("o/r", commit)
+        self.assertIn("abandoned", self.alerts[0])
+
+    def test_other_repositories_do_not_block(self):
+        commit = self.push("v2\n")
+        self.state.mkdir()
+        with (self.state / "deploy__o__other.lock").open("w") as held, patch.object(dw, "LOCK_TIMEOUT", 0):
+            dw.fcntl.flock(held, dw.fcntl.LOCK_EX)
+            dw.deploy("o/r", commit)
+        self.assertEqual(sh(self.prod, "rev-parse", "HEAD"), commit)
+
+    def test_older_push_running_after_a_newer_one_is_a_quiet_no_op(self):
+        older, newer = self.push("v2\n"), self.push("v3\n")
+        dw.deploy("o/r", newer)
+        dw.deploy("o/r", older)
+        self.assertEqual(sh(self.prod, "rev-parse", "HEAD"), newer)
+        self.assertEqual(self.alerts, [])
+
+    def test_branch_forced_back_is_still_refused(self):
+        older, newer = self.push("v2\n"), self.push("v3\n")
+        dw.deploy("o/r", newer)
+        sh(self.dev, "push", "-qf", "origin", f"{older}:main")
+        with self.assertRaises(dw.Refused):
+            dw.deploy("o/r", older)
+        self.assertIn("not a fast-forward", self.alerts[0])
+
+    def test_hook_and_master_gateway_use_different_ports(self):
+        deploy = Path(dw.__file__).parent
+
+        def port(name, pattern):
+            return re.search(pattern + r"(\d+)", (deploy / name).read_text()).group(1)
+        hook = port("nullink-deploy-hook.service", "NULLINK_DEPLOY_PORT=")
+        master = port("nullink-master-gateway.service", "MASTER_PORT=")
+        self.assertNotEqual(hook, master)
+        self.assertEqual(hook, port("Caddyfile.deploy.example", r"127\.0\.0\.1:"))
+        self.assertEqual(hook, port("install-deploy-hook.sh", r"127\.0\.0\.1:"))
+        self.assertEqual(master, port("Caddyfile.master.example", r"127\.0\.0\.1:"))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ WorkingDirectory=/opt/nullink-master
 Environment=MASTER_TOKEN_FILE=/etc/nullink-master/admin-token
 Environment=NULLINK_TOKEN_FILE=/etc/nullink-master/chat-token
 Environment=NULLINK_URL=http://127.0.0.1:8766
-Environment=MASTER_PORT=8768
+Environment=MASTER_PORT=8771
 ExecStart=/usr/bin/python3 /opt/nullink-master/master_gateway.py
 NoNewPrivileges=true
 ProtectSystem=strict

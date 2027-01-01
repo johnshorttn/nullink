@@ -29,6 +29,7 @@ from typing import Iterable
 
 CONFIG_FILE = Path(os.environ.get("SERVER_DEPLOY_CONFIG", "/etc/server-deploy/repos.json"))
 STATE = Path(os.environ.get("SERVER_DEPLOY_STATE", "/var/lib/server-deploy"))
+LOCK_TIMEOUT = float(os.environ.get("SERVER_DEPLOY_LOCK_TIMEOUT", "3600"))  # seconds to wait for a running deploy
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SERVICE_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
@@ -183,6 +184,20 @@ def load_config(repository: str) -> dict:
     return config
 
 
+def wait_for_lock(lock, repository: str, commit: str) -> None:
+    """Queue behind a running deploy of the same repository; alert and fail if it never finishes."""
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                alert(repository, f"deploy of {commit[:12]} abandoned: another deploy held the lock for {LOCK_TIMEOUT:.0f}s")
+                raise RuntimeError("timed out waiting for another deploy of this repository") from None
+        time.sleep(1)
+
+
 def deploy(repository: str, commit: str) -> None:
     if not SHA_RE.fullmatch(commit):
         raise RuntimeError("invalid commit")
@@ -196,11 +211,8 @@ def deploy(repository: str, commit: str) -> None:
         raise RuntimeError("services and health_checks are required")
     STATE.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE, 0o700)
-    with (STATE / "deploy.lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+    with (STATE / f"deploy__{repository.replace('/', '__')}.lock").open("w") as lock:
+        wait_for_lock(lock, repository, commit)
 
         refuse_foreign_owned(repository, repo_path, (
             Path(root, name) for root, dirs, files in os.walk(repo_path / ".git") for name in dirs + files))
@@ -216,6 +228,11 @@ def deploy(repository: str, commit: str) -> None:
         if git(repo_path, "merge-base", "--is-ancestor", commit, f"origin/{branch}", check=False).returncode != 0:
             raise RuntimeError(f"requested commit is not reachable from origin/{branch}")
         if previous == commit:
+            return
+        # Waiting deploys may run out of order: an older push that a newer deploy already included is done.
+        # (HEAD must still be on the remote branch; a branch forced back to an older commit is refused below.)
+        if all(git(repo_path, "merge-base", "--is-ancestor", old, new, check=False).returncode == 0
+               for old, new in ((commit, previous), (previous, f"origin/{branch}"))):
             return
         if git(repo_path, "merge-base", "--is-ancestor", previous, commit, check=False).returncode != 0:
             refuse(repository, f"{commit[:12]} is not a fast-forward of {previous[:12]}")

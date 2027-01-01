@@ -11,6 +11,8 @@ Stdlib only (urllib). Never logs token contents.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hmac
 import json
 import os
@@ -22,6 +24,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -149,25 +152,40 @@ class NullinkClient:
 
 
 class StateStore:
+    """JSON state shared by the watcher and control_api.py (separate processes)."""
+
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
-            self.write(
-                {
-                    "armed": False,
-                    "after_id": 0,
-                    "last_msg_id": None,
-                    "last_activity_ts": None,
-                    "last_text_preview": "",
-                    "seen_activity": False,
-                    "last_stop_at": None,
-                    "last_end_at": None,
-                    "keep_building_count": 0,
-                    "updated_at": iso_et(),
-                }
-            )
+        with self._exclusive():
+            if not self.path.exists():
+                self._replace(
+                    {
+                        "armed": False,
+                        "after_id": 0,
+                        "last_msg_id": None,
+                        "last_activity_ts": None,
+                        "last_text_preview": "",
+                        "seen_activity": False,
+                        "last_stop_at": None,
+                        "last_end_at": None,
+                        "keep_building_count": 0,
+                    }
+                )
+
+    @contextlib.contextmanager
+    def _exclusive(self):
+        """Hold the lock against other threads and processes. Not reentrant across flock: never nest."""
+        with self._lock:
+            # Separate file, because state.json itself is replaced. Read-only is enough for flock and
+            # still works if the other service created the file as a different user.
+            fd = os.open(self.path.with_suffix(".lock"), os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)
 
     def read(self) -> dict:
         with self._lock:
@@ -176,19 +194,25 @@ class StateStore:
             except (json.JSONDecodeError, OSError):
                 return {"armed": False, "after_id": 0}
 
-    def write(self, data: dict) -> None:
-        with self._lock:
-            data = dict(data)
-            data["updated_at"] = iso_et()
-            tmp = self.path.with_suffix(".tmp")
+    def _replace(self, data: dict) -> None:
+        data = dict(data)
+        data["updated_at"] = iso_et()
+        tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
+        try:
             tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
             tmp.replace(self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def write(self, data: dict) -> None:
+        with self._exclusive():
+            self._replace(data)
 
     def update(self, **kwargs: Any) -> dict:
-        with self._lock:
+        with self._exclusive():
             data = self.read()
             data.update(kwargs)
-            self.write(data)
+            self._replace(data)
             return data
 
 

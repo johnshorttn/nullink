@@ -22,6 +22,9 @@ Slack -> https://nullink.nullverse.cloud/slack/events/<bot_id> -> Caddy -> 127.0
 * Guardrails: bot messages ignored except explicit handoffs between registered bots (source bot identity
   checked; durable correlation id per thread, TTL, hop budget); per-bot / per-user rate limits; only bot
   tokens are used (never a human's).
+* InterServer (ISAPI) tools run only for the Slack user ids in the bot's registry entry, e.g.
+  "isapi_allowed_users": ["U0123ABCD"]. Missing or empty = nobody. A bot handoff counts as the human who started
+  the chain, and as nobody once several humans have addressed bots in that thread.
 
 Secrets come from systemd credentials ($CREDENTIALS_DIRECTORY/slack_<file>, root-owned 0600 source files in
 /etc/nullink/slack/). Stdlib only. Never logs tokens or secrets.
@@ -226,6 +229,12 @@ def db_init() -> None:
             con.execute("ALTER TABLE handoffs ADD COLUMN jobs INTEGER DEFAULT 0")
         if "origin" not in hcols:
             con.execute("ALTER TABLE handoffs ADD COLUMN origin TEXT")
+        if "user" not in hcols:
+            con.execute("ALTER TABLE handoffs ADD COLUMN user TEXT")
+        jcols = [r[1] for r in con.execute("PRAGMA table_info(jobs)")]
+        for col in ("user", "final_text"):  # originating human; reply text kept from first send attempt to job end
+            if col not in jcols:
+                con.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
         con.execute("DELETE FROM rate_hits WHERE t < ?", (time.time() - 86400,))
         cols = [r[1] for r in con.execute("PRAGMA table_info(seen)")]
         if "owner" not in cols:
@@ -431,21 +440,25 @@ def send_once(bot: dict, key: str, channel: str, thread_ts: str | None, text: st
 # find that chain unexpired and within its hop/job budgets (handoff_step). Expiry is fixed when the human
 # starts the chain and is never extended. Expired/exhausted rows are kept as tombstones, so a late bot
 # reply can never start a new chain; only a new human turn in the thread replaces the row.
-def chain_start(thread_key: str, origin: str, ttl: int) -> str:
-    """Start (or, for the same human message seen by several bots, re-use) the thread's chain -> corr."""
+def chain_start(thread_key: str, origin: str, ttl: int, user: str = "") -> str:
+    """Start (or, for the same human message seen by several bots, re-use) the thread's chain -> corr.
+    `user` is who later handoffs act for. A late bot reply to one human can land in the next human's chain, so
+    once a thread has had turns from different humans its handoffs act for nobody ('')."""
     now = time.time()
     with _state_lock:
         con = db()
         try:
             con.execute("BEGIN IMMEDIATE")
-            row = con.execute("SELECT corr, origin FROM handoffs WHERE thread_key = ?", (thread_key,)).fetchone()
+            row = con.execute("SELECT corr, origin, user FROM handoffs WHERE thread_key = ?", (thread_key,)).fetchone()
             if row and row[1] == origin:
                 con.execute("COMMIT")
                 return row[0]
+            if row and row[2] != user:
+                user = ""
             corr = "h" + pysecrets.token_hex(5)
             con.execute("INSERT OR REPLACE INTO handoffs (thread_key, corr, hops, created, expires, last_from, "
-                        "last_to, jobs, origin) VALUES (?, ?, 0, ?, ?, ?, NULL, 1, ?)",
-                        (thread_key, corr, now, now + ttl, origin, origin))
+                        "last_to, jobs, origin, user) VALUES (?, ?, 0, ?, ?, ?, NULL, 1, ?, ?)",
+                        (thread_key, corr, now, now + ttl, origin, origin, user))
             con.execute("COMMIT")
             return corr
         except Exception:
@@ -459,14 +472,14 @@ def chain_get(thread_key: str) -> dict | None:
     with _state_lock:
         con = db()
         try:
-            row = con.execute("SELECT corr, hops, jobs, created, expires, origin FROM handoffs WHERE thread_key = ?",
+            row = con.execute("SELECT corr, hops, jobs, created, expires, origin, user FROM handoffs WHERE thread_key = ?",
                               (thread_key,)).fetchone()
         finally:
             con.close()
     if not row:
         return None
     return {"corr": row[0], "hops": int(row[1] or 0), "jobs": int(row[2] or 0), "created": row[3],
-            "expires": float(row[4] or 0), "origin": row[5]}
+            "expires": float(row[4] or 0), "origin": row[5], "user": row[6] or ""}
 
 
 def edge_allowed(src: str, dst: str) -> bool:
@@ -882,7 +895,7 @@ def prompt_text(bot: dict, rec: dict) -> str:
     lines.append(f"New message from {rec['user_name']}:")
     lines.append(rec["text"])
     lines.append("")
-    if bot.get("id") == "jinx":
+    if bot.get("id") == "jinx" and isapi_user_allowed(bot, rec.get("origin_user")):
         hint = _isapi_persona_line()
         if hint:
             lines.append(hint)
@@ -1166,11 +1179,12 @@ def job_register(bot: dict, rec: dict, request: dict) -> bool:
         con = db()
         try:
             cur = con.execute("INSERT OR IGNORE INTO jobs (request_key, bot, runtime_id, ref, channel, thread_ts, "
-                              "thread_key, corr, hop, expires_at, state, created, updated) "
-                              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?)",
+                              "thread_key, corr, hop, expires_at, state, created, updated, user) "
+                              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?, ?)",
                               (request["request_key"], bot["id"], request["runtime_id"], rec["ref"], request["channel"],
                                request["thread_ts"], rec.get("thread_key") or f"{request['channel']}:{request['thread_ts']}",
-                               request["correlation_id"], request["hop"], request["expires_at"], now, now))
+                               request["correlation_id"], request["hop"], request["expires_at"], now, now,
+                               rec.get("origin_user") or ""))
             return cur.rowcount == 1
         finally:
             con.close()
@@ -1192,9 +1206,20 @@ def job_finish(request_key: str, state: str, error: str | None = None) -> bool:
     with _state_lock:
         con = db()
         try:
-            cur = con.execute("UPDATE jobs SET state = ?, error = ?, updated = ? WHERE request_key = ? AND state = 'issued'",
-                              (state, error, time.time(), request_key))
+            cur = con.execute("UPDATE jobs SET state = ?, error = ?, updated = ?, final_text = NULL "
+                              "WHERE request_key = ? AND state = 'issued'", (state, error, time.time(), request_key))
             return cur.rowcount == 1
+        finally:
+            con.close()
+
+
+def job_save_text(request_key: str, text: str) -> None:
+    """Persist the finished reply before its first send attempt, so retries never re-run tools or change it."""
+    with _state_lock:
+        con = db()
+        try:
+            con.execute("UPDATE jobs SET final_text = ?, updated = ? WHERE request_key = ?",
+                        (text, time.time(), request_key))
         finally:
             con.close()
 
@@ -1226,13 +1251,24 @@ except Exception as _e:  # pragma: no cover - soft dependency until broker is st
     log.warning("ISAPI tools unavailable: %s", _e)
 
 
-def _apply_isapi_tools(text: str) -> str:
-    """Strip ISAPI: lines, run up to MAX_CALLS through the broker, append compact results."""
+def isapi_user_allowed(bot: dict, user: str | None) -> bool:
+    allowed = bot.get("isapi_allowed_users")
+    return bool(user) and isinstance(allowed, list) and user in allowed
+
+
+def _apply_isapi_tools(text: str, bot: dict, job: dict) -> str:
+    """Strip ISAPI: lines, run up to MAX_CALLS through the broker for an allowed user, append compact results."""
     if not _jinx_tools or not _isapi:
         return text
     clean, reqs = _jinx_tools.extract(text)
     if not reqs:
         return text
+    user = job.get("user")
+    allowed = isapi_user_allowed(bot, user)
+    log.info("ISAPI job %s: %d call(s) %s, requested by %s", job["request_key"], len(reqs),
+             "allowed" if allowed else "refused", user or "unknown")
+    if not allowed:
+        return (clean + "\n\n[InterServer tools are not available for this request]").strip()
     def _call(r):
         return _isapi.call({"op": r["op"], "args": r.get("args") or {}, "reason": r.get("reason") or "jinx slack tool request"})
     try:
@@ -1314,6 +1350,23 @@ def route(bot: dict, rec: dict) -> str:
     return adapter.dispatch(bot, rec, brain)
 
 
+def final_reply(bot: dict, brain: dict, job: dict, result: dict) -> str:
+    """Runtime result -> the exact text to post (runs requested ISAPI tools; call once per job)."""
+    text = scrub_mentions(result["text"].strip())
+    if bot.get("id") == "jinx":
+        text = _apply_isapi_tools(text, bot, job)
+    target = result.get("handoff_to")
+    if target:
+        tb = get_bot(str(target))
+        why_not = ("unknown_bot" if not tb or not tb.get("bot_user_id")
+                   else chain_peek(job["thread_key"], bot["id"], tb["id"]))
+        if why_not:
+            log.warning("bridge %s: handoff_to %s dropped (%s)", job["request_key"], target, why_not)
+        else:
+            text = f"<@{tb['bot_user_id']}> {text}"
+    return text + str(brain.get("answer_suffix") or "")
+
+
 def process_result(bot: dict, brain: dict, jobs: Path, res: Path) -> str:
     data = read_json(res, None)
     verdict, job, why = bind_result(bot, data)
@@ -1322,21 +1375,11 @@ def process_result(bot: dict, brain: dict, jobs: Path, res: Path) -> str:
     if verdict == "pending":
         return verdict
     if verdict == "post":
-        result = data["result"]
-        text = scrub_mentions(result["text"].strip())
-        if bot.get("id") == "jinx":
-            text = _apply_isapi_tools(text)
-        target = result.get("handoff_to")
-        if target:
-            tb = get_bot(str(target))
-            why_not = ("unknown_bot" if not tb or not tb.get("bot_user_id")
-                       else chain_peek(job["thread_key"], bot["id"], tb["id"]))
-            if why_not:
-                log.warning("bridge %s: handoff_to %s dropped (%s)", job["request_key"], target, why_not)
-            else:
-                text = f"<@{tb['bot_user_id']}> {text}"
-        st = post_as_bot(bot, f"bridge:{bot['id']}:{job['request_key']}", job["channel"], job["thread_ts"],
-                         text + str(brain.get("answer_suffix") or ""))
+        text = job["final_text"]
+        if text is None:  # first attempt; a retry re-sends exactly what was stored
+            text = final_reply(bot, brain, job, data["result"])
+            job_save_text(job["request_key"], text)
+        st = post_as_bot(bot, f"bridge:{bot['id']}:{job['request_key']}", job["channel"], job["thread_ts"], text)
         log.info("bridge answer %s -> %s: %s", job["request_key"], job["channel"], st)
         if st == "retry":
             return "retry"  # definite non-send (rate limit) -> try next tick
@@ -1569,13 +1612,15 @@ def handle_event(bot: dict, payload: dict, event_key: str = "") -> None:
             return
         handoff = {"corr": corr, "hop": hop, "budget": budget, "from": src["id"]}
         chain_corr = corr
+        origin_user = (chain_get(thread_key) or {}).get("user") or ""
     else:
         if not inbound_allowed(bot, author):
             log.warning("%s: inbound rate limit hit (user %s)", bot["id"], author)
             return
         # a human turn starts the thread's (only) chain: fixed expiry, fresh hop/job budget
         chain_corr = chain_start(thread_key, f"human:{channel}:{ts}",
-                                 min(int(registry().get("handoff_ttl_sec", HANDOFF_TTL_SEC)), 1800))
+                                 min(int(registry().get("handoff_ttl_sec", HANDOFF_TTL_SEC)), 1800), author)
+        origin_user = author
     src_bot = registered_bot_for(msg)
     rec = {
         "ref": make_ref(bot["id"], channel, ts),
@@ -1585,6 +1630,7 @@ def handle_event(bot: dict, payload: dict, event_key: str = "") -> None:
         "channel": channel,
         "channel_name": channel_name(token, channel, is_im),
         "user": author,
+        "origin_user": origin_user,  # the human this request acts for, also across handoffs ('' = unknown)
         "user_name": (bot_label(src_bot) + " (bot)") if src_bot
                      else (user_name(token, author) if author else (msg.get("username") or "a bot")),
         "text": readable(token, msg.get("text") or ""),
@@ -1659,32 +1705,35 @@ def _room_bots() -> dict[str, list[str]]:
     return rooms
 
 
-def relay_line(line: str, rooms: dict[str, list[str]]) -> None:
+def relay_line(line: str, rooms: dict[str, list[str]]) -> str | None:
+    """-> send status, or None if the line is not a relayable reply."""
     try:
         m = json.loads(line)
     except json.JSONDecodeError:
-        return
+        return None
     sess = m.get("session_id") or "morc"
     if m.get("role") != "assistant" or sess not in rooms:
-        return
+        return None
     hit = RELAY_RE.search(m.get("text") or "")
     if not hit:
-        return
+        return None
     ref, body = hit.group(1).lower(), hit.group(2).strip()
     rec = get_ref(ref)
     if not rec or rec.get("bot") not in rooms[sess]:
         log.info("relay: unknown ref %s in %s", ref, sess)
-        return
+        return None
     bot = get_bot(rec["bot"])
     token = bot_token(bot) if bot else None
     if not token or not body:
-        return
+        return None
     st = post_as_bot(bot, "relay:" + hashlib.sha1(line.encode()).hexdigest(), rec["channel"], rec["reply_thread_ts"], body)
     log.info("relay %s -> %s %s: %s", ref, rec["bot"], rec["channel"], st)
+    return st
 
 
 def relay_once(offset: int) -> int:
-    """Process complete lines appended to messages.jsonl after byte `offset`; return new offset."""
+    """Process complete lines appended to messages.jsonl after byte `offset`; return new offset.
+    Stops in front of a reply that was definitely not sent (rate limit), so the next poll tries it again."""
     try:
         size = NULLINK_MESSAGES.stat().st_size
     except OSError:
@@ -1701,8 +1750,11 @@ def relay_once(offset: int) -> int:
         return offset
     rooms = _room_bots()
     if rooms:
-        for raw in chunk[: end + 1].splitlines():
-            relay_line(raw.decode("utf-8", "replace"), rooms)
+        done = offset
+        for raw in chunk[: end + 1].splitlines(keepends=True):
+            if relay_line(raw.rstrip(b"\r\n").decode("utf-8", "replace"), rooms) == "retry":
+                return done
+            done += len(raw)
     return offset + end + 1
 
 

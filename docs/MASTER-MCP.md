@@ -86,7 +86,7 @@ The last two are the matching shared transport and messaging adapter versions.
    site before its catch-all. Validate with `caddy validate --config
    /etc/caddy/Caddyfile` before reloading Caddy. Existing SSH, applications,
    `/mcp`, and deployment hooks stay unchanged.
-8. Verify locally that missing/chat tokens get 401 on port 8768 and the admin
+8. Verify locally that missing/chat tokens get 401 on port 8771 and the admin
    token can initialize/list tools. Run `master_capabilities`, `repo_status`,
    and a read-only Codex task, then test cancellation before production tasks.
 
