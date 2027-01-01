@@ -138,7 +138,8 @@
   const smUpdated = document.getElementById("session-memory-updated");
   const smSaveBtn = document.getElementById("session-memory-save");
 
-  let lastId = 0;
+  let lastId = 0; // fetch cursor: every message up to here was loaded over REST (pushes and sends don't move it)
+  let chatEpoch = 0; // bumped on each room (re)load so late responses can't touch the new view
   let activeSession = "morc";
   let pollTimer = null;
   let eventSource = null;
@@ -780,6 +781,7 @@
   let savedContent = "";
   let scratchId = null;
   let scratchMtime = null;
+  let editorGen = 0; // bumped whenever the editor shows another document; stale responses compare it
   let appsCatalog = [];
   let activeAppId = null;
   let presenceTimer = null;
@@ -815,8 +817,7 @@
     chatView.classList.remove("hidden");
     loadSessions();
     loadLabels().then(() => loadFiles());
-    lastId = 0;
-    messagesEl.innerHTML = "";
+    resetChat();
     fetchMessages(true).then(() => {
       messagesEl.scrollTop = messagesEl.scrollHeight;
     });
@@ -1299,7 +1300,6 @@ btnSplit.addEventListener("click", () => {
     if (href.startsWith("#scratch/")) {
       const sid = href.slice("#scratch/".length);
       setMode("files");
-      scratchId = sid;
       try {
         const r = await fetch(`/api/scratch/${encodeURIComponent(sid)}`, { credentials: "include" });
         if (r.ok) {
@@ -1307,14 +1307,8 @@ btnSplit.addEventListener("click", () => {
           const meta = d.meta || {};
           const content = d.content != null ? d.content : (d.preview || "");
           const name = meta.name || sid;
-          showEditor(name, content, meta.file_id || null);
+          showEditor(name, content, meta.file_id || null, sid);
           setScratchStatus(`Opened scratch ${sid}`);
-          btnPull.disabled = false;
-          btnAccept.disabled = false;
-          btnReject.disabled = false;
-          btnDiff.disabled = false;
-          btnAsk.disabled = false;
-          btnPreview.disabled = false;
           loadScratchDiff({ autoShow: true });
         }
       } catch (_) {}
@@ -1323,8 +1317,7 @@ btnSplit.addEventListener("click", () => {
     setMode("chat");
     activeSession = (it && it.session_id) || "morc";
     if (chatTitle) chatTitle.textContent = "Chief of Staff (Morc)";
-    lastId = 0;
-    messagesEl.innerHTML = "";
+    resetChat();
     fetchMessages(true);
   }
 
@@ -1608,8 +1601,7 @@ btnSplit.addEventListener("click", () => {
     rosterRoot.querySelectorAll(".roster-bot").forEach((el) => {
       el.classList.toggle("active", el.dataset.id === bot.id);
     });
-    lastId = 0;
-    messagesEl.innerHTML = "";
+    resetChat();
     fetchMessages(true).then(() => { messagesEl.scrollTop = messagesEl.scrollHeight; });
     startRealtime();
     loadSessionMemory(bot.id);
@@ -1867,8 +1859,6 @@ btnSplit.addEventListener("click", () => {
   async function openFile(f) {
     setMode("files");
     if (isNarrow()) closeNav();
-    activeFileId = f.id;
-    renderFiles();
     if (!isProbablyText(f.name)) {
       // download binary
       window.open(`/api/files/${encodeURIComponent(f.id)}/download`, "_blank");
@@ -1882,8 +1872,10 @@ btnSplit.addEventListener("click", () => {
         alert(d.message || d.error || "Cannot open file");
         return;
       }
-      showEditor(d.name || f.name, d.content || "", f.id);
+      // Reloading the same file keeps its scratch; any other file starts without one.
+      showEditor(d.name || f.name, d.content || "", f.id, f.id === activeFileId ? scratchId : null);
       editorVersion = d.sha256 || null;
+      renderFiles();
     } catch {
       alert("Failed to load file");
     }
@@ -1892,7 +1884,15 @@ btnSplit.addEventListener("click", () => {
   // Changed-since-open check (ed1): sha256 of the file as it was when opened / last saved.
   let editorVersion = null;
 
-  function showEditor(name, content, fileId) {
+  function setScratch(sid) {
+    scratchId = sid || null;
+    if (!scratchId) scratchMtime = null;
+    [btnPull, btnAccept, btnReject, btnDiff].forEach((b) => { if (b) b.disabled = !scratchId; });
+  }
+
+  // sid: the scratch that belongs to this document, if any. Anything else is dropped.
+  function showEditor(name, content, fileId, sid) {
+    editorGen++;
     document.dispatchEvent(new CustomEvent("nl:editor-open", { detail: { fileId: fileId || null } }));
     editorOpen = true;
     activeFileId = fileId || null;
@@ -1906,8 +1906,7 @@ btnSplit.addEventListener("click", () => {
     btnPreview.disabled = false;
     btnAsk.disabled = false;
     btnDownload.disabled = !fileId;
-    btnReject.disabled = !scratchId;
-    btnDiff.disabled = !scratchId;
+    setScratch(sid);
     updateDirty();
     updateGutter();
     editorMeta.textContent = `${lineCount(content)} lines`;
@@ -1970,6 +1969,7 @@ btnSplit.addEventListener("click", () => {
     } else {
       const labs = labelFilterSet.size ? [...labelFilterSet] : ["inbox"];
       body.labels = labs;
+      if (scratchId) body.scratch_id = scratchId; // link the scratch to the file being created
     }
     const post = () => fetch("/api/files/save", {
       method: "POST",
@@ -2014,7 +2014,6 @@ btnSplit.addEventListener("click", () => {
   btnNewFile.addEventListener("click", () => {
     const name = prompt("New file name", "untitled.txt");
     if (!name) return;
-    scratchId = null;
     showEditor(name, "", null);
     setMode("files");
   });
@@ -2066,6 +2065,7 @@ btnSplit.addEventListener("click", () => {
 
   async function doPreview() {
     if (!editorOpen) return null;
+    const gen = editorGen;
     const r = await fetch("/api/files/preview", {
       method: "POST",
       credentials: "include",
@@ -2083,11 +2083,8 @@ btnSplit.addEventListener("click", () => {
       alert(d.message || d.error || "Preview failed");
       return null;
     }
-    scratchId = d.scratch.scratch_id;
-    btnPull.disabled = false;
-    btnAccept.disabled = false;
-    btnReject.disabled = false;
-    btnDiff.disabled = false;
+    if (gen !== editorGen) return null; // another document was opened meanwhile
+    setScratch(d.scratch.scratch_id);
     setScratchStatus(`Preview scratch: ${d.scratch.path} (${d.scratch.line_count} lines) — Morc not notified`);
     loadScratchDiff({ autoShow: true });
     return d.scratch;
@@ -2107,6 +2104,7 @@ btnSplit.addEventListener("click", () => {
     // ensure preview first
     const prev = await doPreview();
     if (!prev) return;
+    const gen = editorGen;
     const r = await fetch("/api/files/ask-morc", {
       method: "POST",
       credentials: "include",
@@ -2126,11 +2124,7 @@ btnSplit.addEventListener("click", () => {
       alert(d.message || d.error || "Ask Morc failed");
       return;
     }
-    scratchId = d.scratch.scratch_id;
-    btnPull.disabled = false;
-    btnAccept.disabled = false;
-    btnReject.disabled = false;
-    btnDiff.disabled = false;
+    if (gen === editorGen) setScratch(d.scratch.scratch_id);
     askBox.classList.add("hidden");
     askMessage.value = "";
     setScratchStatus(`Asked Morc · scratch ${d.scratch.path} (${d.scratch.line_count} lines)`);
@@ -2141,6 +2135,7 @@ btnSplit.addEventListener("click", () => {
 
   btnPull.addEventListener("click", async () => {
     if (!scratchId) return;
+    const gen = editorGen;
     const r = await fetch("/api/files/pull-scratch", {
       method: "POST",
       credentials: "include",
@@ -2153,6 +2148,7 @@ btnSplit.addEventListener("click", () => {
       alert(d.message || d.error || "Pull failed");
       return;
     }
+    if (gen !== editorGen) return;
     const changed = d.content !== editor.value;
     editor.value = d.content;
     updateGutter();
@@ -2190,10 +2186,12 @@ btnSplit.addEventListener("click", () => {
   async function loadScratchDiff(opts) {
     const autoShow = !!(opts && opts.autoShow);
     if (!scratchId) return null;
+    const sid = scratchId;
     try {
-      const r = await fetch(`/api/scratch/${encodeURIComponent(scratchId)}/diff`, { credentials: "include" });
+      const r = await fetch(`/api/scratch/${encodeURIComponent(sid)}/diff`, { credentials: "include" });
       if (r.status === 401) { showAuth(); return null; }
       const d = await r.json();
+      if (sid !== scratchId) return null;
       if (!r.ok) {
         if (autoShow) setScratchStatus(d.message || d.error || "Diff unavailable");
         return null;
@@ -2216,6 +2214,7 @@ btnSplit.addEventListener("click", () => {
 
   async function doAcceptScratch() {
     if (!scratchId) return;
+    const gen = editorGen;
     const r = await fetch("/api/files/accept-scratch", {
       method: "POST",
       credentials: "include",
@@ -2233,6 +2232,7 @@ btnSplit.addEventListener("click", () => {
       alert(d.message || d.error || "Accept failed");
       return;
     }
+    if (gen !== editorGen) { await loadFiles(); return; }
     editor.value = d.content;
     if (d.file && d.file.id) {
       activeFileId = d.file.id;
@@ -2254,6 +2254,7 @@ btnSplit.addEventListener("click", () => {
     if (!scratchId) return;
     if (!confirm("Reject and discard this scratch?")) return;
     const sid = scratchId;
+    const gen = editorGen;
     const r = await fetch("/api/files/reject-scratch", {
       method: "POST",
       credentials: "include",
@@ -2266,12 +2267,8 @@ btnSplit.addEventListener("click", () => {
       alert(d.message || d.error || "Reject failed");
       return;
     }
-    scratchId = null;
-    scratchMtime = null;
-    btnPull.disabled = true;
-    btnAccept.disabled = true;
-    btnReject.disabled = true;
-    btnDiff.disabled = true;
+    if (gen !== editorGen) return;
+    setScratch(null);
     hideDiffPanel();
     setScratchStatus(`Rejected · discarded scratch ${sid}`);
   }
@@ -2705,6 +2702,9 @@ btnSplit.addEventListener("click", () => {
 
   function appendBubble(msg) {
     if (messagesEl.querySelector(`.bubble-row[data-id="${msg.id}"]`)) return;
+    // Keep id order: pushed messages and sends can arrive before older pages.
+    let next = null;
+    for (let el = messagesEl.lastElementChild; el && Number(el.dataset.id) > msg.id; el = el.previousElementSibling) next = el;
     const row = document.createElement("div");
     row.className = `bubble-row ${msg.role === "user" ? "user" : "assistant"}${msg.role === "agent" ? " agent" : ""}`;
     row.dataset.id = msg.id;
@@ -2729,12 +2729,13 @@ btnSplit.addEventListener("click", () => {
     if (AV) {
       const who = AV.senderFor(msg, chatTitle && chatTitle.textContent);
       row.dataset.sender = AV.keyFor(who);
-      const prev = messagesEl.lastElementChild;
+      const prev = next ? next.previousElementSibling : messagesEl.lastElementChild;
       if (prev && prev.classList.contains("bubble-row") && prev.dataset.sender === row.dataset.sender) row.classList.add("cont");
+      if (next) next.classList.toggle("cont", next.dataset.sender === row.dataset.sender);
       row.appendChild(AV.el(who));
     }
     row.appendChild(wrap);
-    messagesEl.appendChild(row);
+    messagesEl.insertBefore(row, next);
     if (searchQuery.trim()) {
       const match = (msg.text || "").toLowerCase().includes(searchQuery.trim().toLowerCase());
       row.classList.toggle("search-hide", !match);
@@ -2745,26 +2746,37 @@ btnSplit.addEventListener("click", () => {
     if (!msgs.length) return;
     const nearBottom =
       messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
-    msgs.forEach((m) => {
-      if (m.id > lastId) lastId = m.id;
-      appendBubble(m);
-    });
+    msgs.forEach(appendBubble);
     if (scrollForce || nearBottom) {
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
   }
 
+  function resetChat() {
+    chatEpoch++;
+    lastId = 0;
+    messagesEl.innerHTML = "";
+  }
+
   async function fetchMessages(scrollForce) {
     if (window.NullinkAvatars) window.NullinkAvatars.load();
+    const epoch = chatEpoch;
     try {
-      const r = await fetch(
-        `/api/messages?session=${encodeURIComponent(activeSession)}&after=${lastId}`,
-        { credentials: "include" }
-      );
-      if (r.status === 401) return showAuth();
-      statusDot.style.color = "var(--ok)";
-      const d = await r.json();
-      ingestMessages(d.messages || [], scrollForce);
+      for (let more = true; more;) {
+        const after = lastId;
+        const r = await fetch(
+          `/api/messages?session=${encodeURIComponent(activeSession)}&after=${after}&limit=100`,
+          { credentials: "include" }
+        );
+        if (r.status === 401) return showAuth();
+        const d = await r.json();
+        if (epoch !== chatEpoch) return;
+        statusDot.style.color = "var(--ok)";
+        ingestMessages(d.messages || [], scrollForce);
+        const nextAfter = Number(d.next_after) || 0;
+        lastId = Math.max(lastId, nextAfter);
+        more = !!d.has_more && nextAfter > after;
+      }
     } catch {
       statusDot.style.color = "var(--danger)";
     }
@@ -2800,7 +2812,6 @@ btnSplit.addEventListener("click", () => {
       if (r.status === 401) return showAuth();
       const d = await r.json();
       if (r.ok && d.message) {
-        if (d.message.id > lastId) lastId = d.message.id;
         appendBubble(d.message);
         messagesEl.scrollTop = messagesEl.scrollHeight;
       }
@@ -3094,8 +3105,6 @@ btnSplit.addEventListener("click", () => {
         return;
       }
       hideSelToolbar();
-      const sid = (d.scratch && (d.scratch.scratch_id || d.scratch.id)) || d.scratch_id;
-      if (sid) scratchId = sid;
       showToast("Asked Morc with selection");
       refreshPresenceAndInbox();
       setMode("chat");
