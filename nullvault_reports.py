@@ -251,6 +251,12 @@ def _clean_text(v, n) -> str:
     return s[:n]
 
 
+def _clean_title(v) -> str:
+    """One line: whitespace runs (including newlines) become a single space, other control characters go."""
+    s = "".join(c for c in ("" if v is None else str(v)) if c.isspace() or ord(c) >= 32 and not 0x7f <= ord(c) < 0xa0)
+    return " ".join(s.split())[:MAX_TITLE].strip()
+
+
 def _title_of_html(head: str) -> str:
     m = re.search(r"<title[^>]*>(.*?)</title>", head, re.I | re.S)
     return _html.unescape(m.group(1)).strip() if m else ""
@@ -278,7 +284,7 @@ def _portal_items() -> list[dict]:
             head = f.read_bytes()[:65536].decode("utf-8", "replace")
         except OSError:
             continue
-        out.append({"id": "portal." + f.name, "kind": "portal", "title": (_title_of_html(head) or f.stem)[:MAX_TITLE],
+        out.append({"id": "portal." + f.name, "kind": "portal", "title": _clean_title(_title_of_html(head)) or f.stem[:MAX_TITLE],
                     "filename": f.name, "content_type": "text/html", "size": st.st_size, "modified": int(st.st_mtime),
                     "source": "/reports/" + f.name, "web_url": "/reports/" + f.name})
     return out
@@ -373,7 +379,7 @@ def delete(rid: str, confirm_title: str, by: str) -> dict:
         rep = find(rid)
         if not rep:
             raise ReportError(404, "not_found")
-        if _clean_text(confirm_title, MAX_TITLE) != rep["title"]:
+        if _clean_title(confirm_title) != _clean_title(rep["title"]):
             raise ReportError(409, "title_mismatch")
         if rep["kind"] == "portal" and not portal_writable():
             raise ReportError(503, "portal_read_only")
@@ -488,7 +494,7 @@ def add(kind: str, data: bytes, filename: str, title: str = "", source: str = ""
         text = bytes(data).decode("utf-8")
     except UnicodeDecodeError:
         raise ReportError(400, "not_utf8")
-    t = _clean_text(title, MAX_TITLE) or (_title_of_html(text[:65536]) if ctype == "text/html" else _title_of_text(text)) \
+    t = _clean_title(title) or _clean_title(_title_of_html(text[:65536]) if ctype == "text/html" else _title_of_text(text)) \
         or os.path.splitext(filename)[0]
     rid = f"{kind}.{secrets.token_hex(6)}"
     meta = {"id": rid, "kind": kind, "title": t[:MAX_TITLE], "filename": filename, "content_type": ctype,
@@ -608,6 +614,7 @@ def web_handle(h, method: str, path: str):
             return h._json(403, {"error": "bad_origin"})
         if int(h.headers.get("Content-Length") or 0) > MAX_BYTES * 2 + 8192:
             return h._json(413, {"error": "too_large"})
+        h.max_json_bytes = MAX_BYTES * 2 + 8192
     if h._require_owner() is None:
         return
     ip = server.client_ip(h) if hasattr(server, "client_ip") else ""

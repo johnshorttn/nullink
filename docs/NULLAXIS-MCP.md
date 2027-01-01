@@ -19,7 +19,7 @@ Registered only when the config file exists, and only for the chatgpt session:
 | Tool | What it does |
 |---|---|
 | `nullaxis_list_projects` | Projects visible to bot-jinx |
-| `nullaxis_list_work_packages` | Filter by project, status id, assignee id, text; 1-based `offset` and `page_size` (max 100) |
+| `nullaxis_list_work_packages` | Filter by project, status id, assignee id, text; includes closed items unless `status` is given; 1-based `offset` and `page_size` (max 100) |
 | `nullaxis_get_work_package` | One work package, including `lockVersion` and activities/comments |
 | `nullaxis_create_work_package` | `project`, `type`, `subject` required; description, assignee, status, priority, start/due dates, parent optional |
 | `nullaxis_update_work_package` | Sends `lockVersion` and only the fields given. If `lock_version` is omitted, the tool reads the current value first |

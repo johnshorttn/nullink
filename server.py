@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import threading
 import time
 import urllib.error
@@ -99,6 +100,9 @@ COOKIE_NAME = "__Host-nullink_session"
 LOCAL_COOKIE_NAME = "nullink_session"
 LEGACY_COOKIE_NAME = "morc_session"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_JSON_BYTES = 1024 * 1024
+# File text sent as JSON: the 50 MB content cap plus room for escaping and other fields.
+MAX_FILE_JSON_BYTES = 2 * MAX_UPLOAD_BYTES + 65536
 MAX_PLAYGROUND_BYTES = 25 * 1024 * 1024
 PLAYGROUND_DIR = BASE / "playground" / "chatgpt"
 PHONE_DATA_DIR = DATA / "phone"
@@ -1227,6 +1231,7 @@ RATE_MAX_IPS = 5000
 GLOBAL_FAIL_WINDOW_SEC = 3600
 GLOBAL_MAX_FAILS = 50
 GLOBAL_LOCK_SEC = 30 * 60
+KNOWN_CLIENT_TTL_SEC = 30 * 24 * 3600  # a successful login exempts that client from the global lock
 
 STEPUP_WINDOW_SEC = 5 * 60
 # SSH terminal (2026-10-19): separate TOTP-only step-up, valid 10 minutes, checked by nullink-ssh.
@@ -1322,7 +1327,8 @@ def check_pin(code: str, now: float, consume: bool) -> bool:
 
 # ----- Per-client + global lockout -----
 def _empty_rate() -> dict:
-    return {"v": 2, "ips": {}, "global": {"fails": [], "locked_until": 0}}
+    return {"v": 2, "ips": {}, "global": {"fails": [], "locked_until": 0}, "known": {},
+            "guest": {"ips": {}, "global": {"fails": [], "locked_until": 0}, "known": {}}}
 
 
 def load_rate() -> dict:
@@ -1332,10 +1338,12 @@ def load_rate() -> dict:
         return _empty_rate()
     if not isinstance(data, dict) or data.get("v") != 2:
         return _empty_rate()  # legacy single global counter is discarded
-    data.setdefault("ips", {})
-    g = data.setdefault("global", {})
-    g.setdefault("fails", [])
-    g.setdefault("locked_until", 0)
+    for bucket in (data, data.setdefault("guest", {})):
+        bucket.setdefault("ips", {})
+        bucket.setdefault("known", {})
+        g = bucket.setdefault("global", {})
+        g.setdefault("fails", [])
+        g.setdefault("locked_until", 0)
     return data
 
 
@@ -1345,10 +1353,31 @@ def save_rate(data: dict) -> None:
 
 def reset_rate_limits() -> None:
     with _auth_lock:
-        save_rate(_empty_rate())
+        known = load_rate()["known"]
+        save_rate({**_empty_rate(), "known": known})
+
+
+def rate_key(ip: str) -> str:
+    """Rate-limit identity of a client: IPv6 is grouped by /64, which one host controls entirely."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6:
+        if addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network((int(addr), 64), strict=False))
+    return str(addr)
+
+
+def _rate_known(rate: dict, key: str, now: float) -> bool:
+    return now - float(rate.get("known", {}).get(key, 0)) < KNOWN_CLIENT_TTL_SEC
 
 
 def _prune_rate(rate: dict, now: float) -> None:
+    if "guest" in rate:
+        _prune_rate(rate["guest"], now)
+    rate["known"] = {k: t for k, t in rate.get("known", {}).items() if now - float(t) < KNOWN_CLIENT_TTL_SEC}
     ips = rate["ips"]
     for ip, st in list(ips.items()):
         last = max(float(st.get("last_fail", 0)), float(st.get("locked_until", 0)))
@@ -1362,8 +1391,10 @@ def _prune_rate(rate: dict, now: float) -> None:
 
 
 def rate_locked(rate: dict, ip: str, now: float) -> tuple[bool, int, str]:
+    """Clients that logged in recently skip the global lock; their own lock still applies."""
+    ip = rate_key(ip)
     g_until = float(rate["global"].get("locked_until", 0))
-    if g_until > now:
+    if g_until > now and not _rate_known(rate, ip, now):
         return True, int(g_until - now) + 1, "global"
     st = rate["ips"].get(ip) or {}
     until = float(st.get("locked_until", 0))
@@ -1373,6 +1404,7 @@ def rate_locked(rate: dict, ip: str, now: float) -> tuple[bool, int, str]:
 
 
 def rate_record_failure(rate: dict, ip: str, now: float) -> dict:
+    ip = rate_key(ip)
     st = rate["ips"].setdefault(ip, {"fails": 0, "level": 0, "locked_until": 0, "last_fail": 0})
     st["fails"] = int(st.get("fails", 0)) + 1
     st["last_fail"] = now
@@ -1389,12 +1421,16 @@ def rate_record_failure(rate: dict, ip: str, now: float) -> dict:
     if len(g["fails"]) >= GLOBAL_MAX_FAILS:
         g["locked_until"] = now + GLOBAL_LOCK_SEC
         g["fails"] = []
-        info.update(locked=True, retry_after=max(info["retry_after"], GLOBAL_LOCK_SEC), scope=info["scope"] or "global")
+        if not _rate_known(rate, ip, now):
+            info.update(locked=True, retry_after=max(info["retry_after"], GLOBAL_LOCK_SEC),
+                        scope=info["scope"] or "global")
     return info
 
 
 def rate_record_success(rate: dict, ip: str) -> None:
+    ip = rate_key(ip)
     rate["ips"].pop(ip, None)
+    rate.setdefault("known", {})[ip] = time.time()
 
 
 def client_ip(handler: BaseHTTPRequestHandler) -> str:
@@ -1726,7 +1762,8 @@ def guest_create_request(name: str, reason: str, ip: str, ua: str, now: float | 
     now = time.time() if now is None else now
     with _auth_lock:
         data = _guest_prune(load_guest(), now)
-        hits = data["rate"].get(ip, [])
+        key = rate_key(ip)
+        hits = data["rate"].get(key, [])
         if len(hits) >= GUEST_REQ_PER_IP_HOUR:
             guest_audit("request_rate_limited", ip=ip)
             return 429, {"error": "rate_limited", "message": "Too many requests. Try again later."}
@@ -1742,7 +1779,7 @@ def guest_create_request(name: str, reason: str, ip: str, ua: str, now: float | 
                "status": "pending", "poll_hash": hashlib.sha256(poll.encode()).hexdigest(),
                "source": "request"}
         data["requests"][rid] = req
-        data["rate"].setdefault(ip, []).append(now)
+        data["rate"].setdefault(key, []).append(now)
         save_guest(data)
     guest_audit("request_created", request_id=rid, ip=req["ip"], name=req["name"], reason=req["reason"])
     guest_notify_slack(req)
@@ -2657,14 +2694,11 @@ def load_tokens() -> list[dict]:
 def save_tokens(tokens: list[dict]) -> None:
     ensure_dirs()
     with _lock:
-        TOKENS_FILE.write_text(
-            json.dumps({"tokens": tokens}, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        try:
-            TOKENS_FILE.chmod(0o600)
-        except OSError:
-            pass
+        _atomic_write_json(TOKENS_FILE, {"tokens": tokens})
+
+
+class TokenStoreError(RuntimeError):
+    """tokens.json exists but cannot be read as a token list."""
 
 
 def _iso_from_ts(ts: float | None) -> str | None:
@@ -2704,22 +2738,17 @@ def create_api_token(
     with _lock:
         tokens: list[dict] = []
         if TOKENS_FILE.exists():
+            # Never replace a store we cannot read: that would drop every existing token.
             try:
                 data = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
-                raw = data.get("tokens") if isinstance(data, dict) else data
-                if isinstance(raw, list):
-                    tokens = [t for t in raw if isinstance(t, dict)]
-            except (json.JSONDecodeError, OSError):
-                tokens = []
+            except (ValueError, OSError) as exc:
+                raise TokenStoreError("tokens.json is unreadable") from exc
+            raw = data.get("tokens") if isinstance(data, dict) else data
+            if not isinstance(raw, list):
+                raise TokenStoreError("tokens.json has no token list")
+            tokens = [t for t in raw if isinstance(t, dict)]
         tokens.append(record)
-        TOKENS_FILE.write_text(
-            json.dumps({"tokens": tokens}, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        try:
-            TOKENS_FILE.chmod(0o600)
-        except OSError:
-            pass
+        _atomic_write_json(TOKENS_FILE, {"tokens": tokens})
     return record, plaintext
 
 
@@ -2758,14 +2787,12 @@ def touch_token_last_used(token_id: str) -> None:
         now = time.time()
         for rec in tokens:
             if isinstance(rec, dict) and rec.get("id") == token_id:
-                rec["last_used_at"] = now
-                changed = True
+                if now - float(rec.get("last_used_at") or 0) > SESSION_TOUCH_SEC:
+                    rec["last_used_at"] = now
+                    changed = True
                 break
         if changed:
-            TOKENS_FILE.write_text(
-                json.dumps({"tokens": tokens}, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            _atomic_write_json(TOKENS_FILE, {"tokens": tokens})
 
 
 def revoke_api_token(token_id: str) -> dict | None:
@@ -2788,10 +2815,7 @@ def revoke_api_token(token_id: str) -> dict | None:
                 found = rec
                 break
         if found is not None:
-            TOKENS_FILE.write_text(
-                json.dumps({"tokens": tokens}, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            _atomic_write_json(TOKENS_FILE, {"tokens": tokens})
         return found
 
 
@@ -2974,6 +2998,25 @@ def is_localhost(handler: BaseHTTPRequestHandler) -> bool:
         if handler.headers.get(name) is not None:
             return False
     return True
+
+
+def local_peer_uid(handler: BaseHTTPRequestHandler) -> int | None:
+    """UID owning the other end of a loopback TCP connection (Linux), or None if unknown."""
+    try:
+        peer, local = handler.client_address, handler.connection.getsockname()
+
+        def addr(pair) -> str:
+            return f"{int.from_bytes(socket.inet_aton(pair[0]), _sys.byteorder):08X}:{pair[1]:04X}"
+        want = (addr(peer), addr(local))
+        with open("/proc/net/tcp", encoding="ascii") as f:
+            for line in f.readlines()[1:]:
+                col = line.split()
+                # Only an established socket with an inode: closed sockets are listed as uid 0.
+                if (col[1], col[2]) == want and col[3] == "01" and col[9] != "0":
+                    return int(col[7])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def load_apps_config() -> dict:
@@ -3171,18 +3214,21 @@ def allowed_upload_name(name: str) -> bool:
     return True
 
 
-def write_pending(kind: str, payload: dict) -> None:
+def write_pending(kind: str, payload: dict) -> float:
+    """Returns the event time, which identifies this event in the inbox."""
+    ts = time.time()
     path = PENDING_UPLOAD if kind == "upload" else PENDING_NOTIFY
     try:
         data = dict(payload)
         data["kind"] = kind
-        data["ts"] = time.time()
+        data["ts"] = ts
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         # also mirror ask/upload into notify so existing Morc watchers fire
         if kind != "notify" and path != PENDING_NOTIFY:
             PENDING_NOTIFY.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
+    return ts
 
 
 def _webhook_log(message: str) -> None:
@@ -3414,27 +3460,27 @@ def build_presence() -> dict:
     }
 
 
-def load_inbox_dismissed() -> set[str]:
+def load_inbox_dismissed() -> list[str]:
     ensure_dirs()
     with _lock:
         if not INBOX_DISMISSED.exists():
-            return set()
+            return []
         try:
             data = json.loads(INBOX_DISMISSED.read_text(encoding="utf-8"))
             ids = data.get("ids") if isinstance(data, dict) else data
             if isinstance(ids, list):
-                return {str(x) for x in ids}
+                return [str(x) for x in ids]
         except (OSError, json.JSONDecodeError):
             pass
-    return set()
+    return []
 
 
-def save_inbox_dismissed(ids: set[str]) -> None:
+def save_inbox_dismissed(ids: list[str]) -> None:
     ensure_dirs()
     with _lock:
         try:
             # keep newest 200
-            ordered = list(ids)[-200:]
+            ordered = ids[-200:]
             INBOX_DISMISSED.write_text(
                 json.dumps({"ids": ordered}, indent=2),
                 encoding="utf-8",
@@ -3451,6 +3497,17 @@ def _read_pending_json(path: Path) -> dict | None:
         return data if isinstance(data, dict) else None
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _pending_item_id(kind: str, path: Path, data: dict) -> str:
+    """One id per event, so dismissing it does not hide the next event of that kind."""
+    ts = data.get("ts")
+    if not ts:
+        try:
+            ts = path.stat().st_mtime_ns
+        except OSError:
+            ts = 0
+    return f"{kind}:{ts}"
 
 
 def _ts_to_iso(value) -> str:
@@ -3491,6 +3548,10 @@ def build_inbox_items() -> list[dict]:
                 or (inner == "upload" and PENDING_UPLOAD.exists())
             ):
                 continue
+            # The ask/upload entry with the same timestamp is this same event.
+            if data.get("ts") and any((_read_pending_json(p) or {}).get("ts") == data["ts"]
+                                      for p in (PENDING_ASK, PENDING_UPLOAD)):
+                continue
         preview = str(data.get("preview") or data.get("message") or data.get("name") or kind)
         sid = str(data.get("scratch_id") or "")
         if sid:
@@ -3503,7 +3564,7 @@ def build_inbox_items() -> list[dict]:
         elif data.get("file_id"):
             href = f"#files/{data.get('file_id')}"
         add({
-            "id": f"{kind}:{path.name}",
+            "id": _pending_item_id(kind, path, data),
             "kind": kind,
             "title": preview[:160],
             "ts": _ts_to_iso(data.get("ts")),
@@ -3596,7 +3657,8 @@ def build_inbox_items() -> list[dict]:
 
 def inbox_dismiss(item_id: str) -> bool:
     ids = load_inbox_dismissed()
-    ids.add(str(item_id))
+    iid = str(item_id)
+    ids = [x for x in ids if x != iid] + [iid]
     save_inbox_dismissed(ids)
     return True
 
@@ -3605,27 +3667,20 @@ def inbox_mark_handled(item_id: str) -> dict:
     """Clear underlying pending/scratch/wake state and dismiss the item."""
     iid = str(item_id)
     cleared = []
-    if iid.startswith("pending.notify:"):
-        try:
-            if PENDING_NOTIFY.exists():
-                PENDING_NOTIFY.unlink()
-                cleared.append("pending.notify")
-        except OSError:
-            pass
-    elif iid.startswith("pending.ask:"):
-        try:
-            if PENDING_ASK.exists():
-                PENDING_ASK.unlink()
-                cleared.append("pending.ask")
-        except OSError:
-            pass
-    elif iid.startswith("pending.upload:"):
-        try:
-            if PENDING_UPLOAD.exists():
-                PENDING_UPLOAD.unlink()
-                cleared.append("pending.upload")
-        except OSError:
-            pass
+    pending = {"pending.notify": PENDING_NOTIFY, "pending.ask": PENDING_ASK, "pending.upload": PENDING_UPLOAD}
+    kind, _, event = iid.partition(":")
+    if kind in pending:
+        path = pending[kind]
+        data = _read_pending_json(path)
+        # Leave the file alone when a newer event replaced the one being handled.
+        if data and _pending_item_id(kind, path, data) == iid:
+            try:
+                path.unlink()
+                cleared.append(kind)
+            except OSError:
+                pass
+        if kind != "pending.notify":
+            inbox_dismiss(f"pending.notify:{event}")  # its notify mirror is the same event
     elif iid.startswith("unanswered_ask:") or iid.startswith("scratch_accept:"):
         sid = iid.split(":", 1)[1]
         mp = SCRATCH / f"{sid}-meta.json"
@@ -3984,8 +4039,25 @@ def collect_portal_status() -> dict:
             "timestamp": time.time()}
 
 
+class BodyError(Exception):
+    """Unusable request body; Handler answers with this status."""
+
+    def __init__(self, status: int, error: str):
+        super().__init__(error)
+        self.status, self.error = status, error
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Nullink/1.1"
+    timeout = 60  # seconds one socket read or write may stall
+    max_json_bytes = MAX_JSON_BYTES  # raised by routes that enforce their own larger cap
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except BodyError as exc:
+            self.close_connection = True  # the body was not (fully) read
+            self._json(exc.status, {"error": exc.error})
 
     def log_message(self, fmt: str, *args) -> None:
         msg = fmt % args if args else fmt
@@ -3994,15 +4066,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         print(f"{self.address_string()} - {msg}")
 
-    def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+    def _read_json(self, max_bytes: int | None = None) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise BodyError(400, "invalid_content_length") from None
+        if length < 0:
+            raise BodyError(400, "invalid_content_length")
+        if length > (max_bytes or self.max_json_bytes):
+            raise BodyError(413, "too_large")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         try:
-            return json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            data = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return {}
+        if not isinstance(data, dict):
+            raise BodyError(400, "json_object_required")
+        return data
 
     def _send(self, code: int, body: bytes, content_type: str = "application/json",
               extra_headers: list[tuple[str, str]] | None = None) -> None:
@@ -4179,13 +4261,15 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if auth.get("type") == "session":
             return True
-        allowed = auth.get("sessions") or []
-        if str(session_id) in {str(s) for s in allowed}:
-            return True
+        return str(session_id) in self._bearer_rooms(auth)
+
+    @staticmethod
+    def _bearer_rooms(auth: dict) -> list[str]:
+        """Rooms a Bearer token may use after ai_rooms rules. Fails closed."""
         try:
-            return ai_rooms.allowed(str(auth.get("token_id") or ""), allowed, str(session_id))
+            return ai_rooms.access(str(auth.get("token_id") or ""), auth.get("sessions") or [])
         except Exception:
-            return False
+            return []
 
     def _resolve_room(self, sid, default: str = "morc") -> str:
         """'@current' (or omitted, once a room was chosen) -> this Bearer connection's current room."""
@@ -4225,7 +4309,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if auth.get("type") == "bearer":
             allowed = {str(s) for s in (auth.get("sessions") or [])}
-            if "chatgpt" in allowed:
+            if "chatgpt" in allowed and self._session_allowed("chatgpt"):
                 return True
             self._json(403, {
                 "error": "forbidden",
@@ -4447,7 +4531,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._require_api_auth(["ping:read"]):
                     return
                 auth = getattr(self, "auth", None) or {}
-                allowed = auth.get("sessions") if auth.get("type") == "bearer" else None
+                allowed = self._bearer_rooms(auth) if auth.get("type") == "bearer" else None
                 has, reasons = ping_has_change_for_sessions(allowed)
             elif self._cookie_token() and verify_session(self._cookie_token()):
                 has, reasons = ping_has_change()
@@ -4503,7 +4587,7 @@ class Handler(BaseHTTPRequestHandler):
             auth = getattr(self, "auth", None) or {}
             if auth.get("type") == "bearer":
                 return self._json(200, {"ok": True, "type": "bearer", "guest": False,
-                                        "sessions": [str(x) for x in (auth.get("sessions") or [])],
+                                        "sessions": self._bearer_rooms(auth),
                                         "name": auth.get("name")})
             rec = auth.get("session_record") or {}
             guest = rec.get("method") == "guest"
@@ -4521,7 +4605,7 @@ class Handler(BaseHTTPRequestHandler):
             sessions = flat_sessions_from_roster(roster)
             auth = getattr(self, "auth", None) or {}
             if auth.get("type") == "bearer":
-                allowed = {str(s) for s in (auth.get("sessions") or [])}
+                allowed = self._bearer_rooms(auth)
                 sessions = [s for s in sessions if str(s.get("id") or "") in allowed]
                 # Filter categories/bots similarly for cleanliness
                 cats = []
@@ -5032,7 +5116,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 get_bridge(PHONE_DATA_DIR, PHONE_STAGING_DIR).complete_command(
-                    device["id"], m.group(1), self._read_json())
+                    device["id"], m.group(1), self._read_json(8 * 1024 * 1024))  # folder listing
                 return self._json(200, {"ok": True})
             except PhoneBridgeError as e:
                 return self._phone_error(e)
@@ -5112,7 +5196,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._file_save()
         m = re.match(r"^/api/files/([^/]+)/content$", path)
         if m:
-            body = self._read_json()
+            body = self._read_json(MAX_FILE_JSON_BYTES)
             body["id"] = m.group(1)
             # reuse save with injected body — stash via attribute
             self._save_body_override = body
@@ -5675,7 +5759,7 @@ class Handler(BaseHTTPRequestHandler):
     def _file_save(self) -> None:
         if not self._require_auth():
             return
-        body = getattr(self, "_save_body_override", None) or self._read_json()
+        body = getattr(self, "_save_body_override", None) or self._read_json(MAX_FILE_JSON_BYTES)
         self._save_body_override = None
         fid = str(body.get("id") or "").strip()
         content = body.get("content")
@@ -5935,7 +6019,7 @@ class Handler(BaseHTTPRequestHandler):
         """Copy current buffer to scratch — does NOT notify Morc alone."""
         if not self._require_auth():
             return
-        body = self._read_json()
+        body = self._read_json(MAX_FILE_JSON_BYTES)
         content = body.get("content")
         fid = str(body.get("file_id") or body.get("id") or "").strip() or None
         if content is None and fid:
@@ -5973,7 +6057,7 @@ class Handler(BaseHTTPRequestHandler):
     def _file_ask_morc(self) -> None:
         if not self._require_auth():
             return
-        body = self._read_json()
+        body = self._read_json(MAX_FILE_JSON_BYTES)
         sid = str(body.get("scratch_id") or "").strip()
         content = body.get("content")
         fid = str(body.get("file_id") or body.get("id") or "").strip() or None
@@ -6051,7 +6135,7 @@ class Handler(BaseHTTPRequestHandler):
             "message": message,
             "preview": message[:200] if message else f"Ask Morc: {meta.get('name')} ({meta.get('line_count')} lines)",
         }
-        write_pending("notify", notify)
+        notify["ts"] = write_pending("notify", notify)
         # also write pending.ask for clarity
         ask_written = False
         try:
@@ -6679,19 +6763,20 @@ class Handler(BaseHTTPRequestHandler):
         with _auth_lock:
             rate = load_rate()
             _prune_rate(rate, now)
-            locked, retry, scope = rate_locked(rate, ip, now)
+            guest_rate = rate["guest"]  # separate from owner login failures
+            locked, retry, scope = rate_locked(guest_rate, ip, now)
             if locked:
                 return self._json(429, {"error": "locked", "scope": scope, "retry_after_sec": retry,
                                         "message": f"Too many attempts. Try again in {retry // 60 + 1} min."})
             req = guest_redeem_pin(pin, now)
             if not req:
-                info = rate_record_failure(rate, ip, now)
+                info = rate_record_failure(guest_rate, ip, now)
                 save_rate(rate)
                 guest_audit("redeem_failed", ip=ip)
                 return self._json(429 if info["locked"] else 401, {
                     "error": "locked" if info["locked"] else "invalid_guest_pin",
                     "message": "Invalid, used or expired guest PIN."})
-            rate_record_success(rate, ip)
+            rate_record_success(guest_rate, ip)
             save_rate(rate)
         value, rec = create_guest_session(req, ip, self.headers.get("User-Agent") or "", now)
         guest_audit("redeemed", request_id=req.get("id"), session_id=rec["id"], ip=ip, scope=rec["scope"],
@@ -6921,7 +7006,11 @@ class Handler(BaseHTTPRequestHandler):
             expires_in_i = DEFAULT_TOKEN_TTL_SEC if expires_in is None else int(expires_in)
         except (TypeError, ValueError):
             return self._json(400, {"error": "invalid_expires_in"})
-        rec, plaintext = create_api_token(name, scopes, sessions, expires_in_i)
+        try:
+            rec, plaintext = create_api_token(name, scopes, sessions, expires_in_i)
+        except TokenStoreError:
+            return self._json(503, {"error": "token_store_unreadable",
+                                    "message": "data/tokens.json is damaged. Repair or restore it first."})
         return self._json(200, {
             "ok": True,
             "token_id": rec["id"],
@@ -6950,8 +7039,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "token_id": tid, "revoked": True})
 
     def _admin_set_otp(self) -> None:
+        """Direct local callers running as root or as this service's own user only."""
         if not is_localhost(self):
             return self._json(403, {"error": "localhost_only"})
+        if local_peer_uid(self) not in (0, os.geteuid()):
+            return self._json(403, {"error": "forbidden", "message": "Run set_otp.py as root or the service user."})
         body = self._read_json()
         pin = str(body.get("pin", "")).strip()
         if not (pin.isdigit() and len(pin) == 6):

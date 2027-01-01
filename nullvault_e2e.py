@@ -25,6 +25,8 @@ import threading
 import time
 from pathlib import Path
 
+from nullvault_ext import StoreUnavailable
+
 nv = None
 server = None
 _lock = threading.RLock()
@@ -101,11 +103,17 @@ def header_file() -> Path:
 
 
 def header() -> dict | None:
+    """None only when encryption was never set up. An unreadable or malformed header raises StoreUnavailable, so it can
+    never be mistaken for a plaintext vault or replaced by a new init."""
     try:
         d = json.loads(header_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
-    return d if isinstance(d, dict) and d.get("vk_id") else None
+    except (OSError, ValueError) as e:
+        raise StoreUnavailable("e2e.json") from e
+    if not isinstance(d, dict) or not isinstance(d.get("vk_id"), str) or not VK_ID_RE.fullmatch(d["vk_id"]):
+        raise StoreUnavailable("e2e.json")
+    return d
 
 
 def public_header() -> dict | None:

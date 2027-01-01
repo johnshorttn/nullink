@@ -4,6 +4,7 @@ import html
 from collections import deque
 from http import HTTPStatus
 from http.cookies import SimpleCookie
+import ipaddress
 import json
 import os
 import threading
@@ -18,6 +19,11 @@ PASSKEY_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect
                "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 PASSKEY_LIMITS = {'page': 60, 'approve/options': 20, 'approve/verify': 10, 'enroll/options': 6, 'enroll/verify': 6}
 FAILURE_LIMIT, FAILURE_WINDOW = 5, 600
+# Limits are per client; all clients together may use this many times as much (backstop).
+GLOBAL_FACTOR = 10
+GLOBAL_FAILURE_LIMIT = 100
+# Failures that consumed a live server-issued challenge; only these count toward the global lockout.
+LIVE_CHALLENGE_FAILURES = {'challenge_mismatch', 'unknown_credential', 'verification_failed', 'user_verification_required'}
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'oauth_passkey_static')
 
 
@@ -104,16 +110,50 @@ class Handler(master.MasterHandler):
         if len(self.path) > 8192: raise OAuthError('invalid_request')
         return urlsplit(self.path)
 
+    def client_address_text(self):
+        """Client IP. The forwarded address counts only from the local proxy, which appends it last."""
+        peer = self.client_address[0]
+        try:
+            if not ipaddress.ip_address(peer).is_loopback: return peer
+        except ValueError:
+            return peer
+        hops = [h.strip() for v in self.headers.get_all('X-Forwarded-For') or [] for h in v.split(',') if h.strip()]
+        try:
+            return str(ipaddress.ip_address(hops[-1].strip('[]'))) if hops else peer
+        except ValueError:
+            return 'unparsable'
+
+    def client_key(self):
+        """Rate-limit identity: the client IP, with IPv6 grouped by /64."""
+        text = self.client_address_text()
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            return text
+        if addr.version == 4: return str(addr)
+        if addr.ipv4_mapped: return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network((int(addr), 64), strict=False))
+
+    @staticmethod
+    def bucket(table, key, window):
+        """The live timestamps for key. Call with rate_lock held."""
+        oldest = time.monotonic() - window
+        if len(table) > 1000:
+            for stale in [k for k, times in table.items() if k != key and (not times or times[-1] < oldest)]: del table[stale]
+        times = table.setdefault(key, deque())
+        while times and times[0] < oldest: times.popleft()
+        return times
+
     def limited(self, operation, limit):
         with self.server.rate_lock:
-            now = time.monotonic()
-            bucket = self.server.rates.setdefault(operation, deque())
-            while bucket and bucket[0] < now - 60: bucket.popleft()
-            if len(bucket) >= limit:
-                self.reply(429, {"error":"temporarily_unavailable"}, headers={"Retry-After":"60"})
-                return True
-            bucket.append(now)
-            return False
+            client = self.bucket(self.server.rates, (operation, self.client_key()), 60)
+            everyone = self.bucket(self.server.rates, (operation, None), 60)
+            refused = len(client) >= limit or len(everyone) >= limit * GLOBAL_FACTOR
+            if not refused:
+                client.append(time.monotonic())
+                everyone.append(time.monotonic())
+        if refused: self.reply(429, {"error":"temporarily_unavailable"}, headers={"Retry-After":"60"})
+        return refused
 
     def do_GET(self):
         try:
@@ -123,7 +163,7 @@ class Handler(master.MasterHandler):
                 self.reply(200, self.server.discovery[url.path])
             elif url.path == self.server.auth_path + '/authorize':
                 if self.limited('authorize', 30): return
-                request, browser = oauth.authorize(fields(url.query))
+                request, browser = oauth.authorize(fields(url.query), self.client_key(), self.client_address_text())
                 self.alert_owner(request)
                 cookie = '__Secure-nullink-oauth=' + browser + '; Secure; HttpOnly; SameSite=Lax; Max-Age=600; Path=' + self.server.auth_path
                 self.redirect(self.server.auth_path + '/pending?request=' + request, cookie)
@@ -203,6 +243,8 @@ class Handler(master.MasterHandler):
                 '<dt>Redirect</dt><dd class="small">' + html.escape(row['redirect']) + '</dd>'
                 '<dt>Client id</dt><dd class="small">' + html.escape(row['client']) + '</dd>'
                 '<dt>Request</dt><dd class="small">' + html.escape(row['id']) + '</dd>'
+                '<dt>Started</dt><dd>' + html.escape(et_time(row['created'])) + '</dd>'
+                '<dt>Started from IP</dt><dd class="small">' + html.escape(row['address'] or 'unknown') + '</dd>'
                 '<dt>Expires</dt><dd>' + html.escape(et_time(row['expires'])) + ' (in ' + str(left) + ' min)</dd></dl>')
         if not keys.credentials():
             body += ('<p>No passkey is enrolled yet. Approve from the root console with '
@@ -210,26 +252,30 @@ class Handler(master.MasterHandler):
         elif not keys.available:
             body += '<p>Passkey support is not installed on the server. Use the root console.</p>'
         else:
-            body += ('<p>Approve only a connection you started yourself.</p>'
+            body += ('<p>Approve only a connection you started yourself. Check that the Request ID above is the same as the one '
+                     'in the browser where you started it. If you cannot see that page, deny.</p>'
                      '<div class="buttons"><button id="approve" class="approve">Approve with fingerprint</button>'
                      '<button id="deny" class="deny">Deny</button></div><p id="status" role="status"></p>')
         return self.reply(200, page('Approve Nullink connection', body, {'mode': 'approve', 'request': row['id']}),
                           'text/html; charset=utf-8', csp=PASSKEY_CSP)
 
-    def passkey_failures(self, add=False):
+    def passkey_locked(self):
         with self.server.rate_lock:
-            now = time.monotonic()
-            bucket = self.server.passkey_failed
-            while bucket and bucket[0] < now - FAILURE_WINDOW: bucket.popleft()
-            if add: bucket.append(now)
-            return len(bucket)
+            return (len(self.bucket(self.server.passkey_failed, self.client_key(), FAILURE_WINDOW)) >= FAILURE_LIMIT
+                    or len(self.bucket(self.server.passkey_failed, None, FAILURE_WINDOW)) >= GLOBAL_FAILURE_LIMIT)
+
+    def passkey_failure(self, code):
+        with self.server.rate_lock:
+            self.bucket(self.server.passkey_failed, self.client_key(), FAILURE_WINDOW).append(time.monotonic())
+            if code in LIVE_CHALLENGE_FAILURES:
+                self.bucket(self.server.passkey_failed, None, FAILURE_WINDOW).append(time.monotonic())
 
     def passkey_post(self, name):
         if name not in PASSKEY_LIMITS or name == 'page': return self.reply(404, {'error': 'not_found'})
         if self.limited('passkey/' + name, PASSKEY_LIMITS[name]): return
         # Browser-only endpoints: same-origin fetch from the passkey page, JSON body.
         if self.headers.get('Origin') != self.server.passkeys.origin: return self.reply(403, {'error': 'origin'})
-        if name.endswith('/verify') and self.passkey_failures() >= FAILURE_LIMIT:
+        if name.endswith('/verify') and self.passkey_locked():
             return self.reply(429, {'error': 'too_many_failures'}, headers={'Retry-After': str(FAILURE_WINDOW)})
         size = int(self.headers.get('Content-Length', '0'))
         if not 0 < size <= 32768 or self.headers.get('Transfer-Encoding'): return self.reply(400, {'error': 'invalid_request'})
@@ -244,7 +290,7 @@ class Handler(master.MasterHandler):
             elif name == 'enroll/options': result = keys.enrollment_options(args.get('token'))
             else: result = keys.enrollment_verify(args.get('token'), args.get('credential'))
         except PasskeyError as exc:
-            if name.endswith('/verify') or exc.code == 'enrollment_invalid': self.passkey_failures(add=True)
+            if name.endswith('/verify') or exc.code == 'enrollment_invalid': self.passkey_failure(exc.code)
             return self.reply(exc.status, {'error': exc.code})
         return self.reply(200, result)
 
@@ -286,7 +332,7 @@ def configure(server, oauth, passkeys=None):
     server.passkeys = passkeys or Passkeys(oauth)
     server.rate_lock = threading.Lock()
     server.rates = {}
-    server.passkey_failed = deque()
+    server.passkey_failed = {}
     issuer, resource = urlsplit(oauth.issuer), urlsplit(oauth.resource)
     server.auth_path = issuer.path
     origin = issuer.scheme + '://' + issuer.netloc

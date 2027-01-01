@@ -644,23 +644,58 @@ def _registry_lines() -> list[bytes]:
         return []
 
 
+def _registry_tail() -> tuple[bytes, bool]:
+    """(last non-empty line, whether the file ends mid-line), without reading the whole registry."""
+    try:
+        with open(registry_file(), "rb") as f:
+            size, block = f.seek(0, os.SEEK_END), 65536
+            while True:
+                start = max(0, size - block)
+                f.seek(start)
+                raw = f.read()
+                body = raw.rstrip(b"\n")
+                if start == 0 or b"\n" in body:
+                    return body.rsplit(b"\n", 1)[-1], bool(raw) and not raw.endswith(b"\n")
+                block *= 2
+    except FileNotFoundError:
+        return b"", False
+
+
 def registry_append(kind: str, **fields) -> dict:
     with _lock:
-        lines = _registry_lines()
-        prev = sha256_hex(lines[-1]) if lines else "0" * 64
+        last, torn = _registry_tail()
+        prev = sha256_hex(last) if last else "0" * 64
         row = {"kind": kind, "ts": server.iso_now(), "t": int(time.time()), "prev": prev, **fields}
         row["h"] = sha256_hex(json.dumps(row, sort_keys=True, separators=(",", ":")).encode())
-        line = json.dumps(row, sort_keys=True, separators=(",", ":"))
+        line = json.dumps(row, sort_keys=True, separators=(",", ":")).encode() + b"\n"
         fd = os.open(str(registry_file()), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        try:
+            size = os.fstat(fd).st_size
+            data = b"\n" + line if torn else line  # never join a new row to a torn one
+            try:
+                while data:
+                    data = data[os.write(fd, data):]
+                os.fsync(fd)
+            except OSError:
+                try:
+                    os.ftruncate(fd, size)  # drop a partial row; not permitted once the file is chattr +a
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(fd)
         return row
 
 
 def registry_verify() -> bool:
     prev = "0" * 64
     for ln in _registry_lines():
-        row = json.loads(ln)
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            return False
+        if not isinstance(row, dict):
+            return False
         h = row.pop("h", None)
         if row.get("prev") != prev or h != sha256_hex(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()):
             return False
@@ -668,12 +703,63 @@ def registry_verify() -> bool:
     return True
 
 
+# Parsed registry. Rows only ever get appended, so a growing file is parsed from `end` on. `last` (the bytes just before
+# `end`) guards against a replaced file; anything else that changes the file means a full re-read.
+_reg_cache: dict = {"path": None, "stat": None, "end": 0, "last": b"", "devices": {}}
+_reg_alerted: set[str] = set()
+
+
 def devices() -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    for ln in _registry_lines():
+    with _lock:
+        path, c = registry_file(), _reg_cache
+        try:
+            with open(path, "rb") as f:
+                st = os.fstat(f.fileno())
+                key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                if c["path"] != path or c["stat"] != key:
+                    grown = c["path"] == path and c["stat"] and c["stat"][:2] == key[:2] and st.st_size > c["end"] > 0
+                    if grown:
+                        f.seek(c["end"] - len(c["last"]))
+                        grown = f.read(len(c["last"])) == c["last"]
+                    if not grown:
+                        c.update(end=0, last=b"", devices={})
+                        f.seek(0)
+                    raw = f.read()
+                    c["path"] = None  # stays invalid if applying the rows fails
+                    _registry_apply(c["devices"], raw.split(b"\n"))
+                    whole = raw.endswith(b"\n")
+                    c.update(path=path, stat=key, end=c["end"] + len(raw) if whole else 0,
+                             last=raw[-4096:] if whole else b"")
+        except FileNotFoundError:
+            c.update(path=None, stat=None, end=0, last=b"", devices={})
+        return {k: {**d, "flags": list(d["flags"])} for k, d in c["devices"].items()}
+
+
+def _registry_damaged(out: dict[str, dict], ln: bytes) -> None:
+    """An unreadable row may have been a revoke or a flag: hold every device known so far for review (no wipe).
+    A phone registered after the damage is not affected."""
+    for d in out.values():
+        if d["status"] == "active":
+            d["status"] = "flagged"
+            d["flags"].append("registry_damaged")
+    h = sha256_hex(ln)
+    if h not in _reg_alerted:
+        _reg_alerted.add(h)
+        server.vault_audit("registry_damaged", row_sha256=h)
+        alert(":rotating_light: *NullVault* device registry has an unreadable row. Phones registered before it are "
+              "locked for review (nothing is wiped). Check the registry, or revoke and re-register them.")
+
+
+def _registry_apply(out: dict[str, dict], lines: list[bytes]) -> None:
+    for ln in lines:
+        if not ln.strip():
+            continue
         try:
             r = json.loads(ln)
         except ValueError:
+            r = None
+        if not isinstance(r, dict):
+            _registry_damaged(out, ln)
             continue
         did = r.get("device_id")
         k = r.get("kind")
@@ -702,7 +788,6 @@ def devices() -> dict[str, dict]:
                 d["status"] = "flagged"; d["flags"].append(r.get("reason"))
             elif k == "revoke":
                 d["status"] = "revoked"
-    return out
 
 
 def device_by_token(token: str | None) -> dict | None:
@@ -793,6 +878,7 @@ def handle(h, method: str, path: str) -> None:
             return h._json(404, {"error": "not_found"})
         if int(h.headers.get("Content-Length") or 0) > grants.MAX_BODY:
             return h._json(413, {"error": "too_large"})
+        h.max_json_bytes = grants.MAX_BODY
         try:
             return grants.route(h, method, path)
         except LeaseKeyUnavailable:
@@ -807,10 +893,15 @@ def handle(h, method: str, path: str) -> None:
             return mod.route(h, method, path)
         except LeaseKeyUnavailable:
             return h._json(503, {"error": "lease_key_unavailable"})
+        except ext.StoreUnavailable as e:
+            return _store_unavailable(h, e)
     if path == "/api/vault/links":
         if not ext.links_enabled():
             return h._json(404, {"error": "not_found"})
-        return _admin_links(h, ext)
+        try:
+            return _admin_links(h, ext)
+        except ext.StoreUnavailable as e:
+            return _store_unavailable(h, e)
     if int(h.headers.get("Content-Length") or 0) > MAX_BODY and not path.endswith("/chunk"):
         return h._json(413, {"error": "too_large"})
     try:
@@ -832,11 +923,19 @@ def handle(h, method: str, path: str) -> None:
         return h._json(503, {"error": "lease_key_unavailable"})
     except server.VaultKeyUnavailable:
         return h._json(503, {"error": "vault_key_unavailable"})
+    except ext.StoreUnavailable as e:
+        return _store_unavailable(h, e)
     except server.VaultIntegrityError:
         server.vault_audit("nullvault_integrity_error", path=path)
         return h._json(500, {"error": "vault_integrity"})
     except server.VaultAddOnly:
         return h._json(409, {"error": "add_only", "message": "Imported entries are add-only: they cannot be edited or deleted."})
+
+
+def _store_unavailable(h, e):
+    server.vault_audit("store_unavailable", file=str(e))
+    return h._json(503, {"error": "store_unavailable",
+                         "message": "A vault file on the server cannot be read. Nothing was changed."})
 
 
 def _ctx(h):
@@ -1523,9 +1622,12 @@ def main(argv):
         import nullvault_ext as ext
         me = sys.modules[__name__]
         e2e.bind(me, server); ext.bind(me, server)
+        try:
+            hd, inv = e2e.header(), e2e.legacy_inventory(ext)
+        except ext.StoreUnavailable as e:
+            print(f"refused: {e} exists but cannot be read")
+            return 2
         if args.cmd == "e2e-status":
-            inv = e2e.legacy_inventory(ext)
-            hd = e2e.header()
             print(f"e2e header: {'yes (vk_id ' + hd['vk_id'][:8] + '…, gen ' + str(hd.get('gen')) + ')' if hd else 'no'}")
             print(f"legacy entries: {len(inv['legacy_entries'])} (awaiting confirm: {len(inv['pending_confirm'])}), "
                   f"legacy notes: {len(inv['legacy_notes'])}, retired marker: {e2e.retired_marker().exists()}")

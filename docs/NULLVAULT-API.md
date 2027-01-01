@@ -191,6 +191,8 @@ cleared before each request; nothing is logged or stored.
 Append-only JSONL, mode 600, dir 700, hash-chained: every row has `prev` (SHA-256 of the previous
 raw line, `"0"*64` for the first) and `h` (SHA-256 of the row without `h`). Row kinds: `register`,
 `refused`, `sync_report`, `write`, `flag`, `revoke`. Device state is rebuilt by replaying the file.
+An unreadable row may hide a revoke, so every phone registered before it shows as `flagged` (`registry_damaged`): refused,
+never wiped. Repair the row, or revoke and re-register the phone. `nullvault.py verify` reports a broken registry.
 At deploy time (John's decision 6) the file is made `chattr +a`; not done by the PR.
 
 ## 7. Alerts
@@ -239,6 +241,7 @@ Flags (default OFF, under `NULLVAULT_ENABLED=1`): `NULLVAULT_STATUS=1`, `NULLVAU
 ### Notes (`NULLVAULT_NOTES`)
 - Signed write `kind: "note"`, `op: create|update|delete`, `note: {id, project_id, title, body}`, optional `base_updated_at` (409 + current note). Project must exist (404 `project_not_found`). Caps: 1000 notes, 64 KB body.
 - `data/nullvault/notes.json` holds `{id, project_id, enc, created_at, updated_at}`; `enc` is the vault-key AES-256-GCM ciphertext of `{title, body}` (AAD bound to the note id). A tampered record answers 500 `vault_integrity`.
+- If `e2e.json`, `links.json`, `projects.json` or `notes.json` exists but cannot be read, routes that need it answer 503 `store_unavailable` and nothing is overwritten. `links.json.bak` and `projects.json.bak` hold the previous version (notes have none, so deleted notes stay deleted).
 - Sync response gains `notes: [...]` (decrypted, to the attested device only). Deleting a project deletes its notes.
 
 ## v4 additions (2026-11-12): Chat, Approvals, Quick actions
@@ -293,6 +296,7 @@ of the scoped token `nvgt_…`. The raw token is returned once, at claim, and is
 - `POST /api/vault/grant/target/pair` signed, purpose `target_pair`. Payload field `grant_target`:
   `{target_kind, target_pub_x, target_pub_sig, kid, label, host?, os_user?, app_or_ext_id?, import_key?}`.
   `import_key` is the phone X25519 publication (`{v:1, alg:"X25519", pub, kid}`), same shape as bot-import.
+  A new key is stored with the signed pairing envelope, audited and alerted like `/import/key`; an unchanged key is left alone.
   `200 {"ok":true,"target_id":"nvt-…"}`. Errors: `400 bad_target` / `bad_import_key`, `409 target_cap` / `already_paired` / `no_import_key`.
 - `GET /api/vault/grant/target/list` -> `{targets:[{target_id, kind, label, host, kid, target_pub_x, target_pub_sig, status, created_at, last_used_at}], cap:15}`.
   Never returns token hashes.
@@ -327,7 +331,9 @@ Revoking or flagging the owning phone immediately revokes its targets, deletes p
   `{status:"denied"}` after a phone deny; `404` when expired, fetched, or unknown.
 - `POST /api/vault/grant/result` body `{request_id?, grant_id?, outcome, sealed?}`.
   `outcome` is one of `filled|typed|denied|expired|failed|mismatch|approved`. Optional `sealed` is a context blob for the phone.
-  `201 {"ok":true,"result_id"}`.
+  `201 {"ok":true,"result_id"}`. A supplied request or grant must belong to this target (`404 not_found`), and each grant takes
+  one result (`409 result_exists`). Limits per target: 60 posts per 10 min (`429 rate_limited`) and 32 stored results
+  (`429 too_many_results`; the phone's ack, or expiry after about an hour, frees space).
 
 ### ntfy wake (NVT-03, optional)
 

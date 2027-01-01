@@ -221,10 +221,12 @@ def verify_publication(k: dict) -> bool:
         if not nv.verify_sig(pub, raw, base64.b64decode(k["signature"])):
             return False
         p = json.loads(raw)
-        ik = p.get("import_key") or {}
-        return (p.get("purpose") == "import_key" and p.get("device_id") == k["device_id"] and ik.get("pub") == k["pub"]
+        # Grant pairing may publish the same key inside its own K_dev-signed envelope.
+        ik = (p.get("grant_target") or {}).get("import_key") if p.get("purpose") == "target_pair" else p.get("import_key")
+        ik = ik or {}
+        return (p.get("purpose") in ("import_key", "target_pair") and p.get("device_id") == k["device_id"] and ik.get("pub") == k["pub"]
                 and ik.get("kid") == k["kid"] == kid_of(base64.b64decode(k["pub"])))
-    except (KeyError, TypeError, ValueError, binascii.Error):
+    except (KeyError, TypeError, AttributeError, ValueError, binascii.Error):
         return False
 
 
@@ -316,6 +318,26 @@ def keys_for_submitters() -> list[dict]:
     return out
 
 
+def valid_import_key(ik: dict) -> bool:
+    pub = _b64(ik.get("pub"), 32, 32)
+    return ik.get("v") == 1 and ik.get("alg") == "X25519" and pub is not None and ik.get("kid") == kid_of(pub)
+
+
+def store_key(h, did: str, ik: dict, envelope: dict) -> None:
+    """Save a validated key with the signed envelope that published it, then audit and alert."""
+    with _lock:
+        keys = published()
+        prev = keys.get(did)
+        keys[did] = {"kid": ik["kid"], "pub": ik["pub"], "payload": str(envelope.get("payload") or ""),
+                     "signature": str(envelope.get("signature") or ""), "published_at": int(time.time())}
+        server._atomic_write_json(keys_file(), keys)
+    ip, ua = nv._ctx(h)
+    _audit("import_key_published", device=did, kid=ik["kid"], rotated=bool(prev and prev["kid"] != ik["kid"]), ip=ip, ua=ua)
+    if not prev or prev["kid"] != ik["kid"]:
+        nv.alert(f"NullVault: phone {did[:12]} published a {'new ' if prev else ''}import key ({ik['kid']}). "
+                 "Bots can now send it sealed imports.")
+
+
 def _publish(h):
     body = ext.capture_body(h)
     r = nv._verify_device_request(h, "import_key")
@@ -323,21 +345,9 @@ def _publish(h):
         return
     d, p, _att, _pin = r
     ik = p.get("import_key") if isinstance(p.get("import_key"), dict) else {}
-    pub = _b64(ik.get("pub"), 32, 32)
-    if ik.get("v") != 1 or ik.get("alg") != "X25519" or pub is None or ik.get("kid") != kid_of(pub):
+    if not valid_import_key(ik):
         return h._json(400, {"error": "bad_import_key"})
-    did = d["device_id"]
-    with _lock:
-        keys = published()
-        prev = keys.get(did)
-        keys[did] = {"kid": ik["kid"], "pub": ik["pub"], "payload": str(body.get("payload") or ""),
-                     "signature": str(body.get("signature") or ""), "published_at": int(time.time())}
-        server._atomic_write_json(keys_file(), keys)
-    ip, ua = nv._ctx(h)
-    _audit("import_key_published", device=did, kid=ik["kid"], rotated=bool(prev and prev["kid"] != ik["kid"]), ip=ip, ua=ua)
-    if not prev or prev["kid"] != ik["kid"]:
-        nv.alert(f"NullVault: phone {did[:12]} published a {'new ' if prev else ''}import key ({ik['kid']}). "
-                 "Bots can now send it sealed imports.")
+    store_key(h, d["device_id"], ik, body)
     return h._json(200, {"ok": True, "kid": ik["kid"]})
 
 

@@ -98,7 +98,7 @@ _UNIT = re.compile(r"^[A-Za-z0-9@_.:-]{1,80}$")
 _lock = threading.RLock()
 _cache: dict = {"t": 0.0, "data": None}
 _tls_cache: dict = {"t": 0.0, "certs": []}
-_mon: dict = {"state": {}, "last_alert": {}, "fails": {}, "alerted": set(), "thread": None}
+_mon: dict = {"state": {}, "last_alert": {}, "fails": {}, "alerted": set(), "pending": set(), "thread": None}
 _snap: dict = {"basic": None, "privileged": {}}   # latest stored card, also written to status_snapshot.json
 _sched: dict = {"last": {}, "fail": {}, "refreshing": False}
 _sched_lock = threading.Lock()
@@ -367,7 +367,8 @@ def monitor_tick(now: float | None = None) -> list[str]:
     """One check. Alerts on active -> not-active (and back), and disk crossing DISK_ALERT_PCT. Returns texts sent.
 
     ok=None (check_failed) leaves the stored state alone and never alerts. DOWN needs DOWN_CONFIRM consecutive real
-    failed readings after a known-ok state; "is back" is sent only after a DOWN alert actually went out."""
+    failed readings after a known-ok state; a DOWN held back by ALERT_GAP is retried while the item
+    stays down; "is back" is sent only after a DOWN alert actually went out."""
     now = now or time.time()
     sent = []
     import nullvault_ext as ext
@@ -377,6 +378,7 @@ def monitor_tick(now: float | None = None) -> list[str]:
         items["disk:" + dk["mount"]] = (dk["pct"] < DISK_ALERT_PCT, f"{dk['pct']}% used")
     with _lock:
         fails, alerted = _mon.setdefault("fails", {}), _mon.setdefault("alerted", set())
+        pending = _mon.setdefault("pending", set())  # confirmed DOWN, alert not sent yet
         for key, (ok, detail) in items.items():
             if ok is None:
                 continue  # the check failed, not the unit: no state change, no alert
@@ -384,6 +386,7 @@ def monitor_tick(now: float | None = None) -> list[str]:
             prev = _mon["state"].get(key)
             if ok:
                 fails[key] = 0
+                pending.discard(key)
                 _mon["state"][key] = True
                 if key in alerted:
                     alerted.discard(key)
@@ -394,12 +397,15 @@ def monitor_tick(now: float | None = None) -> list[str]:
             fails[key] = fails.get(key, 0) + 1
             if prev is None:
                 _mon["state"][key] = False  # first sighting is the baseline; only transitions alert
+                pending.discard(key)
                 continue
-            if prev is False or fails[key] < DOWN_CONFIRM:
-                continue  # already down, or not confirmed yet (state stays ok until confirmed)
+            if prev is False and key not in pending or fails[key] < DOWN_CONFIRM:
+                continue  # already down and reported, or not confirmed yet (state stays ok until confirmed)
             _mon["state"][key] = False
+            pending.add(key)
             text = f":red_circle: NullVault status: *{what}* on {label} is DOWN ({detail})"
             if _send(key + ":down", text, now):
+                pending.discard(key)
                 alerted.add(key)
                 sent.append(text)
     return sent

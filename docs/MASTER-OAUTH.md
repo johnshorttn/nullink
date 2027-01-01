@@ -45,9 +45,11 @@ There are no per-user or read-only OAuth roles in this version.
 - A revocation endpoint and console `revoke-all` command are provided.
 - OAuth logs omit URLs, headers, query strings and tokens. The browser page
   disables framing and referrer disclosure. All OAuth responses use no-store.
-- Single-process global limits: 30 authorizations/minute, 120 POST requests per
-  OAuth endpoint/minute; at most 100 live approval requests. Public endpoints
-  can still be denial-of-service targets; front-proxy protections may be needed.
+- Single-process limits per client IP (IPv6 per /64): 30 authorizations/minute, 120
+  POST requests per OAuth endpoint/minute, 5 undecided approval requests. All clients
+  together: ten times those rates and 300 undecided requests. The client IP is the last
+  X-Forwarded-For hop, trusted only from the local proxy. A distributed source can
+  still exhaust the global limits; front-proxy protections may be needed.
 
 This is a deliberately narrow first-party authorization implementation, not a
 certified OAuth server or a replacement for an organization identity provider.
@@ -163,7 +165,10 @@ owner alert endpoint in `server.py` (`POST /api/admin/oauth-alert`).
   after typed `ENROLL` + `CONFIRM` with matching codes on phone and console.
 - Audit: `audit` table in the OAuth SQLite DB, hash-chained, UPDATE/DELETE blocked by triggers; the gateway also
   writes each record to the journal (`journalctl -u nullink-oauth-gateway | grep nullink-oauth-audit`).
-- Limits: page 60/min, options 20/min, verify 10/min, enroll 6/min (per process); 5 failed verifications in
-  10 minutes lock the verify endpoints for 10 minutes. Owner alerts: 20/hour.
+- Limits per client IP: page 60/min, options 20/min, verify 10/min, enroll 6/min (all clients together: ten times
+  that); 5 failed verifications in 10 minutes lock the verify endpoints for that client. 100 failures that used a
+  live server-issued challenge lock them for everyone. Owner alerts: 20/hour.
+- The approval page shows when and from which IP the request was started. Compare its Request ID with the one in
+  the browser where you started the connection.
 - Alert: on each new authorization request (only once a passkey is enrolled) the gateway asks Nullink
   (localhost) to Slack-DM the owner with the fixed approval link; enrollment/removal also DM the owner.

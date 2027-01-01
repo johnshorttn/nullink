@@ -554,6 +554,30 @@ def _new_version_id() -> str:
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(8)
 
 
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_new(path: Path, blob: bytes) -> None:
+    """Publish a complete, synced file at `path`. Raises FileExistsError rather than overwriting."""
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(blob)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    _fsync_dir(path.parent)
+    _fsync_dir(path.parent.parent)
+
+
 def put_backup(set_name: str, payload_json: str, sha256: str, note: str | None = None) -> dict:
     set_dir = _safe_set_dir(set_name)
     if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
@@ -588,16 +612,12 @@ def put_backup(set_name: str, payload_json: str, sha256: str, note: str | None =
                 "payload_json": payload_json,
             }
             blob = _encrypt(key, set_name, version_id, json.dumps(record, separators=(",", ":")).encode("utf-8"))
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             try:
-                fd = os.open(path, flags, 0o600)
+                _write_new(path, blob)
             except FileExistsError:
                 continue
-            try:
-                os.write(fd, blob)
-            finally:
-                os.close(fd)
-            os.chmod(path, 0o600)
+            except OSError:
+                raise BackupError("could not store the backup") from None
             _record_write()
             return {
                 "version_id": version_id,

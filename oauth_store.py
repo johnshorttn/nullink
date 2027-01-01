@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlencode
 
 SCOPE = 'nullink:admin'
+MAX_PENDING = 300            # live undecided requests, all sources
+MAX_PENDING_PER_SOURCE = 5
 TTY_ACTIONS = ('approve', 'enroll-passkey', 'remove-passkey')
 
 AUDIT_SCHEMA = '''
@@ -26,6 +28,7 @@ AUDIT_SCHEMA = '''
   CREATE TABLE IF NOT EXISTS passkey_enrollments(id TEXT PRIMARY KEY, token TEXT UNIQUE, expires REAL,
     state TEXT, credential TEXT, created REAL);
   CREATE TABLE IF NOT EXISTS passkey_counters(credential TEXT PRIMARY KEY, count INTEGER);
+  CREATE TABLE IF NOT EXISTS request_sources(request TEXT PRIMARY KEY, source TEXT, address TEXT);
 '''
 AUDIT_FIELDS = ('ts', 'event', 'method', 'request', 'client', 'redirect', 'credential', 'detail')
 
@@ -125,7 +128,8 @@ class Store:
                 'token_endpoint_auth_method': 'none', 'grant_types': ['authorization_code', 'refresh_token'],
                 'response_types': ['code']}
 
-    def authorize(self, args):
+    def authorize(self, args, source=None, address=None):
+        """source groups requests for the per-client cap; address is shown to the owner."""
         required = ['client_id', 'redirect_uri', 'state', 'code_challenge', 'resource', 'response_type', 'scope']
         if any(not isinstance(args.get(k), str) or not args[k] for k in required):
             raise OAuthError('invalid_request')
@@ -141,23 +145,31 @@ class Store:
             if not client or client['redirect'] != args['redirect_uri']: raise OAuthError('invalid_client')
             db.execute('DELETE FROM requests WHERE expires<?', (time.time(),))
             db.execute('DELETE FROM codes WHERE expires<?', (time.time(),))
-            if db.execute('SELECT count(*) FROM requests').fetchone()[0] >= 100:
+            db.execute('DELETE FROM request_sources WHERE request NOT IN (SELECT id FROM requests)')
+            if db.execute("SELECT count(*) FROM requests WHERE decision='pending'").fetchone()[0] >= MAX_PENDING:
+                raise OAuthError('temporarily_unavailable')
+            if source and db.execute("SELECT count(*) FROM requests r JOIN request_sources s ON s.request=r.id "
+                                     "WHERE s.source=? AND r.decision='pending'", (source,)).fetchone()[0] >= MAX_PENDING_PER_SOURCE:
                 raise OAuthError('temporarily_unavailable')
             request, browser = secrets.token_hex(16), secrets.token_urlsafe(32)
             db.execute('INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?)',
                        (request, args['client_id'], args['redirect_uri'], args['state'], args['code_challenge'],
                         digest(browser), time.time() + 600, 'pending', time.time()))
+            if source:
+                db.execute('INSERT INTO request_sources VALUES(?,?,?)', (request, source, address or source))
         return request, browser
 
     def pending(self):
         with self.db() as db:
-            return [dict(r) for r in db.execute('SELECT id,client,redirect,expires,decision FROM requests WHERE expires>? AND decision=?', (time.time(), 'pending'))]
+            return [dict(r) for r in db.execute('SELECT r.id,r.client,r.redirect,r.expires,r.decision,r.created,s.address FROM requests r '
+                                                    'LEFT JOIN request_sources s ON s.request=r.id WHERE r.expires>? AND r.decision=?', (time.time(), 'pending'))]
 
     def pending_request(self, request):
         """The live pending request with this id, or None."""
         if not isinstance(request, str) or not re.fullmatch(r'[0-9a-f]{32}', request): return None
         with self.db() as db:
-            row = db.execute("SELECT id,client,redirect,expires,created,decision FROM requests WHERE id=? AND decision='pending' AND expires>?",
+            row = db.execute("SELECT r.id,r.client,r.redirect,r.expires,r.created,r.decision,s.address FROM requests r "
+                             "LEFT JOIN request_sources s ON s.request=r.id WHERE r.id=? AND r.decision='pending' AND r.expires>?",
                              (request, time.time())).fetchone()
             return dict(row) if row else None
 

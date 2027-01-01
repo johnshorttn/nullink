@@ -1,5 +1,10 @@
 # Replace only the apex block; keep every other domain and service block.
 nullverse.cloud {
     header Cache-Control "no-store"
+    # JSON endpoints reachable before login. Uploads use other paths and need larger bodies.
+    @nullink_prelogin path /api/auth/verify /api/guest/request /api/auth/guest/redeem /api/phone/pair
+    request_body @nullink_prelogin {
+        max_size 1MB
+    }
     reverse_proxy 127.0.0.1:8766
 }
