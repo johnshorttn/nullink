@@ -38,6 +38,16 @@ class MigrationStaticTests(unittest.TestCase):
         self.assertIn(chain.CENTRAL_GENESIS.hex(), SQL)
         self.assertEqual(chain.CENTRAL_GENESIS, hashlib.sha256(b"nullaudit/central-genesis/v1").digest())
 
+    def test_004_compares_every_projected_column(self):
+        from nullaudit.collector.store import EVENT_COLS
+        sql = (Path(__file__).resolve().parent.parent / "nullaudit/sql/004_projected_columns_guard.sql").read_text()
+        self.assertNotRegex(sql, r"(?i)\bGRANT\b")
+        self.assertIn("CREATE TRIGGER events_columns BEFORE INSERT ON audit.events", sql)
+        # checked by audit.check_chain(), or not derivable from the canonical text
+        elsewhere = {"ingest_seq", "event_id", "server_seq", "prev_hash", "entry_hash", "central_prev_hash", "central_hash",
+                     "central_meta", "canonical", "source_sig", "clock_skew_ms"}
+        self.assertEqual(set(re.findall(r"THEN '(\w+)' END", sql)), set(EVENT_COLS) - elsewhere)
+
     def test_no_passwords_in_sql(self):
         self.assertNotRegex(ROLES_SQL + SQL, r"(?i)PASSWORD\s+'")
         self.assertIn("audit_reader", ROLES_SQL)
@@ -72,6 +82,17 @@ class LivePostgresRoleTests(unittest.TestCase):  # pragma: no cover - needs a th
         col = Collector(ingest)
         a = Agent({"server_id": sid}, key, spool=Spool(":memory:", sid, key), transport=LocalTransport(col, sid))
         a.submit({"action": "job.started", "actor_id": "forge"})
+        self.assertEqual(a.ship_once()["shipped"], 1)
+        # 004: the ingest role cannot insert a validly signed entry with a forged column
+        insert = ingest._insert_event
+        ingest._insert_event = lambda cur, row: insert(cur, {**row, "summary": "forged"})
+        a.submit({"action": "job.finished", "actor_id": "forge", "summary": "real"})
+        with self.assertRaises(psycopg.Error):
+            a.ship_once()
+        ingest._insert_event = insert
+        # jsonb refuses NUL: one such entry would block every later one from this server
+        a.submit({"action": "job.started", "actor_id": "forge", "tags": ["a\x00b"], "native": {"hash": "c\x00d"},
+                  "source": "s\x00t", "details": {"k\x00ey": "v\x00", "sur\ud800": "x\udfff"}})
         self.assertEqual(a.ship_once()["shipped"], 1)
         with psycopg.connect(d["INGEST"]) as c:
             for stmt in ("UPDATE audit.events SET summary='x'", "DELETE FROM audit.events",
@@ -292,6 +313,22 @@ class PostgresReconnectTests(unittest.TestCase):
 
 @unittest.skipUnless(_dsns(), "no throwaway Postgres configured (NULLAUDIT_TEST_PG_DSN_*) or psycopg missing")
 class LivePostgresReconnectTests(unittest.TestCase):
+    def test_statement_timeout_keeps_the_session(self):
+        from nullaudit.collector.store import PostgresStore, is_query_failure
+
+        store = PostgresStore(_dsns()["READER"])
+        try:
+            conn = store.conn
+            conn.execute("SET statement_timeout = '50ms'")
+            conn.commit()
+            with self.assertRaises(Exception) as cm:
+                store._fetchall("SELECT pg_sleep(2)")
+            self.assertTrue(is_query_failure(cm.exception), repr(cm.exception))
+            self.assertIs(store.conn, conn)
+            self.assertEqual(store._fetchone("SELECT 1 AS x"), {"x": 1})
+        finally:
+            store.conn.close()
+
     def test_closed_and_terminated_connection_resumes_without_duplicating(self):
         import time
 

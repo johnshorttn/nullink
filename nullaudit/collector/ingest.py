@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 
 from nullaudit import chain, keys
@@ -21,6 +22,8 @@ from nullaudit.event import Roles
 from nullaudit.redact import Redactor
 
 log = logging.getLogger("nullaudit.collector")
+# The agent retries a refused batch forever; record the same broken chain once per hour, not per retry.
+_MISMATCH_EVENT_SEC = 3600.0
 
 
 class IngestError(Exception):
@@ -51,6 +54,7 @@ class Collector:
         # Re-entrant: recording an acknowledged chain break ships the collector's own chain
         # (LocalTransport -> ingest_batch) while a server's batch is being checked.
         self._lock = threading.RLock()
+        self._mismatch_at: dict[str, float] = {}
         self.internal = None  # an Agent for the collector's own chain (set by service.py)
         self.break_auth_dir: str | None = None  # root-owned chain-break authorizations (service.py)
         self.break_auth_owner_uid = 0
@@ -138,6 +142,7 @@ class Collector:
             new = [p for p in parsed if p[0] > head_seq]
             if new and new[0][4] != head_hash:
                 if not self._acknowledged_break(server_id, new[0][0], head_hash, new[0][4], new[0][3]):
+                    self._report_prev_mismatch(server_id, new[0][0], head_hash, new[0][4])
                     raise IngestError(409, "prev_hash_mismatch", expected_next_seq=head_seq + 1)
             for i in range(1, len(new)):
                 if new[i][4] != new[i - 1][3]:
@@ -253,6 +258,21 @@ class Collector:
             self.alert("secret-suspected", {"server_id": server_id})
 
     # ---- collector's own chained events ----
+    def _report_prev_mismatch(self, server_id: str, seq: int, expected: bytes, actual: bytes) -> None:
+        now = time.monotonic()
+        last = self._mismatch_at.get(server_id)
+        if last is not None and now - last < _MISMATCH_EVENT_SEC:
+            return
+        log.error("prev_hash_mismatch on %s at seq %s: nothing from this server is accepted until it is resolved",
+                  server_id, seq)
+        if server_id != getattr(self.internal, "server_id", None):  # its own broken chain cannot carry the report
+            self._internal_event("integrity.prev_hash_mismatch", server_id,
+                                 f"Server {server_id} sent seq {seq} that does not link to the stored entry before it.",
+                                 {"seq_from": seq, "expected_prev_hash": expected.hex(), "actual_prev_hash": actual.hex()},
+                                 ["tamper-suspected", "chain-mismatch"])
+        self.alert("prev_hash_mismatch", {"server_id": server_id, "seq": seq})
+        self._mismatch_at[server_id] = now
+
     def _internal_event(self, action: str, server_id: str, summary: str, details: dict, tags: list[str]) -> None:
         if self.internal is None:
             log.warning("%s on %s (no internal chain configured)", action, server_id)

@@ -15,7 +15,7 @@ Endpoints (GET unless noted, prefix /api/v1):
            &actor_kind=&integrity=&destructive=1&from=&to=&day=YYYY-MM-DD&limit=&cursor=&dir=&view=cards|rows
   /events/{event_id}      full card (sections + full details + raw canonical + integrity check)
   /jobs/{job_id}/timeline   /actors/{actor}/events   /days/{YYYY-MM-DD}
-  /servers  /tags  /integrity  /export?format=ndjson|csv (+same filters)
+  /servers  /tags  /integrity  /export?format=ndjson|csv (+same filters, &cursor= continues a truncated export)
   /stream   SSE; id = ingest_seq; resumes with Last-Event-ID or ?since=
   POST /events/{event_id}/tags {"tag": "..."}     DELETE /events/{event_id}/tags/{tag}   (John only)
   GET  /events/{id}?full=1   the FULL entry (intact Caddy query): John always; a bot only with an approved,
@@ -47,13 +47,14 @@ from nullaudit import chain
 from nullaudit.api.cards import card, et_day_range, integrity_of, public_canonical, restricted_of
 from nullaudit.api.fullaccess import DEFAULT_MINUTES, FullAccessRegistry
 from nullaudit.api.readers import NAME_RE as BOT_RE, ReaderRegistry
-from nullaudit.collector.store import TAG_RE, StoreUnavailable, is_connection_error
+from nullaudit.collector.store import TAG_RE, StoreUnavailable, decode_cursor, is_connection_error, is_query_failure
 from nullaudit.redact import Redactor
 
 log = logging.getLogger("nullaudit.api")
 STATIC = Path(__file__).resolve().parent / "static"
 FILTER_KEYS = ("q", "actor", "server", "action", "action_prefix", "result", "job_id", "project", "source",
                "actor_kind", "integrity", "session_id")
+EXPORT_MAX_ROWS = 20000
 
 
 class Api:
@@ -98,15 +99,13 @@ class Api:
         return None
 
     def record_read(self, who: dict, what: str, params: dict) -> bool:
-        """Log a read as an audit event. Identical reads within 60 s are logged once."""
+        """Log a read as an audit event. Identical reads within 60 s are logged once; only a read that
+        was really recorded counts, so a refused read stays refused when it is retried."""
         key = (who["actor"], what, json.dumps(params, sort_keys=True))
         now = time.time()
         with self._rlock:
             if now - self._recent.get(key, 0) < 60:
                 return True
-            self._recent[key] = now
-            if len(self._recent) > 5000:
-                self._recent = {k: v for k, v in self._recent.items() if now - v < 60}
         if not self.audit_submit:
             return who["kind"] not in self.require_read_audit_kinds
         res = self.audit_submit({
@@ -117,6 +116,11 @@ class Api:
             "summary": f"{who['actor']} read the audit log ({what})",
             "details": {"filter": params, "via": who["via"]}, "tags": ["audit-read"]})
         ok = bool(res and res.get("ok"))
+        if ok:
+            with self._rlock:
+                self._recent[key] = now
+                if len(self._recent) > 5000:
+                    self._recent = {k: v for k, v in self._recent.items() if now - v < 60}
         return ok or who["kind"] not in self.require_read_audit_kinds
 
     def record_write(self, who: dict, action: str, seq: int, tag: str) -> bool:
@@ -313,13 +317,13 @@ class Api:
         asks_reads = (qs.get("include_reads") or ["0"])[0] == "1" or str(f.get("action_prefix") or "").startswith("audit.read") \
             or any(str(a).startswith("audit.read") for a in (f.get("action") or []))
         if not asks_reads:
-            f = {**f, "exclude_action_prefix": "audit.read"}  # read-audit rows are hidden unless asked for
+            f = {**f, "exclude_action_prefix": "audit.read."}  # read-audit rows are hidden unless asked for
         res = self.store.query(f, limit=int((qs.get("limit") or ["50"])[0] or 50),
                                cursor=(qs.get("cursor") or [None])[0], direction=(qs.get("dir") or ["desc"])[0])
         view = (qs.get("view") or ["cards"])[0]
         if view == "rows":
-            items = [{k: v for k, v in r.items() if k not in ("canonical", "central_meta") and not isinstance(v, bytes)}
-                     for r in res["items"]]
+            items = [{**{k: v for k, v in r.items() if k not in ("canonical", "central_meta") and not isinstance(v, bytes)},
+                      "integrity_ok": integrity_of(r)["ok"]} for r in res["items"]]
         else:  # lists never reveal the intact block, not even to John (he opens one entry to see it)
             items = [self._card(r, full=(qs.get("full") or ["1"])[0] == "1") for r in res["items"]]
         return {"items": items, "next_cursor": res["next_cursor"], "head": res["head"]}
@@ -341,6 +345,10 @@ class Api:
         rows = self.store.chain_rows(max(1, head - recent + 1), head)
         start_prev = rows[0]["central_prev_hash"] if rows else None
         res = chain.verify_central_chain(rows, start_prev=start_prev, start_seq=rows[0]["ingest_seq"] if rows else 1)
+        if res["ok"] and rows:
+            cols = self.store.check_columns(rows[0]["ingest_seq"], rows[-1]["ingest_seq"])
+            if not cols["ok"]:
+                res = {"ok": False, "checked": cols["checked"], "broken_at": cols["broken_at"], "reason": cols["reason"]}
         cp = self.store.latest_checkpoint()
         if cp:
             cp = {"checkpoint_id": cp["checkpoint_id"], "created_at": cp["created_at"], "central_seq": cp["central_seq"],
@@ -348,16 +356,44 @@ class Api:
         return {"central_seq": head, "central_head": h.hex(), "recent_check": res, "latest_checkpoint": cp,
                 "servers": self.store.servers_overview()}
 
-    def export(self, f: dict, fmt: str, full: bool = False) -> tuple[bytes, str]:
-        rows, cur = [], None
-        while len(rows) < 20000:
-            res = self.store.query(f, limit=200, cursor=cur, direction="asc")
+    def _verify_export(self, rows: list[dict], start: int, whole_log: bool, complete: bool, head: tuple[int, bytes]) -> str:
+        """Filtered rows can only be checked one by one. "chain ok" is kept for an unfiltered range whose
+        central links were verified (and, when complete, that reaches the head seen before reading)."""
+        bad = next((r["ingest_seq"] for r in rows if not integrity_of(r)["ok"]), None)
+        if bad is not None:
+            return f"{'chain' if whole_log else 'entry'} broken at seq {bad}"
+        if not whole_log:
+            return "entry hashes ok"
+        prev = None
+        if start > 1:
+            before = self.store.chain_rows(start - 1, start - 1)
+            if not before:
+                return f"chain broken at seq {start - 1}"
+            prev = before[0]["central_hash"]
+        res = chain.verify_central_chain(rows, start_prev=prev, start_seq=start)
+        if not res["ok"]:
+            return f"chain broken at seq {res['broken_at']}"
+        head_seq, head_hash = head
+        if complete and head_seq >= start:
+            at_head = next((r for r in reversed(rows) if r["ingest_seq"] == head_seq), None)
+            if at_head is None or bytes(at_head["central_hash"]) != bytes(head_hash):
+                return f"chain broken at seq {head_seq}"
+        return "chain ok"
+
+    def export(self, f: dict, fmt: str, full: bool = False, cursor: str | None = None) -> tuple[bytes, str]:
+        after = decode_cursor(cursor)
+        if cursor and (after is None or after < 0):
+            raise ValueError("bad cursor")
+        head = self.store.central_head()
+        rows, cur = [], cursor or None
+        while True:
+            res = self.store.query(f, limit=min(200, EXPORT_MAX_ROWS - len(rows)), cursor=cur, direction="asc")
             rows.extend(res["items"])
             cur = res["next_cursor"]
-            if not cur:
+            if not cur or len(rows) >= EXPORT_MAX_ROWS:
                 break
-        bad = [r["ingest_seq"] for r in rows if chain.entry_hash(r["canonical"]) != bytes(r["entry_hash"])]
-        verify = "chain ok" if not bad else f"chain broken at seq {bad[0]}"
+        verify = self._verify_export(rows, (after or 0) + 1, not f, not cur, head)
+        trailer = {"verification": verify, "count": len(rows), "truncated": bool(cur), "next_cursor": cur}
         if fmt == "csv":
             buf = io.StringIO()
             w = csv.writer(buf)
@@ -367,8 +403,9 @@ class Api:
             for r in rows:
                 w.writerow([r.get(c) for c in cols])
             w.writerow([f"# {verify}"])
+            w.writerow([f"# truncated: {'true' if cur else 'false'}" + (f"; next_cursor: {cur}" if cur else "")])
             return buf.getvalue().encode(), "text/csv; charset=utf-8"
-        lines = [(r["canonical"] if full else public_canonical(r["canonical"])) for r in rows] + [json.dumps({"verification": verify, "count": len(rows)})]
+        lines = [(r["canonical"] if full else public_canonical(r["canonical"])) for r in rows] + [json.dumps(trailer)]
         return ("\n".join(lines) + "\n").encode(), "application/x-ndjson"
 
 
@@ -384,6 +421,14 @@ def make_handler(api: Api):
             try:
                 super().handle_one_request()
             except Exception as exc:
+                if is_query_failure(exc):  # e.g. statement_timeout: only this request failed
+                    timeout = exc.sqlstate == "57014"
+                    self.close_connection = True
+                    try:
+                        self._json(504 if timeout else 503, {"error": "query_timeout" if timeout else "store_busy"})
+                    except Exception:
+                        pass
+                    return
                 # read()/write() reconnect. This only keeps the HTTP socket open with a 503.
                 if not (isinstance(exc, StoreUnavailable) or is_connection_error(exc)):
                     raise
@@ -507,7 +552,8 @@ def make_handler(api: Api):
                                                "export", fmt, {"format": fmt, "filter": {k: v for k, v in f.items()}},
                                                ref=who.get("token_ref")):
                             return self._json(503, {"error": "full_view_not_recorded"})
-                    body, ctype = api.export(f, "csv" if fmt == "csv" else "ndjson", full=want_full)
+                    body, ctype = api.export(f, "csv" if fmt == "csv" else "ndjson", full=want_full,
+                                             cursor=(qs.get("cursor") or [None])[0])
                     return self._send(200, body, ctype, [("Content-Disposition",
                                                           f'attachment; filename="nullaudit-export.{"csv" if fmt == "csv" else "ndjson"}"')])
                 if route == "/stream":
@@ -523,7 +569,9 @@ def make_handler(api: Api):
             except ValueError:
                 last = api.store.central_head()[0]
             include_reads = (qs.get("include_reads") or ["0"])[0] == "1"
-            api.record_read(who, "stream", {"since": last})
+            if not api.record_read(who, "stream", {"since": last}):
+                return self._json(503, {"error": "read_not_recorded",
+                                        "message": "Bot reads must be recorded in the audit; the agent is unavailable."})
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -537,13 +585,17 @@ def make_handler(api: Api):
                 self.wfile.flush()
                 while time.time() - start < api.stream_max_sec:
                     rows = api.store.events_after(last, 200)
+                    # After the fetch and before any write: a bot unticked meanwhile gets nothing more.
+                    if who["kind"] != "admin" and not api.readers.is_allowed(who["actor"]):
+                        return
                     for r in rows:
                         last = r["ingest_seq"]
-                        if not include_reads and str(r["action"]).startswith("audit.read"):
+                        if not include_reads and str(r["action"]).startswith("audit.read."):
                             continue  # prevents read->event->read loops
                         payload = json.dumps({"ingest_seq": r["ingest_seq"], "event_id": r["event_id"],
                                               "server": r["server_id"], "actor": r["actor_id"], "action": r["action"],
-                                              "summary": r["summary"], "ts_utc": r["ts_utc"], "result": r["result"]},
+                                              "summary": r["summary"], "ts_utc": r["ts_utc"], "result": r["result"],
+                                              "integrity_ok": integrity_of(r)["ok"]},
                                              ensure_ascii=False, default=str)
                         self.wfile.write(f"id: {r['ingest_seq']}\nevent: entry\ndata: {payload}\n\n".encode())
                     if rows:
@@ -558,7 +610,7 @@ def make_handler(api: Api):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
             except Exception as exc:
-                if isinstance(exc, StoreUnavailable) or is_connection_error(exc):
+                if isinstance(exc, StoreUnavailable) or is_connection_error(exc) or is_query_failure(exc):
                     return
                 raise
 
@@ -690,14 +742,31 @@ def serve(api: Api, host: str = "127.0.0.1", port: int = 8791) -> ThreadingHTTPS
     return srv
 
 
+def check_audit(cfg: dict) -> int:
+    """Deployment check: can this OS user write to the audit agent's socket?"""
+    from nullaudit.client import submit
+    res = submit({"action": "audit.api.selfcheck", "actor_id": "system:audit-api", "actor_kind": "system",
+                  "identity_source": "agent", "category": "audit_meta", "result": "ok",
+                  "summary": "The audit API can record events."}, cfg.get("agent_socket"))
+    if res.get("ok"):
+        log.info("audit self-check recorded")
+        return 0
+    log.error("audit self-check FAILED (%s): bot reads and audited changes will be refused", res.get("error"))
+    return 1
+
+
 def main(argv=None) -> None:  # pragma: no cover - process wiring
     from nullaudit.client import submit
     from nullaudit.collector.store import PostgresStore, SQLiteStore
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
+    ap.add_argument("--check-audit", action="store_true",
+                    help="submit one audit event as this OS user, then exit (0 = recorded)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     cfg = json.loads(Path(a.config).read_text())
+    if a.check_audit:
+        raise SystemExit(check_audit(cfg))
     st = cfg["store"]
     store = PostgresStore(Path(st["reader_dsn_file"]).read_text().strip()) if st["type"] == "postgres" else SQLiteStore(st["path"])
     tag_store = None

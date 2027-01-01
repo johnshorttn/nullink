@@ -62,6 +62,45 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u2028\u2029]")
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def clean_chars(text: str) -> str:
+    """Control characters (Postgres jsonb refuses NUL) and lone surrogates (not encodable as UTF-8) removed."""
+    return _SURROGATE_RE.sub("\ufffd", _CTRL_RE.sub(" ", text))
+
+
+# Compound key names: share_token, botToken, key_passphrase, aws_credentials, token_value ...
+_SECRET_WORDS = ("token", "passphrase", "credential", "credentials")
+_KEY_VALUE_SUFFIX = {"value", "raw", "plain", "text", "str", "hex", "b", "base"}  # digits are split off: b64, base64
+_SAFE_KEYS = {"elevatedtoken"}  # Windows logon events: a yes/no flag
+
+
+def _only_counts(value) -> bool:
+    """True when value holds nothing but numbers (token usage), not secret text."""
+    if isinstance(value, dict):
+        return all(_only_counts(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_only_counts(v) for v in value)
+    return value is None or isinstance(value, (int, float)) or bool(re.fullmatch(r"[\d.,]{0,15}", str(value)))
+
+
+def secret_key_name(name: str, value) -> bool:
+    """True when a details key is a compound name ENDING in a secret word and value could be that secret.
+    token_id, tokens_in, tokens_out, token_count end in something else and stay readable."""
+    if value is None or value == "" or isinstance(value, (bool, int, float)):
+        return False
+    spaced = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", lambda m: f"{m[1]}_{m[2]}" if m[1] else f"{m[3]}_", name)
+    segs = [s for s in re.split(r"[^a-z]+", spaced.lower()) if s]
+    while len(segs) > 1 and segs[-1] in _KEY_VALUE_SUFFIX:
+        segs.pop()
+    if not segs or "".join(segs) in _SAFE_KEYS:
+        return False
+    if segs[-1].endswith("tokens"):
+        return not _only_counts(value)
+    return segs[-1].endswith(_SECRET_WORDS)
+
+
 # ---- URL query / path redaction (John, 2026-12-09 8:41 PM ET: "strip the tokens and record the whole query") ----
 # The whole query string is kept. Only (a) values of parameters whose NAME looks secret and (b) values
 # matching a secret pattern are replaced. Names are matched case-insensitively after URL-decoding.
@@ -214,7 +253,7 @@ class Redactor:
         found: list[str] = []
         if not url:
             return url, found
-        s = _CTRL_RE.sub(" ", str(url))
+        s = clean_chars(str(url))
         frag = query = None
         if "#" in s:
             s, frag = s.split("#", 1)
@@ -248,12 +287,21 @@ class Redactor:
     def clean_text(self, text, limit: int | None = None) -> tuple[str, list[str]]:
         if text is None:
             return None, []
-        s = _CTRL_RE.sub(" ", str(text))
+        s = clean_chars(str(text))
         s, found = self.scan_text(s)
         lim = limit or self.max_str
         if len(s) > lim:
             s = s[: lim - 1] + "…"
         return s, found
+
+    @staticmethod
+    def _free_key(key: str, taken: dict) -> str:
+        """Two keys that clean to the same name keep both values: the later one becomes name~2, name~3 ..."""
+        out, n = key, 1
+        while out in taken:
+            n += 1
+            out = f"{key[:58]}~{n}"
+        return out
 
     def redact_value(self, value, path: str, report: dict, depth: int = 0):
         if depth > 12:
@@ -276,9 +324,14 @@ class Redactor:
         if isinstance(value, dict):
             out = {}
             for k, v in value.items():
-                k = str(k)[:64]
+                name = clean_chars(str(k))
+                k, found = self.scan_text(name)
+                k = self._free_key(k[:64], out)
                 sub = f"{path}.{k}"
-                if DROP_KEY_RE.match(k) or SENSITIVE_KEYNAME_RE.search(k):
+                if found:
+                    report["fields"].append(sub)
+                    report["types"].extend(found)
+                if DROP_KEY_RE.match(name) or SENSITIVE_KEYNAME_RE.search(name) or secret_key_name(name, v):
                     out[k] = self._mark("dropped-key", str(v)[:64]) if v not in (None, "") else v
                     report["fields"].append(sub)
                     report["types"].append("dropped-key")

@@ -1,7 +1,9 @@
 """Producer intake on Linux: a Unix domain socket. One JSON object per line in, one JSON reply out.
 
 The peer's UID comes from SO_PEERCRED (kernel-provided, not the producer's claim) and is
-recorded as details.uid. Producers can submit but cannot read or write the spool.
+recorded as details.uid. It also decides which identity claims are believed: session and token claims
+only from the agent's `trusted_producers`, OS identities only from the UID itself. Producers can submit but
+cannot read or write the spool.
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ MAX_LINE = 64 * 1024
 
 class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
-        uid = None
+        uid = -1  # unknown peer: never None, which means "the agent itself" and is trusted
         try:
             creds = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             _pid, uid, _gid = struct.unpack("3i", creds)

@@ -7,6 +7,7 @@ Never drops silently: pressure and overflow become chained, visible entries.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -21,6 +22,9 @@ from nullaudit.keys import SigningKey
 class SpoolStateError(RuntimeError):
     """The spool's recorded chain head disagrees with its newest outbox row. Appends stop
     (fail closed) instead of linking a new entry to the wrong prev_hash or to genesis."""
+
+# An escaped NUL in canonical JSON (not the literal text "\\u0000", whose backslash is doubled).
+_NUL_ESCAPE = re.compile(r"(?<!\\)(?:\\\\)*\\u0000")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS outbox (
@@ -74,6 +78,12 @@ class Spool:
             self.db.execute("INSERT INTO agent_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                             (k, json.dumps(v)))
 
+    def set_state(self, state: dict) -> None:
+        """Save source positions (full agent_state keys) on their own, without an entry."""
+        with self._lock:
+            for k, v in state.items():
+                self._set(k, v)
+
     def _head_locked(self) -> tuple[int, bytes]:
         """Chain head for linking. Called only with self._lock held (head(), state(), _append_locked).
 
@@ -109,9 +119,10 @@ class Spool:
             return int(self.db.execute("SELECT COUNT(*) FROM outbox WHERE state='pending'").fetchone()[0])
 
     # ---- append ----
-    def append(self, core: dict, host: dict) -> dict | None:
+    def append(self, core: dict, host: dict, state: dict | None = None) -> dict | None:
         """core: output of event.normalize(). Returns {event_id, server_seq, entry_hash} or None
-        when a low-priority entry was refused under pressure (counted, then reported)."""
+        when a low-priority entry was refused under pressure (counted, then reported).
+        state: source position saved in the same transaction as the entry."""
         with self._lock:
             used = self.size_bytes()
             high = is_high_priority(core)
@@ -128,9 +139,10 @@ class Spool:
                                          "identity_source": "agent", "result": "info", "destructive": False,
                                          "ts_utc": now_utc(), "details": {"pending": self.depth(), "bytes": used},
                                          "tags": ["spool-pressure"]}, host)
+                self.set_state(state or {})  # refused, but counted above: the source moves on
                 return None
             self._flush_overflow_marker(host)
-            return self._append_locked(core, host)
+            return self._append_locked(core, host, state)
 
     def _flush_overflow_marker(self, host: dict) -> None:
         dropped = self._get("dropped")
@@ -144,7 +156,7 @@ class Spool:
                                  "details": {"dropped": dropped["count"], "classes": dropped["classes"]},
                                  "tags": ["spool-overflow", "gap"]}, host)
 
-    def _append_locked(self, core: dict, host: dict) -> dict:
+    def _append_locked(self, core: dict, host: dict, state: dict | None = None) -> dict:
         with self._lock:  # re-entrant; the whole read-link-insert-commit/rollback runs under it
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -155,12 +167,16 @@ class Spool:
                              server_seq=seq, prev_hash=prev.hex(), host=host)
                 entry = {k: v for k, v in entry.items() if v is not None}
                 canonical = canonicalize(entry)
+                if "\\u0000" in canonical and _NUL_ESCAPE.search(canonical):
+                    # Postgres refuses it, and this immutable entry would block everything behind it.
+                    raise ValueError("entry contains a NUL character")
                 h = chain.entry_hash(canonical)
                 sig = self.key.sign(h)
                 self.db.execute("INSERT INTO outbox(server_seq,event_id,canonical,prev_hash,entry_hash,source_sig,created_at)"
                                 " VALUES(?,?,?,?,?,?,?)", (seq, entry["event_id"], canonical, prev, h, sig, now_utc()))
                 self._set("last_seq", seq)
                 self._set("last_hash", h.hex())
+                self.set_state(state or {})
                 self.db.execute("COMMIT")
             except BaseException:
                 self.db.execute("ROLLBACK")

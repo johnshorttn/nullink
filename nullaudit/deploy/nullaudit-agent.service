@@ -12,7 +12,8 @@ WorkingDirectory=/opt/nullink
 ExecStart=/usr/bin/python3 -m nullaudit.agent --config /etc/nullaudit/agent.json
 LoadCredential=hmac-key:/etc/nullaudit/secrets/agent-hmac.key
 StateDirectory=nullaudit-agent
-StateDirectoryMode=0750
+# 0700: users in group nullaudit-agent may use the socket but must not read the spool.
+StateDirectoryMode=0700
 UMask=0027
 RuntimeDirectory=nullaudit
 RuntimeDirectoryMode=0750

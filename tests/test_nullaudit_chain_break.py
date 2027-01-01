@@ -157,7 +157,8 @@ class ChainBreakTests(BreakBase):
         v = self._verify()
         self.assertTrue(v["ok"], v)
         self.assertTrue(v["degraded"])
-        self.assertEqual(v["summary"], "chain ok, degraded but accounted for (1 acknowledged break)")
+        self.assertEqual(v["summary"], "chain ok, degraded but accounted for (1 acknowledged break)"
+                         "; checkpoint unverified: no trusted checkpoint public key given")
         ab = v["acknowledged_breaks"][0]
         self.assertEqual((ab["server_id"], ab["seq"], ab["status"], ab["signature"]),
                          ("main-vps", 5, "degraded but accounted for", "valid"))

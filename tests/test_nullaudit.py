@@ -1,6 +1,8 @@
 """NullAudit core: canonical JSON, hash chains + tamper detection, redaction (full messages,
 secrets stripped), spool/retry, idempotent ingest, forks/gaps, append-only triggers, roles,
 legacy import marking, checkpoints + sinks, OS log parsers."""
+import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -8,12 +10,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from nullaudit import chain
-from nullaudit.agent.core import TransportError
+from nullaudit.agent.core import TransportError, trusted_uids
 from nullaudit.agent.sources import JsonlTail, SqlitePoll, parse_journal, parse_win_event_xml
 from nullaudit.canon import CanonError, canonicalize, is_canonical
-from nullaudit.cli import enroll_sql, verify_store
+from nullaudit.cli import enroll_sql, main as cli_main, verify_store
 from nullaudit.collector import checkpoint as cpm
 from nullaudit.collector.ingest import IngestError
 from nullaudit.event import Roles, normalize
@@ -23,6 +26,7 @@ from nullaudit.legacy.importer import Importer
 from nullaudit.redact import Redactor
 from tests.nullaudit_helpers import Env
 
+SSHD = {"_UID": "0", "_EXE": "/usr/sbin/sshd", "_TRANSPORT": "syslog"}  # set by journald, not the sender
 FAKE_GH = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 FAKE_AWS = "AKIA" + "ABCDEFGHIJKLMNOP"
 FAKE_SLACK = "xoxb-" + "123456789012-abcdefghijkl"
@@ -129,6 +133,63 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(k, "unknown")
         self.assertIn("identity-unverified-admin", tags)
 
+    def test_socket_peer_claims_need_a_trusted_producer(self):
+        r = Roles({"uids": {"1001": "morc"}, "tokens": {"t1": "jinx"},
+                   "actors": {n: {"kind": "editor", "role": "editor"} for n in ("morc", "jinx")}})
+        for src in ("ui_session", "legacy_inferred"):
+            _a, kind, _role, got, tags = r.resolve({"actor_id": "john", "identity_source": src}, peer_uid=1001)
+            self.assertEqual((kind, got), ("unknown", "unverified"))
+            self.assertIn("identity-untrusted-producer", tags)
+            self.assertIn("identity-unverified-admin", tags)
+        ev = {"actor_id": "jinx", "identity_source": "a2a_token", "identity_ref": "t1"}
+        self.assertEqual(r.resolve(ev, peer_uid=1001)[3], "unverified")
+        self.assertEqual(r.resolve(ev, peer_uid=1001, trusted=True)[3], "a2a_token")
+        self.assertEqual(r.resolve({"actor_id": "john", "identity_source": "ui_session"}, peer_uid=1001, trusted=True)[1:],
+                         ("admin", "administrator", "ui_session", []))
+
+    def test_socket_os_user_comes_from_the_peer_uid(self):
+        r = Roles({"uids": {"1001": "morc"}, "actors": {"morc": {"kind": "editor", "role": "editor"}}})
+        # the producer's own identity_ref is ignored, and even a trusted producer cannot claim another OS user
+        ev = {"actor_id": "john", "identity_source": "os_user", "identity_ref": "0"}
+        a, kind, _role, src, tags = r.resolve(ev, peer_uid=1001, trusted=True)
+        self.assertEqual((a, kind, src), ("morc", "editor", "os_user"))
+        self.assertIn("identity-mismatch", tags)
+        with mock.patch("nullaudit.event._os_account", return_value="backup"):
+            a, kind, _role, src, tags = r.resolve(ev, peer_uid=77)
+            self.assertEqual((a, kind, src), ("john", "unknown", "unverified"))
+            self.assertEqual(r.resolve({"identity_source": "os_user"}, peer_uid=77)[0], "backup")
+        with mock.patch("nullaudit.event._os_account", return_value="john"):
+            self.assertEqual(r.resolve(ev, peer_uid=78)[1], "admin")  # John's own OS account
+
+
+class SocketIdentityTests(unittest.TestCase):
+    def test_kernel_uid_decides_over_the_real_socket(self):
+        from nullaudit.agent.socket_server import serve
+        from nullaudit.client import submit
+        env = Env()
+        self.addCleanup(env.close)
+        a = env.agent("main-vps")
+        path = str(env.dir / "s.sock")
+        srv = serve(a, path)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        ev = {"action": "approval.granted", "actor_id": "john", "identity_source": "ui_session"}
+        with self.assertLogs("nullaudit.agent", level="WARNING"):
+            self.assertTrue(submit(ev, path)["ok"])
+        a.trusted_uids = trusted_uids([os.getuid()])
+        self.assertTrue(submit(ev, path)["ok"])
+        cores = [json.loads(e["canonical"]) for e in a.spool.pending(1)]
+        self.assertEqual([(c["actor_kind"], c["identity_source"]) for c in cores],
+                         [("unknown", "unverified"), ("admin", "ui_session")])
+        self.assertIn("identity-untrusted-producer", cores[0]["tags"])
+
+    def test_trusted_producer_names(self):
+        import pwd
+        name = pwd.getpwuid(os.getuid()).pw_name
+        with self.assertLogs("nullaudit.agent", level="WARNING"):
+            self.assertEqual(trusted_uids([name, "4242", "no-such-user-here"]), {os.getuid(), 4242})
+        self.assertEqual(trusted_uids(None), frozenset())
+
 
 class ChainAndIngestTests(unittest.TestCase):
     def setUp(self):
@@ -206,6 +267,82 @@ class ChainAndIngestTests(unittest.TestCase):
         self.assertTrue(v["central"]["ok"])  # the remaining chain is internally consistent...
         self.assertFalse(v["ok"])            # ...but the signed checkpoint proves the tail is gone
         self.assertTrue(v["checkpoint"]["truncated_since_checkpoint"])
+
+    def test_column_tamper_detected(self):
+        self._events(4)
+        self.a.ship_once()
+        self.assertTrue(verify_store(self.env.store)["columns"]["ok"])
+        db = self.env.store.db
+        db.execute("DROP TRIGGER events_no_upd")
+        for col, value in (("summary", "forged"), ("details", '{"x":1}'), ("result", "failed"), ("actor_kind", "admin"),
+                           ("destructive", 1), ("ts_utc", "2020-01-01T00:00:00.000000Z"), ("integrity", "imported"),
+                           ("ts_received", "2020-01-01T00:00:00.000000Z"), ("host", "{}"), ("legacy_locator", "x")):
+            old = db.execute(f"SELECT {col} FROM events WHERE ingest_seq=3").fetchone()[0]
+            db.execute(f"UPDATE events SET {col}=? WHERE ingest_seq=3", (value,))
+            v = verify_store(self.env.store)
+            self.assertFalse(v["ok"], col)
+            self.assertEqual((v["columns"]["broken_at"], v["columns"]["fields"]), (3, [col]))
+            self.assertIn(col, v["summary"])
+            db.execute(f"UPDATE events SET {col}=? WHERE ingest_seq=3", (old,))
+        self.assertTrue(verify_store(self.env.store)["ok"])
+
+    def _cli_verify(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = cli_main(["verify", "--sqlite", self.env.store.path, *args])
+        return code, out.getvalue()
+
+    def test_verify_without_checkpoint_or_key_is_unverified(self):
+        self._events(2)
+        self.a.ship_once()
+        key = SigningKey.generate()
+        pub = key.public_bytes.hex()
+        code, out = self._cli_verify("--checkpoint-pubkey", pub)
+        self.assertEqual(code, 3)
+        self.assertIn("unverified: no checkpoint stored", out)
+        cpm.make_checkpoint(self.env.store, key, "cp-test")
+        self.assertEqual(self._cli_verify()[0], 3)  # a checkpoint, but no trusted key
+        self.assertEqual(self._cli_verify("--allow-unverified-checkpoint")[0], 0)
+        self.assertEqual(self._cli_verify("--checkpoint-pubkey", pub)[0], 0)
+        self.assertEqual(self._cli_verify("--checkpoint-pubkey", SigningKey.generate().public_bytes.hex())[0], 2)
+
+    def test_witness_checkpoint_catches_removed_tail_and_checkpoints(self):
+        key = SigningKey.generate()
+        args = ["--checkpoint-pubkey", key.public_bytes.hex()]
+        self._events(2)
+        self.a.ship_once()
+        cpm.make_checkpoint(self.env.store, key, "cp-test")
+        h2 = self.env.store.central_head()[1]
+        self._events(2)
+        self.a.ship_once()
+        name, data = cpm.checkpoint_file(cpm.make_checkpoint(self.env.store, key, "cp-test"))
+        wit = self.env.dir / name
+        wit.write_bytes(data)
+        args_w = args + ["--witness-checkpoint", str(wit)]
+        self.assertEqual(self._cli_verify(*args_w)[0], 0)
+        db = self.env.store.db
+
+        def drop_guards():  # opening the store (each CLI run) puts them back
+            for t in ("events_no_del", "cp_no_del"):
+                db.execute(f"DROP TRIGGER IF EXISTS {t}")
+        drop_guards()
+        db.execute("DELETE FROM checkpoints WHERE central_seq=4")
+        code, out = self._cli_verify(*args_w)
+        self.assertEqual(code, 2)
+        self.assertIn("stored checkpoints were removed", out)
+        drop_guards()
+        db.execute("DELETE FROM events WHERE ingest_seq>2")
+        db.execute("UPDATE chain_head SET last_seq=2, last_hash=?", (h2,))
+        code, out = self._cli_verify(*args)
+        self.assertEqual(code, 0)  # the database alone looks fine...
+        self.assertIn("would not be detected", out)
+        self.assertEqual(self._cli_verify(*args_w)[0], 2)  # ...the off-server copy proves the removal
+        drop_guards()
+        db.execute("DELETE FROM checkpoints")
+        self.assertEqual(self._cli_verify(*args)[0], 3)
+        self.assertEqual(self._cli_verify(*args_w)[0], 2)
+        wit.write_text("[]")
+        self.assertEqual(self._cli_verify(*args_w)[0], 2)
 
     def test_append_only_triggers(self):
         self._events(1)
@@ -473,12 +610,12 @@ class LiveSourceTests(unittest.TestCase):
         self.assertEqual(s.poll(), [])
 
     def test_journald_parser(self):
-        ok = parse_journal({"SYSLOG_IDENTIFIER": "sshd-session", "__REALTIME_TIMESTAMP": "1765324800000000",
+        ok = parse_journal({**SSHD, "SYSLOG_IDENTIFIER": "sshd-session", "__REALTIME_TIMESTAMP": "1765324800000000",
                             "MESSAGE": "Accepted publickey for morc from 203.0.113.7 port 50122 ssh2: ED25519 SHA256:abcDEF123"})
         self.assertEqual((ok["action"], ok["actor_id"], ok["src_ip"]), ("ssh.login", "morc", "203.0.113.7"))
-        bad = parse_journal({"SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Failed password for invalid user admin from 198.51.100.4 port 1 ssh2"})
+        bad = parse_journal({**SSHD, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Failed password for invalid user admin from 198.51.100.4 port 1 ssh2"})
         self.assertEqual(bad["result"], "denied")
-        sudo = parse_journal({"SYSLOG_IDENTIFIER": "sudo", "MESSAGE":
+        sudo = parse_journal({"_UID": "0", "_EXE": "/usr/bin/sudo", "SYSLOG_IDENTIFIER": "sudo", "MESSAGE":
                               "    morc : TTY=pts/0 ; PWD=/home/morc ; USER=root ; COMMAND=/usr/bin/systemctl restart nullink --token=abcdEFGH1234ijkl"})
         core = normalize(sudo, Redactor(), Roles())
         self.assertEqual(core["action"], "sudo.command")
@@ -499,18 +636,18 @@ class LiveSourceTests(unittest.TestCase):
                 (f"Invalid user two words {real}", "two words"),
                 (f"Invalid user  {real}", "")):
             with self.subTest(msg=msg):
-                ev = parse_journal({"SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": msg})
+                ev = parse_journal({**SSHD, "SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": msg})
                 self.assertEqual((ev["action"], ev["result"], ev["actor_id"], ev["src_ip"], ev["details"]["user"]),
                                  ("ssh.login_failed", "denied", "external", "1.2.3.4", user))
                 self.assertNotEqual(normalize(ev, Redactor(), Roles())["actor_kind"], "admin")
         # other sshd messages that quote the username are not logins either
         for msg in (f"Connection closed by invalid user {forged} 1.2.3.4 port 5555 [preauth]",
                     f"Disconnected from invalid user {forged} ssh2 1.2.3.4 port 5555"):
-            self.assertIsNone(parse_journal({"SYSLOG_IDENTIFIER": "sshd", "MESSAGE": msg}))
+            self.assertIsNone(parse_journal({**SSHD, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": msg}))
 
     def test_ssh_certificate_lines(self):
         tail = "ssh2: ED25519-CERT SHA256:abc ID {} (serial 0) CA ED25519 SHA256:def"
-        parse = lambda msg: parse_journal({"SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": msg})
+        parse = lambda msg: parse_journal({**SSHD, "SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": msg})
         ok = parse("Accepted publickey for morc from 1.2.3.4 port 5 " + tail.format("morc laptop"))
         self.assertEqual((ok["action"], ok["src_ip"], ok["details"]["fp"]), ("ssh.login", "1.2.3.4", "SHA256:abc"))
         bad = parse("Failed publickey for root from 1.2.3.4 port 5 " + tail.format("morc laptop"))
@@ -529,7 +666,7 @@ class LiveSourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "ssh-key-bots.json")
             km = SshKeyMap(path)
-            line = lambda fp, auth="publickey": {"SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE":
+            line = lambda fp, auth="publickey": {**SSHD, "SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE":
                 f"Accepted {auth} for morc from 203.0.113.7 port 50122 ssh2: ED25519 {fp}"}
             # no map file -> unchanged behaviour
             ev = parse_journal(line(FP_F), km)
@@ -554,7 +691,7 @@ class LiveSourceTests(unittest.TestCase):
             self.assertEqual(parse_journal(line(FP_V), km)["tags"], ["ssh-service-key"])
             self.assertEqual(parse_journal(line(FP_X), km)["tags"], ["ssh-unmapped-key"])
             # password logins and failures are never attributed to a key
-            self.assertNotIn("tags", parse_journal({"SYSLOG_IDENTIFIER": "sshd", "MESSAGE":
+            self.assertNotIn("tags", parse_journal({**SSHD, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE":
                 "Accepted password for root from 203.0.113.7 port 1 ssh2"}, km))
             # a broken map file falls back to the old behaviour instead of breaking the agent
             with open(path, "w") as f:

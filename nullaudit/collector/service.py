@@ -11,16 +11,18 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
 import logging
 import re
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from nullaudit.collector.ingest import Collector, IngestError
-from nullaudit.collector.store import StoreUnavailable, is_connection_error
+from nullaudit.collector.store import StoreUnavailable, is_connection_error, is_query_failure
 
 LOOP_INTERVAL = 2.0
 
@@ -28,6 +30,15 @@ MAX_BODY = 8 * 1024 * 1024
 log = logging.getLogger("nullaudit.collector")
 _STATE = re.compile(r"^/v1/servers/([a-z0-9][a-z0-9._-]{0,62})/state$")
 _BATCH = re.compile(r"^/v1/servers/([a-z0-9][a-z0-9._-]{0,62})/batches/(\d{1,15})$")
+
+
+def _gunzip(body: bytes, limit: int) -> bytes:
+    """Expand at most limit bytes: a small body can otherwise unpack to gigabytes."""
+    with gzip.GzipFile(fileobj=io.BytesIO(body)) as f:
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise IngestError(413, "too_large")
+    return raw
 
 
 def make_handler(collector: Collector):
@@ -60,6 +71,8 @@ def make_handler(collector: Collector):
             except Exception as exc:
                 if _db_down(exc):
                     return self._unavailable(exc)
+                if is_query_failure(exc):
+                    return self._json(503, {"error": "store_busy"})
                 raise
 
         def do_PUT(self):
@@ -75,20 +88,20 @@ def make_handler(collector: Collector):
                 srv = collector.authenticate(server_id, self.client_address[0],
                                              self.headers.get("X-Nullaudit-Signature", ""),
                                              self.headers.get("X-Nullaudit-Sent-At", ""), first_seq, body)
-                raw = gzip.decompress(body) if self.headers.get("Content-Encoding") == "gzip" else body
-                if len(raw) > MAX_BODY * 4:
-                    raise IngestError(413, "too_large")
+                raw = _gunzip(body, MAX_BODY * 4) if self.headers.get("Content-Encoding") == "gzip" else body
                 entries = json.loads(raw).get("entries")
                 res = collector.ingest_batch(srv, first_seq, entries, self.headers.get("X-Nullaudit-Sent-At"))
                 return self._json(200, res)
             except IngestError as e:
                 return self._json(e.status, e.body)
-            except (ValueError, OSError):
+            except (ValueError, OSError, EOFError, zlib.error):
                 return self._json(400, {"error": "bad_body"})
             except Exception as exc:  # never leak internals
                 if _db_down(exc):
                     return self._unavailable(exc)
                 log.error("ingest failed: %s", type(exc).__name__)
+                if is_query_failure(exc):
+                    return self._json(503, {"error": "store_busy"})
                 return self._json(500, {"error": "internal"})
 
         def _unavailable(self, exc: BaseException):

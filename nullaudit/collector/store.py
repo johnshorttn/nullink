@@ -57,6 +57,47 @@ def project(core: dict, *, integrity: str, ts_received: str) -> dict:
     return row
 
 
+def _same_ts(a, b) -> bool:
+    if a == b:
+        return True
+    try:
+        return (datetime.fromisoformat(str(a).replace("Z", "+00:00"))
+                == datetime.fromisoformat(str(b).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        return False
+
+
+def column_mismatches(row: dict) -> list[str]:
+    """Stored columns that differ from the hashed canonical text. People read the columns, but only
+    the canonical text is hashed and signed, so an edited column must count as tampering.
+    clock_skew_ms is the only projected value with no hashed copy to compare against."""
+    try:
+        core = json.loads(row["canonical"])
+        received = json.loads(row["central_meta"]).get("ts_received")
+        want = project(core, integrity="imported" if core.get("integrity") == "imported" else "chained",
+                       ts_received=received)
+        legacy = core.get("legacy") if want["integrity"] == "imported" else None
+        legacy = legacy or {}
+        want.update(legacy_source_id=legacy.get("source"), legacy_locator=legacy.get("locator"))
+        hexes = {"legacy_line_sha256": legacy.get("line_sha256"),
+                 "prev_hash": core.get("prev_hash") if want["integrity"] == "chained" else None}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return ["canonical"]
+    unchecked = {"ingest_seq", "clock_skew_ms", "canonical", "entry_hash", "source_sig", "central_prev_hash",
+                 "central_hash", "central_meta", *hexes}
+    bad = []
+    for c in EVENT_COLS:
+        if c in hexes:
+            have = row.get(c)
+            if (None if have is None else bytes(have).hex()) != hexes[c]:
+                bad.append(c)
+        elif c not in unchecked:
+            same = _same_ts(row.get(c), want[c]) if c in ("ts_utc", "ts_received") else row.get(c) == want[c]
+            if not same:
+                bad.append(c)
+    return bad
+
+
 def _iso(v):
     if isinstance(v, datetime):
         return v.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -344,8 +385,8 @@ class BaseStore:
                 "head": {"ingest_seq": head}}
 
     def events_after(self, seq: int, limit: int = 200) -> list[dict]:
-        return self._fetchall(f"SELECT ingest_seq, event_id, server_id, action, actor_id, summary, ts_utc, result, destructive"
-                              f" FROM {self.s}events WHERE ingest_seq > ? ORDER BY ingest_seq LIMIT ?", (seq, limit))
+        return self._fetchall(f"SELECT {', '.join(EVENT_COLS)} FROM {self.s}events"
+                              f" WHERE ingest_seq > ? ORDER BY ingest_seq LIMIT ?", (seq, limit))
 
     def chain_rows(self, seq_from: int = 1, seq_to: int | None = None) -> list[dict]:
         sql = (f"SELECT ingest_seq, server_id, server_seq, integrity, canonical, entry_hash, prev_hash, source_sig,"
@@ -355,6 +396,20 @@ class BaseStore:
             sql += " AND ingest_seq <= ?"
             params.append(seq_to)
         return self._fetchall(sql + " ORDER BY ingest_seq", tuple(params))
+
+    def check_columns(self, seq_from: int, seq_to: int, page: int = 500) -> dict:
+        """Compare every displayed column with the canonical text, a page at a time."""
+        checked = 0
+        for start in range(seq_from, seq_to + 1, page):
+            for r in self._fetchall(f"SELECT {', '.join(EVENT_COLS)} FROM {self.s}events"
+                                    f" WHERE ingest_seq BETWEEN ? AND ? ORDER BY ingest_seq",
+                                    (start, min(start + page - 1, seq_to))):
+                bad = column_mismatches(r)
+                if bad:
+                    return {"ok": False, "checked": checked, "broken_at": r["ingest_seq"], "fields": bad,
+                            "reason": "columns differ from canonical text (edited): " + ", ".join(bad)}
+                checked += 1
+        return {"ok": True, "checked": checked, "broken_at": None, "fields": [], "reason": None}
 
     def chain_break_rows(self, collector_id: str) -> list[dict]:
         """The collector's recorded integrity.chain_break events (read-only)."""
@@ -495,13 +550,33 @@ class StoreUnavailable(Exception):
         self.retry_after = float(retry_after)
 
 
-def is_connection_error(exc: BaseException) -> bool:
-    """True for a closed or broken psycopg session (not sqlite3.OperationalError)."""
+# The server ended the session: admin/crash shutdown, starting up, database dropped, idle timeout.
+_SESSION_LOST = {"57P01", "57P02", "57P03", "57P04", "57P05"}
+# One statement failed on a healthy session: canceled/statement_timeout, lock timeout, deadlock, serialization.
+_QUERY_FAILED = {"57014", "55P03", "40P01", "40001"}
+
+
+def _is_driver_error(exc: BaseException, names: tuple) -> bool:
     for cls in type(exc).__mro__:
         mod = getattr(cls, "__module__", "") or ""
-        if cls.__name__ in ("OperationalError", "InterfaceError") and (mod == "psycopg" or mod.startswith("psycopg.")):
+        if cls.__name__ in names and (mod == "psycopg" or mod.startswith("psycopg.")):
             return True
     return False
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """True for a closed or broken psycopg session (not sqlite3.OperationalError). psycopg also files slow
+    queries, lock timeouts and deadlocks under OperationalError; their SQLSTATE tells them apart. Errors
+    raised by the client side (socket closed, connection refused) have no SQLSTATE."""
+    if not _is_driver_error(exc, ("OperationalError", "InterfaceError")):
+        return False
+    state = getattr(exc, "sqlstate", None)
+    return not state or state.startswith("08") or state in _SESSION_LOST
+
+
+def is_query_failure(exc: BaseException) -> bool:
+    """True when only this statement failed and the (rolled back) session is still good."""
+    return _is_driver_error(exc, ("Error",)) and getattr(exc, "sqlstate", None) in _QUERY_FAILED
 
 
 def backoff_delay(failures: int, base: float, cap: float) -> float:
@@ -648,7 +723,7 @@ class PostgresStore(BaseStore):
             return
 
     def _fail_if_disconnected(self, exc: Exception) -> None:
-        if is_connection_error(exc):
+        if is_connection_error(exc) or (_is_driver_error(exc, ("Error",)) and _conn_unusable(self.conn)):
             raise StoreUnavailable(self._reconnect_locked(exc)) from exc
 
     @contextmanager

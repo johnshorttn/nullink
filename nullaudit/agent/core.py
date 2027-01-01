@@ -5,6 +5,7 @@ import gzip
 import json
 import logging
 import random
+import sqlite3
 import ssl
 import threading
 import time
@@ -12,7 +13,8 @@ import urllib.error
 import urllib.request
 
 from nullaudit import chain
-from nullaudit.agent.spool import Spool
+from nullaudit.agent.sources import bad_record_event
+from nullaudit.agent.spool import Spool, SpoolStateError
 from nullaudit.event import Roles, normalize, now_utc
 from nullaudit.hostinfo import host_envelope
 from nullaudit.keys import SigningKey
@@ -86,6 +88,21 @@ class HttpTransport:
         return data
 
 
+def trusted_uids(producers) -> frozenset[int]:
+    """OS users (names or numeric UIDs) whose session/token identity claims are believed."""
+    out = set()
+    for p in producers or []:
+        if str(p).isdigit():
+            out.add(int(p))
+            continue
+        try:
+            import pwd
+            out.add(pwd.getpwnam(str(p)).pw_uid)
+        except (ImportError, KeyError):
+            log.warning("trusted producer %s is not an OS user here; ignored", p)
+    return frozenset(out)
+
+
 class Agent:
     def __init__(self, cfg: dict, key: SigningKey, spool: Spool | None = None, transport=None,
                  roles: Roles | None = None, redactor: Redactor | None = None):
@@ -96,6 +113,7 @@ class Agent:
                                     self.server_id, key, int(cfg.get("spool_max_bytes", 256 * 1024 * 1024)))
         self.transport = transport
         self.roles = roles or Roles(cfg.get("roles"))
+        self.trusted_uids = trusted_uids(cfg.get("trusted_producers"))
         hk = cfg.get("_hmac_key")
         self.redactor = redactor or Redactor(hmac_key=hk)
         self._stop = threading.Event()
@@ -123,20 +141,46 @@ class Agent:
         return host_envelope(self.cfg)
 
     # ---- intake ----
-    def submit(self, ev: dict, submitter_uid: int | None = None) -> dict | None:
+    def submit(self, ev: dict, submitter_uid: int | None = None, position: dict | None = None) -> dict | None:
+        """position: where the source continues after this event; saved together with it."""
         ev = dict(ev)
         if submitter_uid is not None:
             ev.setdefault("details", {})
             ev["details"] = dict(ev["details"] or {}, uid=submitter_uid)
             if not ev.get("identity_source"):
                 ev["identity_source"] = "os_user"
+            if ev["identity_source"] == "os_user":
                 ev["identity_ref"] = str(submitter_uid)
-        core = normalize(ev, self.redactor, self.roles)
+        core = normalize(ev, self.redactor, self.roles, peer_uid=submitter_uid,
+                         trusted_producer=submitter_uid in self.trusted_uids)
+        if "identity-untrusted-producer" in core.get("tags", ()):
+            self._warn_limited(f"untrusted:{submitter_uid}", _SOURCE_WARN_SEC,
+                               "uid %s is not in trusted_producers; its identity claims are recorded as unverified",
+                               submitter_uid)
         # Check what will be spooled, not the raw input: normalize() can turn "integrity.chain break" into a
         # reserved action, and the collector would then refuse that immutable entry (and all after it) forever.
         if not self.allow_reserved and core["action"] in RESERVED_ACTIONS:
             raise ReservedActionError(f"{core['action']} is reserved for the collector")
-        return self.spool.append(core, self.host())
+        return self.spool.append(core, self.host(), position)
+
+    def drain(self, src) -> None:
+        """Store everything a source has now. Its position moves only with the stored event, so a crash or a
+        full disk re-reads the record instead of skipping it. A record that can never be stored is replaced
+        by a visible agent.source_record_failed entry and does not hold up the ones behind it."""
+        read = getattr(src, "read", None)
+        for ev, position in (read() if read else ((e, None) for e in src.poll())):
+            if ev is None:
+                self.spool.set_state(position)
+                continue
+            try:
+                self.submit(ev, position=position)
+            except (sqlite3.Error, OSError, SpoolStateError):
+                raise  # the spool is the problem, not this record: try again next cycle
+            except Exception as exc:
+                name = getattr(src, "name", type(src).__name__)
+                self._warn_limited(f"record:{name}", _SOURCE_WARN_SEC,
+                                   "source %s: a record could not be stored: %s", name, type(exc).__name__)
+                self.submit(bad_record_event(name, exc, position), position=position)
 
     def heartbeat(self) -> dict | None:
         st = self.spool.state()
@@ -154,6 +198,7 @@ class Agent:
             return {"shipped": 0, "state": "no-transport"}
         shipped = 0
         state = self.transport.state()
+        self.state = "ok"  # a conflict seen earlier counts only if it is found again below
         expected = int(state.get("expected_next_seq", 1))
         local_last, _ = self.spool.head()
         acked = self.spool.last_acked()
@@ -204,8 +249,7 @@ class Agent:
             for src in sources:
                 name = getattr(src, "name", src)
                 try:
-                    for ev in src.poll():
-                        self.submit(ev)
+                    self.drain(src)
                 except Exception as exc:  # a broken source must never stop the others
                     self._warn_limited(f"source:{name}", _SOURCE_WARN_SEC,
                                        "source %s failed: %s", name, type(exc).__name__)
@@ -213,16 +257,18 @@ class Agent:
                 self.heartbeat()
                 last_hb = time.time()
             try:
-                self.ship_once()
+                # A chain conflict (fork, prev_hash_mismatch, rollback ...) is returned, not raised.
+                detail = self.ship_once()["state"]
+            except Exception as exc:
+                detail = self.last_error = self._ship_error(exc)
+            if detail == "ok":
                 if self._ship_down:
                     log.info("ship recovered")
                     self._ship_down = False
                     self.last_error = None
                     self._warn_at.pop("ship", None)
                 backoff = ship_interval
-            except Exception as exc:
-                detail = self._ship_error(exc)
-                self.last_error = detail
+            else:
                 self._ship_down = True
                 self._warn_limited("ship", _SHIP_WARN_SEC, "ship failed: %s", detail)
                 backoff = min(backoff * 2, 300.0)
