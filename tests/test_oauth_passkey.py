@@ -431,7 +431,7 @@ class PasskeyHTTPTests(Fixture, unittest.TestCase):
         st, out = self.post('approve/verify', {'request': request, 'decision': 'approve', 'credential': {}})
         self.assertEqual((st, out['error']), (429, 'too_many_failures'))
         for _ in range(20):
-            self.server.rates.setdefault('passkey/approve/options', __import__('collections').deque()).append(time.monotonic())
+            self.server.rates.setdefault(('passkey/approve/options', '127.0.0.1'), __import__('collections').deque()).append(time.monotonic())
         st, _ = self.post('approve/options', {'request': request, 'decision': 'approve'})
         self.assertEqual(st, 429)
 

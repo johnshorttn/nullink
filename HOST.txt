@@ -33,11 +33,11 @@ OTP / PIN
 - Rotate PIN with:
     python3 /workspace/chat-bridge/set_otp.py
     python3 /workspace/chat-bridge/set_otp.py 123456
-  or localhost only: POST /api/admin/set-otp {"pin":"123456"}
+  or on the host as root or the service user: POST /api/admin/set-otp {"pin":"123456"} (other local users get 403)
 - PIN is printed ONCE by set_otp.py for relaying; it is never stored in clear text
 - Hashed store: /workspace/chat-bridge/secrets/otp.json
 - PIN/TOTP/recovery code → 24h server-side session; cookie __Host-nullink_session (HTTPS) / nullink_session (local http); PIN is consumed on use
-- Lockout: per client IP 5 fails → 15 min, doubling per lockout (max 24h); global ceiling 50 fails/hour → 30 min; set_otp.py clears lockouts
+- Lockout: per client IP (IPv6 per /64) 5 fails → 15 min, doubling per lockout (max 24h); global ceiling 50 fails/hour → 30 min, skipped for clients that logged in within 30 days; guest PIN failures are counted separately; set_otp.py clears lockouts
 - Do not log raw PIN
 
 PM features (v1)

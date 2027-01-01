@@ -5,9 +5,14 @@ import asyncio
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
 
 import server
 from tests.test_auth import AuthBase, totp_code
@@ -76,6 +81,7 @@ class RealtimeTests(WhoamiTests):
         os.environ["NL_API"] = f"http://127.0.0.1:{cls.httpd.server_port}"
         os.environ["NL_MESSAGES"] = str(server.MESSAGES_FILE)
         os.environ["NL_RT_TAIL_SEC"] = "0.05"
+        os.environ["NL_RT_RECHECK_SEC"] = "0.2"
         os.environ["NL_REPLIT_STATUS"] = "http://127.0.0.1:9/none"
         import importlib
         import rt_server
@@ -175,3 +181,109 @@ class RealtimeTests(WhoamiTests):
             self.assertEqual(got, [])
             await c.disconnect()
         self.run_async(go())
+
+    async def until(self, cond, what):
+        for _ in range(100):
+            if cond():
+                return
+            await asyncio.sleep(0.05)
+        self.fail("timed out waiting for " + what)
+
+    def health(self):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.rt_port}/rt/health", timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_malformed_lines_do_not_stop_delivery_or_catchup(self):
+        async def go():
+            c, got = await self.client(self.owner)
+            await c.call("join", {"session": "morc", "after": 0}, timeout=5)
+            first = await asyncio.to_thread(self.post, "before")
+            with server.MESSAGES_FILE.open("ab") as f:
+                f.write(b'{"text": "\xff"}\n[1]\n5\nnull\nnot json\n')
+                f.write(json.dumps({"role": "assistant", "text": "after", "session_id": "morc"}).encode() + b"\n")
+            try:
+                await self.until(lambda: any(m["text"] == "after" for d in got for m in d["messages"]), "the next message")
+                live = got[-1]["messages"][0]
+                self.assertEqual(live["id"], first["id"] + 6)
+                ack = await c.call("join", {"session": "morc", "after": first["id"]}, timeout=5)
+                self.assertEqual([(m["id"], m["text"]) for m in ack["messages"]], [(live["id"], "after")])
+            finally:
+                await c.disconnect()
+                server.MESSAGES_FILE.write_text("")  # the REST readers share this file
+        self.run_async(go())
+
+    def test_tail_survives_an_emit_failure_and_a_read_failure(self):
+        async def go():
+            c, got = await self.client(self.owner)
+            await c.call("join", {"session": "morc", "after": 0}, timeout=5)
+            texts = lambda: [m["text"] for d in got for m in d["messages"]]
+            real_emit, real_tail = self.rt.sio.emit, self.rt._tail_once
+            failed = []
+
+            async def emit(event, data, **kw):
+                if event == "message" and data["messages"][0]["text"] == "boom":
+                    failed.append("emit")
+                    raise RuntimeError("emit")
+                return await real_emit(event, data, **kw)
+
+            async def tail(*a):
+                if "tail" not in failed:
+                    failed.append("tail")
+                    raise OSError("read")
+                return await real_tail(*a)
+            with patch.object(self.rt.sio, "emit", emit), patch.object(self.rt, "_tail_once", tail), \
+                    self.assertLogs("nullink-rt", "ERROR"):
+                await asyncio.to_thread(self.post, "boom")
+                await asyncio.to_thread(self.post, "survived")
+                await self.until(lambda: "survived" in texts(), "delivery after failures")
+            self.assertEqual(sorted(failed), ["emit", "tail"])
+            await c.disconnect()
+        self.run_async(go())
+
+    def test_health_fails_when_a_background_task_has_exited(self):
+        self.assertEqual(self.health()[0], 200)
+
+        class Dead:
+            done = staticmethod(lambda: True)
+        with patch.object(self.rt, "_tasks", [*self.rt._tasks, Dead]):
+            st, js = self.health()
+        self.assertEqual((st, js["ok"]), (503, False))
+
+    def test_revoked_session_is_disconnected(self):
+        async def go():
+            c, _ = await self.client(self.owner)
+            expired = []
+            c.on("auth_expired", lambda d: expired.append(d))
+            await c.call("join", {"session": "morc", "after": 0}, timeout=5)
+            await asyncio.sleep(0.6)
+            self.assertTrue(c.connected, "a valid session must stay connected")
+            server.revoke_all_sessions()
+            await self.until(lambda: not c.connected, "disconnect")
+            self.assertEqual(len(expired), 1)
+        self.run_async(go())
+
+    def test_narrowed_token_leaves_only_the_lost_room(self):
+        import ai_rooms
+        rec, tok = server.create_api_token("bot", list(server.AGENT_SCOPES), ["chatgpt", "morc"])
+
+        async def go():
+            lost, lost_got = await self.client(auth={"token": tok})
+            kept, kept_got = await self.client(auth={"token": tok})
+            self.assertTrue((await lost.call("join", {"session": "chatgpt"}, timeout=5))["ok"])
+            self.assertTrue((await kept.call("join", {"session": "morc"}, timeout=5))["ok"])
+            ai_rooms.save({"connections": {rec["id"]: {"allow_rooms": ["morc"]}}})
+            await self.until(lambda: not self.rt._room_has_members("s:chatgpt"), "room removal")
+            await asyncio.to_thread(self.post, "private", "chatgpt")
+            await asyncio.to_thread(self.post, "shared", "morc")
+            await self.until(lambda: kept_got, "the allowed message")
+            self.assertEqual(lost_got, [])
+            self.assertTrue(lost.connected)
+            self.assertEqual((await lost.call("join", {"session": "chatgpt"}, timeout=5))["ok"], False)
+            await lost.disconnect()
+            await kept.disconnect()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_rooms, "CONFIG", Path(tmp) / "c.json"):
+            self.run_async(go())

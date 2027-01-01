@@ -43,6 +43,10 @@ _sessions: dict[str, dict] = {}
 _disc_cache: dict = {"t": 0.0, "sites": [], "source": None}
 
 
+class StoreUnavailable(Exception):
+    """A store file exists but cannot be read or parsed. Callers answer 503 and must not write over it."""
+
+
 def bind(nv_mod, srv):
     global nv, server
     nv, server = nv_mod, srv
@@ -73,14 +77,22 @@ def _store(name: str) -> Path:
 
 
 def _load_list(name: str) -> list:
+    """[] only when the file does not exist yet; anything unreadable raises so the next write cannot erase it."""
     try:
         d = json.loads(_store(name).read_text(encoding="utf-8"))
-        return d.get("items", []) if isinstance(d, dict) else []
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError) as e:
+        raise StoreUnavailable(name) from e
+    if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+        raise StoreUnavailable(name)
+    return d["items"]
 
 
 def _save_list(name: str, items: list) -> None:
+    # Notes get no .bak: it would keep deleted notes and the server-readable copy that E2E migration must remove.
+    if name != "notes.json" and _store(name).exists():
+        server._atomic_write_json(_store(name + ".bak"), {"items": _load_list(name)})
     server._atomic_write_json(_store(name), {"items": items})
 
 
@@ -632,9 +644,16 @@ def upload_complete(h, d, uid):
         fid = uuid.uuid4().hex[:12]
         safe = S.slugify(meta["name"])
         dest = dest_dir / safe
-        if dest.exists() or dest.is_symlink():
-            dest = dest_dir / f"{Path(safe).stem}-{fid[:6]}{Path(safe).suffix}"
-        os.replace(up._part_path(uid), dest)
+        try:
+            dest.touch(mode=0o600, exist_ok=False)  # reserve the name: two uploads must never share a path
+        except FileExistsError:
+            dest = dest_dir / f"{Path(safe).stem}-{fid}{Path(safe).suffix}"
+            dest.touch(mode=0o600, exist_ok=False)
+        try:
+            os.replace(up._part_path(uid), dest)
+        except OSError:
+            dest.unlink(missing_ok=True)
+            raise
         try:
             dest.chmod(0o644)
         except OSError:
@@ -798,5 +817,5 @@ class RateLimit:
 def capture_body(h) -> dict:
     """Reads the JSON body once and makes later h._read_json() calls return the same dict."""
     body = h._read_json() or {}
-    h._read_json = lambda: body
+    h._read_json = lambda *_a, **_k: body
     return body

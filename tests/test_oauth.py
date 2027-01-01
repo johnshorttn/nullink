@@ -14,9 +14,10 @@ from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 import urllib.request
 from urllib.error import HTTPError
 
+import oauth_store
 from oauth_store import Store, OAuthError, challenge, SCOPE
 from oauth_gateway import Handler, configure
-from oauth_passkey import Passkeys, live_owner_alert, is_production_store, production_db_path, PRODUCTION_OAUTH_CONFIG
+from oauth_passkey import Passkeys, PasskeyError, live_owner_alert, is_production_store, production_db_path, PRODUCTION_OAUTH_CONFIG
 from http.server import ThreadingHTTPServer
 import tests.oauth_guard as oauth_guard
 
@@ -157,7 +158,7 @@ class OAuthTests(OAuthFixture, unittest.TestCase):
         with self.assertRaises(OAuthError): self.store.poll(request,browser)
 
 
-class HTTPTests(OAuthFixture, unittest.TestCase):
+class HTTPFixture(OAuthFixture):
     def setUp(self):
         super().setUp()
         self.keys=Passkeys(self.store)
@@ -173,6 +174,8 @@ class HTTPTests(OAuthFixture, unittest.TestCase):
     def tearDown(self):
         self.server.shutdown();self.server.server_close();self.thread.join()
         super().tearDown()
+
+class HTTPTests(HTTPFixture, unittest.TestCase):
     def test_browser_approval_http_roundtrip(self):
         class NoRedirect(HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs): return None
@@ -201,7 +204,7 @@ class HTTPTests(OAuthFixture, unittest.TestCase):
         self.assertEqual(result.exception.code,403)
     def test_rate_limit(self):
         for _ in range(30):
-            self.server.rates.setdefault('authorize', __import__('collections').deque()).append(time.monotonic())
+            self.server.rates.setdefault(('authorize', '127.0.0.1'), __import__('collections').deque()).append(time.monotonic())
         with self.assertRaises(HTTPError) as result:
             urlopen(self.base+'/connect/oauth/authorize?'+urlencode(self.args()))
         self.assertEqual(result.exception.code,429)
@@ -233,6 +236,95 @@ class HTTPTests(OAuthFixture, unittest.TestCase):
         req=Request(self.base+'/connect/oauth/token',data=b'grant_type=x&grant_type=y',headers={'Content-Type':'application/x-www-form-urlencoded'})
         with self.assertRaises(HTTPError) as e:urlopen(req)
         self.assertEqual(e.exception.code,400)
+
+def request_http(base, path, data=None, headers=None, xff='198.51.100.1'):
+    """(status, body text, headers) without following redirects, as a client behind the local proxy."""
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs): return None
+    headers = {**({'X-Forwarded-For': xff} if xff else {}), **(headers or {})}
+    try:
+        with build_opener(NoRedirect).open(Request(base + path, data=data, headers=headers)) as r:
+            return r.status, r.read().decode(), r.headers
+    except HTTPError as e:
+        return e.code, e.read().decode(), e.headers
+
+
+class PerClientLimitTests(HTTPFixture, unittest.TestCase):
+    """One client must not use up the limits that other clients need."""
+    ORIGIN = 'https://nullink.example'
+
+    def authorize(self, xff):
+        return request_http(self.base, '/connect/oauth/authorize?' + urlencode(self.args()), xff=xff)[0]
+
+    def verify(self, xff, code='challenge_invalid'):
+        with patch.object(Passkeys, 'approval_verify', side_effect=PasskeyError(code)):
+            return request_http(self.base, '/connect/oauth/passkey/approve/verify', b'{}',
+                                {'Content-Type': 'application/json', 'Origin': self.ORIGIN}, xff)[0]
+
+    def test_pending_cap_per_source(self):
+        cap = oauth_store.MAX_PENDING_PER_SOURCE
+        # Same /64, and a forged left-hand hop: still one source.
+        seen = [self.authorize(f'10.0.0.{i}, 2001:db8:1:2::{i + 1}') for i in range(cap + 2)]
+        self.assertEqual(seen, [303] * cap + [400] * 2)
+        self.assertEqual(self.authorize('203.0.113.9'), 303)
+
+    def test_decided_requests_do_not_count(self):
+        for approve in [True, False] * oauth_store.MAX_PENDING_PER_SOURCE:
+            request, browser = self.store.authorize(self.args(), 'src')
+            self.store.decide(request, approve)
+            if approve: self.store.poll(request, browser)
+        with patch('oauth_store.MAX_PENDING', 1):
+            self.store.authorize(self.args(), 'src')
+            with self.assertRaises(OAuthError): self.store.authorize(self.args(), 'other')
+
+    def test_expired_requests_drop_their_address(self):
+        self.store.authorize(self.args(), 'src', '192.0.2.1')
+        with patch('oauth_store.time.time', return_value=time.time() + 700):
+            self.store.authorize(self.args(), 'src', '192.0.2.2')
+        with self.store.db() as db:
+            self.assertEqual([r['address'] for r in db.execute('SELECT address FROM request_sources')], ['192.0.2.2'])
+
+    def test_token_flood_does_not_block_other_clients(self):
+        def token(xff):
+            return request_http(self.base, '/connect/oauth/token', b'grant_type=x',
+                                {'Content-Type': 'application/x-www-form-urlencoded'}, xff)[0]
+        self.assertEqual({token('198.51.100.1') for _ in range(120)}, {400})
+        self.assertEqual(token('198.51.100.1'), 429)
+        self.assertEqual(token('198.51.100.2'), 400)
+        everyone = self.server.rates[('/connect/oauth/token', None)]
+        everyone.extend([time.monotonic()] * 1200)
+        self.assertEqual(token('198.51.100.3'), 429)
+
+    def test_passkey_failures_lock_only_that_client(self):
+        self.assertEqual([self.verify('198.51.100.1') for _ in range(6)], [400] * 5 + [429])
+        self.assertEqual(self.verify('198.51.100.2'), 400)
+        self.assertEqual(len(self.server.passkey_failed[None]), 0)
+        self.verify('198.51.100.2', 'verification_failed')
+        self.assertEqual(len(self.server.passkey_failed[None]), 1)
+        self.server.passkey_failed[None].extend([time.monotonic()] * 100)
+        self.assertEqual(self.verify('198.51.100.3'), 429)
+
+    def test_forwarded_address_ignored_from_remote_peer(self):
+        handler = Handler.__new__(Handler)
+        handler.client_address = ('203.0.113.5', 1)
+        handler.headers = None  # must not be consulted
+        self.assertEqual(handler.client_key(), '203.0.113.5')
+
+    def test_approval_page_shows_origin_and_asks_to_compare(self):
+        request, _ = self.store.authorize(self.args(), '2001:db8::/64', '2001:db8::7')
+        with patch.object(Passkeys, 'credentials', return_value=[{'id': 'x'}]), \
+                patch.object(Passkeys, 'available', True):
+            _, page, _ = request_http(self.base, '/connect/oauth/passkey/approve?request=' + request)
+        self.assertIn('2001:db8::7', page)
+        self.assertIn('Started from IP', page)
+        self.assertIn('Check that the Request ID above is the same', page)
+        self.assertEqual(self.store.pending()[0]['address'], '2001:db8::7')
+
+    def test_existing_database_without_sources_still_works(self):
+        request, _ = self.store.authorize(self.args())
+        with self.store.db() as db: db.execute('DROP TABLE request_sources')
+        self.assertIsNone(Store(self.config).pending_request(request)['address'])
+
 
 class ProcessTests(OAuthFixture, unittest.TestCase):
     def test_real_gateway_startup_and_tools(self):

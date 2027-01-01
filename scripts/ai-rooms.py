@@ -40,6 +40,11 @@ def main(a):
         n = int(a[1]) if len(a) > 1 else 20
         lines = R.AUDIT.read_text().splitlines() if R.AUDIT.exists() else []
         print("\n".join(lines[-n:])); return 0
+    with R.locked():  # the server also writes this file when a bot switches rooms
+        return change(a)
+
+def change(a):
+    d = R.load(); cmd = a[0]
     if cmd == "channel" and len(a) == 3:
         ch = d["channels"]
         if a[1] == "add" and a[2] not in ch: ch.append(a[2])
@@ -55,6 +60,8 @@ def main(a):
     if cmd in ("allow", "deny") and len(a) == 3:
         if a[2] in R.NEVER:
             print("refused: deepseek is never allowed"); return 2
+        if cmd == "deny" and a[2] in R.channels_for(tid, d):
+            print("refused: admins reach every channel; use 'admin <token_id> off' or 'channel remove'"); return 2
         cur = c.get("allow_rooms")
         if not isinstance(cur, list):
             cur = R.rooms_for(tid, known[tid].get("sessions"), d)

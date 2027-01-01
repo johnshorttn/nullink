@@ -368,6 +368,7 @@ _SPECS = (
     _spec(
         "nullaxis_list_work_packages",
         _ACTOR + "List work packages. Filter by project, status id, assignee id, or text. "
+        "Closed items are included unless status is given. "
         "status and assignee are numeric ids, not names. offset is 1-based.",
         {
             "project": _PROJECT,
@@ -820,7 +821,7 @@ class Client:
 
     def _collection(self, path: str, offset: int, page_size: int, filters: list | None = None):
         query = {"offset": str(offset), "pageSize": str(page_size)}
-        if filters:
+        if filters is not None:  # [] means no filter; omitting it makes OpenProject return open items only
             query["filters"] = json.dumps(filters, separators=(",", ":"), ensure_ascii=False)
         return self.request("GET", path, query)
 
@@ -855,7 +856,7 @@ class Client:
             filters.append({"assignee": {"operator": "=", "values": [str(_positive_int(args["assignee"], "assignee"))]}})
         if "text" in args:
             filters.append({"subjectOrId": {"operator": "**", "values": [_body_text(args["text"], "text", 200)]}})
-        payload = self._collection(path, offset, page_size, filters or None)
+        payload = self._collection(path, offset, page_size, filters)
         elements, total = _elements(payload)
         items = []
         for item in elements:

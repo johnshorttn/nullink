@@ -78,15 +78,15 @@ def session_allowed(ident: dict, session: str) -> tuple[bool, str]:
 def read_after(after: int, session: str, limit: int = CATCHUP_MAX) -> list[dict]:
     out: list[dict] = []
     try:
-        with MESSAGES_FILE.open("r", encoding="utf-8") as f:
+        with MESSAGES_FILE.open("rb") as f:  # bytes: one bad line must not end the read
             for i, line in enumerate(f, start=1):
                 if i <= after or not line.strip():
                     continue
                 try:
                     m = json.loads(line)
-                except json.JSONDecodeError:
+                except ValueError:
                     continue
-                if m.get("session_id", "morc") != session:
+                if not isinstance(m, dict) or m.get("session_id", "morc") != session:
                     continue
                 m["id"] = i
                 if "created_at" not in m and m.get("ts"):
@@ -168,40 +168,58 @@ def _count_state():
     return end, data[:end].count(b"\n")
 
 
-async def tail_loop():
-    offset, lineno = await asyncio.to_thread(_count_state)
-    log.info("tailing %s from line %d", MESSAGES_FILE, lineno)
-    while True:
-        await asyncio.sleep(TAIL_SEC)
+async def _emit_line(raw: bytes, lineno: int) -> None:
+    if not raw.strip():
+        return
+    try:
+        m = json.loads(raw)
+    except ValueError:  # bad JSON or bad UTF-8
+        return
+    if not isinstance(m, dict):
+        return
+    m["id"] = lineno
+    if "created_at" not in m and m.get("ts"):
+        m["created_at"] = m["ts"]
+    sess = str(m.get("session_id") or "morc")
+    await sio.emit("message", {"session": sess, "messages": [m]}, room="s:" + sess)
+
+
+async def _tail_once(offset: int, lineno: int) -> tuple[int, int]:
+    """Emits the complete lines after offset. Returns the new (offset, line count)."""
+    try:
+        size = MESSAGES_FILE.stat().st_size
+    except FileNotFoundError:
+        return offset, lineno
+    if size < offset:  # truncated/rotated
+        return await asyncio.to_thread(_count_state)
+    if size == offset:
+        return offset, lineno
+    with MESSAGES_FILE.open("rb") as f:
+        f.seek(offset)
+        chunk = f.read(size - offset)
+    end = chunk.rfind(b"\n") + 1
+    for raw in chunk[:end].split(b"\n")[:-1]:
+        lineno += 1
         try:
-            size = MESSAGES_FILE.stat().st_size
-        except FileNotFoundError:
-            continue
-        if size < offset:  # truncated/rotated
-            offset, lineno = await asyncio.to_thread(_count_state)
-            continue
-        if size == offset:
-            continue
-        with MESSAGES_FILE.open("rb") as f:
-            f.seek(offset)
-            chunk = f.read(size - offset)
-        end = chunk.rfind(b"\n") + 1
-        if end == 0:
-            continue
-        offset += end
-        for raw in chunk[:end].split(b"\n")[:-1]:
-            lineno += 1
-            if not raw.strip():
-                continue
-            try:
-                m = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            m["id"] = lineno
-            if "created_at" not in m and m.get("ts"):
-                m["created_at"] = m["ts"]
-            sess = str(m.get("session_id") or "morc")
-            await sio.emit("message", {"session": sess, "messages": [m]}, room="s:" + sess)
+            await _emit_line(raw, lineno)
+        except Exception:
+            log.exception("skipping message line %d", lineno)
+    return offset + end, lineno
+
+
+async def tail_loop():
+    state = None
+    while True:
+        try:
+            if state is None:
+                state = await asyncio.to_thread(_count_state)
+                log.info("tailing %s from line %d", MESSAGES_FILE, state[1])
+            else:
+                state = await _tail_once(*state)
+        except Exception:
+            log.exception("message tail failed; retrying")
+            await asyncio.sleep(1)
+        await asyncio.sleep(TAIL_SEC)
 
 
 def _room_has_members(room: str) -> bool:
@@ -228,7 +246,10 @@ async def status_loop():
             d = {"bridge_down": True}
         if d != _last_status.get("replit"):
             _last_status["replit"] = d
-            await sio.emit("status", {"session": "replit", "data": d}, room="s:replit")
+            try:
+                await sio.emit("status", {"session": "replit", "data": d}, room="s:replit")
+            except Exception:
+                log.exception("status push failed")
 
 
 async def recheck_loop():
@@ -247,12 +268,17 @@ async def recheck_loop():
                     await sio.disconnect(s)
                 elif st == 200:
                     sess["ident"] = ident
+                    for r in list(sess["rooms"]):
+                        if not session_allowed(ident, r[2:])[0]:  # access narrowed since join
+                            await sio.leave_room(s, r)
+                            sess["rooms"].discard(r)
                     await sio.save_session(s, sess)
             except Exception:
                 continue
 
 
 _started = False
+_tasks: list[asyncio.Task] = []  # keeps the loops referenced; /rt/health fails if one has exited
 
 
 async def plain_app(scope, receive, send):
@@ -264,15 +290,16 @@ async def plain_app(scope, receive, send):
                 if not _started:
                     _started = True
                     for coro in (tail_loop(), status_loop(), recheck_loop()):
-                        asyncio.get_running_loop().create_task(coro)
+                        _tasks.append(asyncio.get_running_loop().create_task(coro))
                 await send({"type": "lifespan.startup.complete"})
             elif msg["type"] == "lifespan.shutdown":
                 await send({"type": "lifespan.shutdown.complete"})
                 return
     if scope["type"] == "http" and scope.get("path") == "/rt/health":
         n = len(list(sio.manager.get_participants("/", None))) if True else 0
-        body = json.dumps({"ok": True, "clients": n}).encode()
-        await send({"type": "http.response.start", "status": 200,
+        ok = bool(_tasks) and not any(t.done() for t in _tasks)
+        body = json.dumps({"ok": ok, "clients": n}).encode()
+        await send({"type": "http.response.start", "status": 200 if ok else 503,
                     "headers": [(b"content-type", b"application/json")]})
         await send({"type": "http.response.body", "body": body})
         return

@@ -54,6 +54,8 @@ MAX_BODY = 5 * 1024 * 1024            # JSON + base64 overhead around a 3 MB blo
 MAX_LABEL = 64
 MAX_HOST = 128
 MAX_PENDING_PER_TARGET = 16
+MAX_RESULTS_PER_TARGET = 32
+RESULT_LIMIT = (60, 600)
 SWEEP_SEC = 15
 CLAIM_TTL = 600
 HISTORY_SEC = 3600
@@ -402,19 +404,6 @@ def _phone_import_key(device_id: str) -> dict | None:
     return imp.key_for(device_id)
 
 
-def _publish_import_key(device_id: str, ik: dict, envelope: dict) -> bool:
-    pub = _b64(ik.get("pub"), 32, 32)
-    if ik.get("v") != 1 or ik.get("alg") != "X25519" or pub is None or ik.get("kid") != kid_of(pub):
-        return False
-    keys = imp.published()
-    keys[device_id] = {"kid": ik["kid"], "pub": ik["pub"],
-                       "payload": str(envelope.get("payload") or ""),
-                       "signature": str(envelope.get("signature") or ""),
-                       "published_at": int(time.time())}
-    server._atomic_write_json(imp.keys_file(), keys)
-    return True
-
-
 # ---------------------------------------------------------------- expiry
 
 def purge(now: float | None = None) -> int:
@@ -573,9 +562,9 @@ def _pair(h):
     if _b64(sig_pub, 32, 32) is None and _b64(sig_pub, 64, 200) is None:
         return h._json(400, {"error": "bad_target"})
     ik = gt.get("import_key") if isinstance(gt.get("import_key"), dict) else None
-    if ik and not _publish_import_key(did, ik, body):
+    if ik and not imp.valid_import_key(ik):
         return h._json(400, {"error": "bad_import_key"})
-    if not _phone_import_key(did):
+    if not ik and not _phone_import_key(did):
         return h._json(409, {"error": "no_import_key",
                              "message": "Publish the phone import key before pairing a grant target."})
     with _lock:
@@ -585,6 +574,8 @@ def _pair(h):
             return h._json(409, {"error": "target_cap", "cap": TARGET_CAP})
         if any(t.get("kid") == kid and t.get("status") == "active" for t in targets.values()):
             return h._json(409, {"error": "already_paired"})
+        if ik and (_phone_import_key(did) or {}).get("kid") != ik["kid"]:
+            imp.store_key(h, did, ik, body)
         tid = "nvt-" + secrets.token_hex(8)
         now = int(time.time())
         targets[tid] = {
@@ -732,8 +723,10 @@ def _put_impl(h, *, auto: bool = False):
                 return h._json(409, {"error": "already_" + str(req.get("status"))})
             if req.get("context_hash") != ch or req.get("kind") != kind:
                 return h._json(409, {"error": "context_mismatch"})
-            if auto and req.get("task_id") and req.get("task_id") != task_id:
+            if auto and req.get("task_id") != task_id:
                 return h._json(409, {"error": "task_mismatch"})
+            if auto and any(pol.get(k) and pol[k] != req.get(k) for k in ("tag", "actor")):
+                return h._json(409, {"error": "policy_mismatch"})
             req_exp = int(req.get("expires_at") or 0)
             if not req.get("hold") and req_exp > 0:
                 exp = min(exp, req_exp)
@@ -1117,6 +1110,8 @@ def _poll(h, t: dict, request_id: str):
 
 
 def _post_result(h, t: dict):
+    if not limits.hit("gres:" + t["target_id"], *RESULT_LIMIT):
+        return h._json(429, {"error": "rate_limited"})
     b = h._read_json() or {}
     if set(b) - {"request_id", "grant_id", "outcome", "sealed"}:
         return h._json(400, {"error": "bad_request", "message": "unknown fields"})
@@ -1137,7 +1132,21 @@ def _post_result(h, t: dict):
     resid = _new_id("res_")
     now = int(time.time())
     with _lock:
+        purge()
         ix = _index()
+        req = ix["requests"].get(rid) if rid else None
+        if rid and (not req or req.get("target_id") != t["target_id"]):
+            return h._json(404, {"error": "not_found"})
+        grant_id = gid or (req or {}).get("grant_id")
+        g = ix["grants"].get(grant_id) if grant_id else None
+        if gid and (not g or g.get("target_id") != t["target_id"] or (rid and g.get("request_id") != rid)):
+            return h._json(404, {"error": "not_found"})
+        if g and g.get("result_id"):
+            return h._json(409, {"error": "result_exists"})
+        if sum(1 for r in ix["results"].values() if r.get("target_id") == t["target_id"]) >= MAX_RESULTS_PER_TARGET:
+            return h._json(429, {"error": "too_many_results"})
+        if g:
+            g["result_id"] = resid
         if sealed is not None:
             server._atomic_write_json(_blob_path(resid), {"result_id": resid, "sealed": sealed})
         ix["results"][resid] = {"result_id": resid, "request_id": rid, "grant_id": gid,

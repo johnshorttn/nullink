@@ -5,11 +5,13 @@ Config: data/ai_rooms.json (John-controlled; edit with scripts/ai-rooms.py)
    "connections": {token_id: {"admin": bool, "allow_rooms": [...]|null,
                               "current": sid}}}
 allow_rooms null/missing = default: rooms the token is already in (minus channels).
+A list replaces the token's own rooms, so removing a room from it denies that room.
+Every writer must hold locked() across its whole load-modify-save.
 Admins may /channel into any id in "channels". deepseek is never reachable.
 Audit: data/ai_rooms_audit.jsonl
 """
 from __future__ import annotations
-import json, threading, time
+import contextlib, fcntl, json, os, secrets, threading, time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -33,11 +35,27 @@ def load() -> dict:
     return d
 
 
+@contextlib.contextmanager
+def locked():
+    """Exclusive lock for a load-modify-save, shared by server threads and scripts/ai-rooms.py."""
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    # Read-only is enough for flock and works when the other side's user created the file.
+    fd = os.open(CONFIG.with_suffix(".lock"), os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def save(d: dict) -> None:
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d, indent=2), encoding="utf-8")
-    tmp.replace(CONFIG)
+    tmp = CONFIG.with_name(f"{CONFIG.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(json.dumps(d, indent=2), encoding="utf-8")
+        tmp.replace(CONFIG)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def audit(event: dict) -> None:
@@ -80,26 +98,28 @@ def channels_for(tid: str, d: dict | None = None) -> list[str]:
     return channels(d) if is_admin(tid, d) else []
 
 
+def access(tid: str, token_sessions: list, d: dict | None = None) -> list[str]:
+    """Every session id this bearer connection may use. The only source of truth for bearer access."""
+    d = d or load()
+    return rooms_for(tid, token_sessions, d) + channels_for(tid, d)
+
+
 def allowed(tid: str, token_sessions: list, sid: str) -> bool:
-    """Extra access granted by the allowlist (token sessions are checked by caller)."""
-    sid = str(sid)
-    if sid in NEVER:
-        return False
-    d = load()
-    return sid in rooms_for(tid, token_sessions, d) or sid in channels_for(tid, d)
+    """Final decision: callers must not grant access from the token's own sessions first."""
+    return str(sid) in access(tid, token_sessions)
 
 
 def current(tid: str, token_sessions: list) -> str | None:
     d = load()
     cur = _conn(d, tid).get("current")
-    reach = rooms_for(tid, token_sessions, d) + channels_for(tid, d)
+    reach = access(tid, token_sessions, d)
     if cur and str(cur) in reach:
         return str(cur)
     return reach[0] if reach else None
 
 
 def _set_current(tid: str, sid: str) -> None:
-    with _lock:
+    with locked():
         d = load()
         c = d["connections"].setdefault(tid, {})
         c["current"] = sid

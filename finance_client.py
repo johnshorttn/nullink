@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -177,6 +179,17 @@ def _base() -> str:
     return base
 
 
+def _unanswered(method: str, path: str, exc: Exception) -> str:
+    """Error text for a call with no usable response. Once a write may have been sent, its outcome is unknown."""
+    reason = getattr(exc, "reason", None)
+    cause = reason if isinstance(reason, Exception) else exc
+    writes = method == "POST" and path != "/api/db/query" and not path.endswith("/preview")
+    if writes and not isinstance(cause, (ConnectionRefusedError, socket.gaierror)):
+        return (f"finance API outcome unknown ({type(cause).__name__}): the change may have been applied; "
+                "check its state before retrying")
+    return f"finance API unreachable ({type(cause).__name__})"
+
+
 def _request(method: str, path: str, body=None, content_type="application/json"):
     token = _token()
     if not token:
@@ -203,8 +216,8 @@ def _request(method: str, path: str, body=None, content_type="application/json")
         finally:
             exc.close()
         raise ValueError(f"finance API {exc.code}" + (f": {detail}" if detail else "")) from None
-    except (urllib.error.URLError, OSError) as exc:
-        raise ValueError(f"finance API unreachable ({type(exc).__name__})") from None
+    except (OSError, http.client.HTTPException) as exc:
+        raise ValueError(_unanswered(method, path, exc)) from None
     if len(raw) > MAX_RESPONSE:
         raise ValueError("finance API response too large")
     if "application/json" in ctype:

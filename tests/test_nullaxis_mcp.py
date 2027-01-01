@@ -499,6 +499,12 @@ class ApiTests(NullAxisTest):
         self.assertNotIn("description", listed["work_packages"][0])
         self.assertNotIn(SECRET, json.dumps(listed))
 
+        # OpenProject lists only open items when filters is missing, so "no filter" must be sent as [].
+        self.api.list_work_packages({})
+        self.assertEqual(self.fake.calls[-1][2]["filters"], "[]")
+        self.api.list_projects({})
+        self.assertNotIn("filters", self.fake.calls[-1][2])
+
         catalog = self.api.list_statuses_types_priorities({})
         self.assertEqual(catalog["statuses"][0]["name"], "New")
         self.assertEqual(catalog["types"][0]["id"], 1)

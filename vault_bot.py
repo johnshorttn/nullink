@@ -162,13 +162,17 @@ def _read(h, name, ip, ua):
         if len(_rate(name, "read_fail", READ_FAIL_WINDOW_SEC, now)) >= READ_FAIL_MAX:
             server.vault_audit("bot_read_denied", reason="locked", id=vid, source=name, ip=ip, ua=ua)
             return h._json(429, {"error": "locked", "message": "Too many bad codes; try again later."})
-        config = server.load_totp()
-        if not (config and config.get("enabled") and config.get("secret")):
+        # Same lock as login and step-up, so one code cannot pass twice. Order: _lock, then _auth_lock.
+        with server._auth_lock:
+            config = server.load_totp()
+            ready = bool(config and config.get("enabled") and config.get("secret"))
+            ok = bool(ready and vid and server.verify_totp(str(body.get("code") or ""), config, now=now, consume=True))
+        if not ready:
             server.vault_audit("bot_read_denied", reason="totp_not_enabled", id=vid, source=name, ip=ip, ua=ua)
             return h._json(403, {"error": "totp_not_enabled"})
         if not vid:
             return h._json(400, {"error": "id_required"})
-        if not server.verify_totp(str(body.get("code") or ""), config, now=now, consume=True):
+        if not ok:
             _rate_add(name, "read_fail", READ_FAIL_WINDOW_SEC, now)
             server.vault_audit("bot_read_denied", reason="bad_or_reused_code", id=vid, source=name, ip=ip, ua=ua)
             return h._json(403, {"error": "code_invalid", "message": "Need a fresh authenticator code from John."})

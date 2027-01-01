@@ -533,7 +533,8 @@ class GrantsV2Tests(GrantBase):
 
         # auto-put MUST be rejected while policy is always_ask
         st, _, rid1 = self.post_held_request(tgt, hold=True, tag="dnaworker",
-                                             task_id="task-keystyle-01", task_name="Keystyle Sync")
+                                             task_id="task-keystyle-01", task_name="Keystyle Sync",
+                                             actor="dnaworker")
         self.assertEqual(st, 201)
         now = int(time.time())
         gid1 = grants._new_id("g_")
