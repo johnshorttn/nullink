@@ -151,7 +151,7 @@ class WriterTests(FMBase):
         self.assertEqual(by["two.txt"]["created_src"], "added")
 
     def test_register_uses_source_mtime(self):
-        src = _put("chat-bridge/out/nullkey-x-1234567.apk", b"apk")
+        src = _put("out/nullkey-x-1234567.apk", b"apk")
         os.utime(src, (1650000000, 1650000000))
         st, _, js, _ = self.j("/api/files/register", {"path": str(src)})
         self.assertEqual(st, 200, js)

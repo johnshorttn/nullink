@@ -346,7 +346,7 @@ def device_for_status(h):
             h._json(401, {"error": "unauthorized"})
             return None
         if d["status"] != "active":
-            h._json(403, {"error": d["status"], "wipe": True})
+            nv._send_inactive(h, d)
             return None
         return d
     return nv._device_from_bearer(h)

@@ -1013,17 +1013,22 @@ def _register(h):
                          "pins": pins_manifest(pin, apk.get("version_code")), "server_time": int(now)})
 
 
+def _send_inactive(h, d) -> None:
+    """Answer for a device that is not active. Only an explicit owner revoke may wipe the phone."""
+    if d["status"] == "revoked":
+        h._json(403, {"error": "revoked", "wipe": True})
+    else:
+        h._json(403, {"error": d["status"], "message": "This phone is locked by the server for review. Nothing was wiped."})
+
+
 def _device_from_bearer(h):
     d = device_by_token(h._bearer_token())
     if not d:
         server.vault_audit("device_auth_failed", ip=_ctx(h)[0])
         h._json(401, {"error": "unauthorized"})  # 0.5.1: recoverable (re-register), never a wipe
         return None
-    if d["status"] == "revoked":  # explicit owner revoke: the only server answer that wipes a phone
-        h._json(403, {"error": "revoked", "wipe": True})
-        return None
-    if d["status"] == "flagged":
-        h._json(403, {"error": "flagged", "message": "This phone is locked by the server for review. Nothing was wiped."})
+    if d["status"] in ("revoked", "flagged"):
+        _send_inactive(h, d)
         return None
     return d
 

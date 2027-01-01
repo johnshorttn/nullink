@@ -52,7 +52,9 @@ XK_TAB = 0xff09
 XK_SPACE = 0x0020
 MAX_WINDOWS_ACCOUNTS = 12
 _live_guard = threading.Lock()
-_live: dict[str, "LiveVnc"] = {}
+_live: dict[str, "LiveVnc"] = {}  # by browser connection id, for Windows sign-in
+_open: set["LiveVnc"] = set()  # every proxied connection, with or without an id
+SESSION_CHECK_SEC = 5.0
 _signin_guard = threading.Lock()
 _signin_inflight: set[str] = set()
 
@@ -774,31 +776,54 @@ def plan_windows_login(password: str, wake: str, username: str = "",
 
 
 class LiveVnc:
-    def __init__(self, conn_id: str, owner_id: str, upstream: socket.socket, lock: threading.Lock):
+    def __init__(self, conn_id: str, owner_id: str, upstream: socket.socket, lock: threading.Lock,
+                 client: socket.socket | None = None):
         self.conn_id = conn_id
         self.owner_id = owner_id
         self.upstream = upstream
         self.lock = lock
+        self.client = client
         self.closed = False
 
+    def shutdown(self) -> None:
+        """End both sides now. Takes no send lock, so a stalled peer cannot delay it."""
+        self.closed = True
+        for sock in (self.upstream, self.client):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
-def register_live(conn_id: str, owner_id: str, upstream: socket.socket, lock: threading.Lock) -> LiveVnc | None:
-    if not conn_id or not owner_id:
+
+def register_live(conn_id: str, owner_id: str, upstream: socket.socket, lock: threading.Lock,
+                  client: socket.socket | None = None) -> LiveVnc | None:
+    if not owner_id:
         return None
-    live = LiveVnc(conn_id, owner_id, upstream, lock)
+    live = LiveVnc(conn_id, owner_id, upstream, lock, client)
     with _live_guard:
-        _live[conn_id] = live
+        _open.add(live)
+        if conn_id:
+            _live[conn_id] = live
     return live
 
 
-def unregister_live(conn_id: str, live: LiveVnc | None) -> None:
-    if live is not None:
-        live.closed = True
-    if not conn_id:
-        return
+def close_live(owner_id: str | None = None) -> int:
+    """Close the open connections of one owner session, or all of them."""
     with _live_guard:
-        current = _live.get(conn_id)
-        if current is live:
+        targets = [live for live in _open if owner_id is None or live.owner_id == owner_id]
+    for live in targets:
+        live.shutdown()
+    return len(targets)
+
+
+def unregister_live(conn_id: str, live: LiveVnc | None) -> None:
+    if live is None:
+        return
+    live.closed = True
+    with _live_guard:
+        _open.discard(live)
+        if _live.get(conn_id) is live:
             _live.pop(conn_id, None)
 
 
@@ -1486,9 +1511,27 @@ def _bridge(ws: WebSocket, upstream: socket.socket, lock: threading.Lock) -> Non
         thread.join(timeout=2)
 
 
+def _session_ok(session_valid) -> bool:
+    try:
+        return bool(session_valid())
+    except Exception:
+        return False
+
+
+def _watch_session(live: LiveVnc, session_valid, done: threading.Event) -> None:
+    """Close the connection once its session is gone, however busy the relay is."""
+    while not done.wait(SESSION_CHECK_SEC):
+        if not _session_ok(session_valid):
+            audit("session_ended")
+            live.shutdown()
+            return
+
+
 def proxy_session(sock: socket.socket, rfile, password: bytes,
-                  conn_id: str = "", owner_id: str = "") -> None:
-    """After the HTTP 101, offer None to the browser and type 2 to UltraVNC."""
+                  conn_id: str = "", owner_id: str = "", *, session_valid) -> None:
+    """After the HTTP 101, offer None to the browser and type 2 to UltraVNC.
+
+    session_valid() is polled while the connection is open and must not extend the session."""
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
@@ -1498,6 +1541,7 @@ def proxy_session(sock: socket.socket, rfile, password: bytes,
     upstream: socket.socket | None = None
     live: LiveVnc | None = None
     lock = threading.Lock()
+    done = threading.Event()
     try:
         sock.settimeout(20)
         ws.send_binary(RFB_VERSION)
@@ -1522,9 +1566,15 @@ def proxy_session(sock: socket.socket, rfile, password: bytes,
             except Exception:
                 pass
             return
-        live = register_live(conn_id, owner_id, upstream, lock)
+        live = register_live(conn_id, owner_id, upstream, lock, sock)
+        # Checked after registering: a revoke during the handshake is caught here or by close_live.
+        if live is None or not _session_ok(session_valid):
+            audit("session_ended")
+            return
         sock.settimeout(None)
         upstream.settimeout(None)
+        threading.Thread(target=_watch_session, args=(live, session_valid, done),
+                         name="vnc-session", daemon=True).start()
         ws.send_binary(b"\x00\x00\x00\x00")
         audit("connect_ok")
         _bridge(ws, upstream, lock)
@@ -1532,6 +1582,7 @@ def proxy_session(sock: socket.socket, rfile, password: bytes,
     except Exception as exc:
         audit("proxy_end", reason=type(exc).__name__)
     finally:
+        done.set()
         unregister_live(conn_id, live)
         if upstream is not None:
             try:
