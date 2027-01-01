@@ -106,6 +106,8 @@ class LeadSubmitSocketTests(unittest.TestCase):
         again = self.client.request(req)
         self.assertEqual((again["duplicate"], again["result"]["job_id"]), (True, r["result"]["job_id"]))
         self.assertEqual(len(self.master.call("agent_list_tasks", {})), 1)
+        self.assertEqual(self.master.get(r["result"]["job_id"])["state"], "held")
+        self.assertEqual([x["id"] for x in self.w.store.all("SELECT id FROM jobs")], [r["result"]["job_id"]])
 
     def test_core_is_free_and_submission_guarded_while_master_is_busy(self):
         entered, release, out = threading.Event(), threading.Event(), []
@@ -152,7 +154,59 @@ class LeadSubmitSocketTests(unittest.TestCase):
             t = threading.Thread(target=probe)
             t.start()
             t.join()
-            return {"id": jid, "state": "held"}
+            return {"id": jid, "project": P, "state": "held"}
         with patch.object(self.svc, "_master_call", call):
             r = self.client.request({"op": "job_status", "envelope": self.client.envelope("job.status", {"job_id": jid})})
         self.assertEqual((r["result"]["master"]["state"], free), ("held", [True]))
+
+    def submit_as(self, who, prompt="do it", worker="codex"):
+        c = Client(self.client.path, who, self.w.keyring.get(who))
+        return c.request({"op": "submit", "prompt": prompt, "envelope": c.envelope(
+            "job.submit", {"project": P, "worker": worker, "prompt_hash": H("do it"), "request_key": "k"})})
+
+    def status(self, jid, who="jinx"):
+        c = Client(self.client.path, who, self.w.keyring.get(who))
+        return c.request({"op": "job_status", "envelope": c.envelope("job.status", {"job_id": jid})})
+
+    def test_refused_submissions_create_nothing(self):
+        for kw, code in (({"who": "codex"}, "not_lead"), ({"who": "gemini"}, "not_lead"),
+                         ({"who": "jinx", "prompt": "do something else"}, "prompt_mismatch"),
+                         ({"who": "jinx", "worker": "cursor"}, "worker_disabled")):
+            r = self.submit_as(**kw)
+            self.assertEqual((r["ok"], r["error"]), (False, code))
+        self.assertEqual(self.master.call("agent_list_tasks", {}), [])
+        self.assertEqual(self.w.store.all("SELECT id FROM jobs"), [])
+
+    def finished(self, jid, project, output):
+        self.master.db.execute("INSERT INTO jobs(id,project,prompt,state,created,updated,output,request_key) VALUES(?,?,?,?,1,1,?,?)",
+                               (jid, project, "p", "succeeded", output, jid))
+        self.master.db.commit()
+
+    def test_status_returns_output_of_own_project_to_leads_only(self):
+        self.finished("a" * 32, P, "fine")                  # a direct-mode job: the queue has no row for it
+        r = self.status("a" * 32)
+        self.assertEqual((r["result"]["queue"], r["result"]["master"]["output_tail"]), (None, "fine"))
+        self.assertEqual(self.status("a" * 32, "codex")["error"], "not_lead")
+        self.assertEqual(self.status("f" * 32)["result"], {"job_id": "f" * 32, "queue": None, "master": None})
+
+    def test_status_refuses_jobs_of_another_project(self):
+        self.finished("b" * 32, "other", "SECRET OUTPUT")
+        self.finished("c" * 32, "other", "SECRET OUTPUT")
+        self.w.job("b" * 32)                                 # an nbis queue job named after the other master job
+        self.w.job("q1")
+        self.w.store.conn.execute("UPDATE jobs SET project='other' WHERE id='q1'")
+        for intake in ((P,), (P, "other")):                  # not fronted, then fronted but not led by jinx
+            self.svc.qcfg.intake_projects = intake
+            for jid in ("b" * 32, "c" * 32, "q1"):
+                r = self.status(jid)
+                self.assertEqual((r["ok"], r["error"]), (False, "not_lead"))
+                self.assertNotIn("SECRET", json.dumps(r))
+        self.assertEqual(self.w.audit_actions().count("job.status_denied"), 6)
+
+    def test_lead_of_another_fronted_project_reads_only_that_project(self):
+        self.svc.qcfg.intake_projects = (P, "other")
+        self.w.roles.bind(self.w.a["john"], "other", "project", "", "project_lead", "gemini", 0, "test")
+        self.finished("a" * 32, P, "nbis output")
+        self.finished("b" * 32, "other", "other output")
+        self.assertEqual(self.status("b" * 32, "gemini")["result"]["master"]["output_tail"], "other output")
+        self.assertEqual(self.status("a" * 32, "gemini")["error"], "not_lead")

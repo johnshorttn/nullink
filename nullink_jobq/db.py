@@ -19,6 +19,8 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sys
+import time
 
 ADVISORY_KEY = 7262021     # pg_advisory_xact_lock key for the queue's single-writer rule
 _SERIAL_TABLES = ("role_bindings", "approvals", "leases", "deliveries", "events")
@@ -106,19 +108,75 @@ class _PgCursor:
 
 
 class PgConn:
-    kind = "postgres"
+    """One Postgres connection that is opened again after it drops.
 
-    def __init__(self, dsn, search_path=None, connect=None):
+    A lost connection is replaced only between transactions. Work that was under way fails to its
+    caller and is never replayed, because its commit may or may not have landed. Only BEGIN and plain
+    reads, which change nothing, are tried once more on the new connection.
+    setup: statements run on every new connection before it is used (role, read-only mode).
+    """
+    kind = "postgres"
+    RETRY_BASE, RETRY_MAX = 1.0, 30.0       # seconds between connection attempts while Postgres is down
+
+    def __init__(self, dsn, search_path=None, connect=None, setup=()):
         import psycopg
         from psycopg.rows import dict_row
         self.IntegrityError = psycopg.IntegrityError
         self.DatabaseError = psycopg.DatabaseError
-        self.raw = (connect or psycopg.connect)(dsn, autocommit=True, row_factory=dict_row)
+        self._connect = lambda: (connect or psycopg.connect)(dsn, autocommit=True, row_factory=dict_row)
+        self._unavailable = psycopg.OperationalError
         self._tx = False
+        self._failures = 0
+        self._retry_at = 0.0
+        self._setup = list(setup)
         if search_path:
             if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", search_path):
                 raise ValueError("bad search_path")
-            self.raw.execute(f"SET search_path TO {search_path}")
+            self._setup.insert(0, f"SET search_path TO {search_path}")
+        self.raw = self._open()
+
+    def _open(self):
+        raw = self._connect()
+        try:
+            for sql in self._setup:
+                raw.execute(sql)
+        except BaseException:
+            raw.close()         # never use a connection that is not confined as asked
+            raise
+        return raw
+
+    def _lost(self, exc):
+        """True if exc means the connection is gone (57P0x: the server is ending this session)."""
+        if not self.raw.closed and not (getattr(exc, "sqlstate", None) or "").startswith("57P0"):
+            return False
+        self.raw.close()
+        return True
+
+    def _ensure(self):
+        """Outside a transaction only: replace a closed connection, at most one attempt per backoff step."""
+        if not self.raw.closed:
+            return
+        wait = self._retry_at - time.monotonic()
+        if wait > 0:
+            raise self._unavailable(f"database connection lost; next attempt in {wait:.0f} s")
+        try:
+            self.raw = self._open()
+        except Exception:
+            self._retry_at = time.monotonic() + min(self.RETRY_MAX, self.RETRY_BASE * 2 ** min(self._failures, 10))
+            self._failures += 1
+            raise
+        self._failures, self._retry_at = 0, 0.0
+        print("database connection re-established", file=sys.stderr, flush=True)
+
+    def _retry_once(self, fn):
+        self._ensure()
+        try:
+            return fn()
+        except self.DatabaseError as exc:
+            if not self._lost(exc):
+                raise
+        self._ensure()
+        return fn()
 
     @property
     def in_transaction(self):
@@ -126,9 +184,21 @@ class PgConn:
 
     def execute(self, sql, args=()):
         q, returning = translate(sql)
-        return _PgCursor(self.raw.execute(q, tuple(args)), returning)
+        run = lambda: _PgCursor(self.raw.execute(q, tuple(args)), returning)
+        if not self._tx and sql.lstrip()[:6].upper() == "SELECT":
+            return self._retry_once(run)
+        if not self._tx:
+            self._ensure()
+        try:
+            return run()
+        except self.DatabaseError as exc:
+            self._lost(exc)
+            raise
 
     def begin(self):
+        self._retry_once(self._begin)
+
+    def _begin(self):
         self.raw.execute("BEGIN")
         self._tx = True
         try:
@@ -140,12 +210,19 @@ class PgConn:
     def commit(self):
         try:
             self.raw.execute("COMMIT")
+        except self.DatabaseError as exc:
+            self._lost(exc)
+            raise
         finally:
             self._tx = False
 
     def rollback(self):
         try:
-            self.raw.execute("ROLLBACK")
+            if not self.raw.closed:
+                self.raw.execute("ROLLBACK")
+        except self.DatabaseError as exc:
+            if not self._lost(exc):     # a dropped session was rolled back by the server
+                raise
         finally:
             self._tx = False
 
