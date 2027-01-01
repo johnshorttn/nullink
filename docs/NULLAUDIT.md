@@ -59,8 +59,10 @@ The package has no imports from Nullink and runs as separate processes and OS us
 - **Per-server chain**: `prev_hash` links, gapless `server_seq`; each entry Ed25519-signed by the server's key.
 - **Central chain** in ingest order: `SHA-256("nullaudit/central/v1\0" || prev || entry_hash || JCS({ingest_seq, server_id, server_seq, ts_received}))`.
 - **Postgres re-checks every hash in a trigger** (`audit.check_chain`, SECURITY DEFINER) before a row is accepted; the ingest role cannot move the chain head except by inserting a valid row.
+- **Displayed columns are checked against the hashed text**: a second trigger (`audit.check_columns`, migration 004) refuses a row whose summary, details, result, actor, … differ from its canonical text, and cards, rows, the stream, exports and `verify` report a later edit as broken. `clock_skew_ms` and tags have no signed copy and are not covered.
+- **Who a socket producer may speak for**: the agent trusts `ui_session` and `a2a_token` claims only from the OS users in `trusted_producers` (agent config; names or UIDs). Anyone else's claim is stored as `unverified`, never administrator, and tagged `identity-untrusted-producer`. `os_user` identities come from the kernel-provided UID (role registry `uids`, else the OS account name); a different claimed name is tagged `identity-mismatch`. With no `trusted_producers`, nobody is trusted.
 - **Append-only**: no login role has UPDATE/DELETE/TRUNCATE on evidence tables; BEFORE UPDATE/DELETE/TRUNCATE triggers on top; reader role is `default_transaction_read_only`.
-- **Idempotent ingest**: `PUT /v1/servers/{id}/batches/{first_seq}`; duplicates return the same 200, gaps 409 `gap`, different content for a stored seq 409 `fork` (+ a chained `integrity.fork_detected` event).
+- **Idempotent ingest**: `PUT /v1/servers/{id}/batches/{first_seq}`; duplicates return the same 200, gaps 409 `gap`, different content for a stored seq 409 `fork` (+ a chained `integrity.fork_detected` event), a first new entry that does not link to the stored one 409 `prev_hash_mismatch` (+ a chained `integrity.prev_hash_mismatch` event, at most one per server per hour). The agent logs any such state as `ship failed: <state>` and backs off up to 5 minutes.
 - **Offline**: the agent keeps entries in its spool until acked; never drops silently (pressure/overflow become chained events; approvals, identity, config, sudo, ssh, vault, destructive are always kept).
 - **Heartbeats** every 5 min; 15 min of silence flips the server to `silent` and records `server.silent`.
 - **Legacy import** is read-only (O_RDONLY, SQLite `mode=ro`), idempotent, snapshots each file's SHA-256 first, flags shrink/rotation as `tamper-suspected`, and marks rows **"not chained (legacy)"**. Live tailing after cutover produces chained entries.
@@ -68,7 +70,7 @@ The package has no imports from Nullink and runs as separate processes and OS us
 ## Content policy (John, 7:05 PM ET)
 
 - **Full messages and full details are stored**, including Council message text, prompts, command lines and output.
-- **Secrets are removed at the source** before hashing: values of secret-only keys (password, token, api_key, key, cookie, authorization, env, signature, payload_b64, otp, pin, …) and anything in free text that looks like a GitHub/AWS/Slack/OpenAI/Anthropic/xAI/Google/Stripe key, JWT, PEM private key, Bearer/Basic credential, URL password, sensitive query value, `KEY=secret` assignment, `--password x` flag, `mysql -pX`, or a high-entropy token. Each becomes `«redacted:<type>»`; the rest of the text stays. Hashes, commit ids, UUIDs and paths are kept.
+- **Secrets are removed at the source** before hashing: values of secret-only keys (password, token, api_key, key, cookie, authorization, env, signature, payload_b64, otp, pin, …, and compound names ending in token, passphrase or credential such as `share_token`; `token_id`, `tokens_in`, `tokens_out` stay readable) and anything in free text that looks like a GitHub/AWS/Slack/OpenAI/Anthropic/xAI/Google/Stripe key, JWT, PEM private key, Bearer/Basic credential, URL password, sensitive query value, `KEY=secret` assignment, `--password x` flag, `mysql -pX`, or a high-entropy token. Each becomes `«redacted:<type>»`; the rest of the text stays. Hashes, commit ids, UUIDs and paths are kept.
 - The collector scans again on arrival; a hit is tagged `secret-suspected` (never rewritten, which would break the chain).
 - Redaction failure fails closed (details dropped, `redaction-failed` tag).
 - Guest names/IPs are kept and tagged `pii`.
@@ -83,7 +85,8 @@ The package has no imports from Nullink and runs as separate processes and OS us
 | Bots **not ticked** | same credentials | refused with 403 `bot_not_allowed` on every path (events, one entry, timelines, export, SSE stream, viewer files). The refusal is itself an `audit.access.denied` event |
 | Anyone else | — | 401/403/404 |
 
-`audit.read` rows are hidden from normal listings and from the live stream (avoids read→event→read loops); add `include_reads=1` to see them.
+`audit.read.*` rows are hidden from normal listings and from the live stream (avoids read→event→read loops); add `include_reads=1` to see them. Changes to bot access (`audit.readers.*`) are always shown.
+The stream follows the same rules as other reads: it is refused (503) when it cannot be recorded, and it closes within about 5 seconds of the bot being unticked.
 
 ### Bot access screen (user management)
 
@@ -99,7 +102,7 @@ One checkbox per bot, **default: nobody**. Bots known from the role registry, `k
 `/events` (filters: `q`, `tag` (repeat = AND), `actor`, `server`, `action`, `action_prefix`, `result`, `job_id`, `project`,
 `source`, `actor_kind`, `integrity`, `destructive=1`, `day` / `from` / `to` (ET days or UTC), `limit` ≤ 200, keyset `cursor`, `dir`),
 `/events/{event_id}` (full card + live integrity check), `/jobs/{id}/timeline`, `/actors/{id}/events`, `/days/{YYYY-MM-DD}`,
-`/servers`, `/tags`, `/integrity`, `/export?format=ndjson|csv` (with "chain ok"/"chain broken at seq N"),
+`/servers`, `/tags`, `/integrity`, `/export?format=ndjson|csv` (at most 20,000 rows; the last lines give `truncated` and the `next_cursor` to pass as `cursor=`; an unfiltered export says "chain ok" after checking the central chain over its range, a filtered one only "entry hashes ok"),
 `/stream` (SSE, `id:` = ingest_seq, resume with `Last-Event-ID`; Postgres LISTEN/NOTIFY server-side, no polling),
 POST `/events/{id}/tags`, DELETE `/events/{id}/tags/{tag}` (John only).
 Bot access: `GET/POST /admin/readers` (John only). Full entries: `GET /events/{id}?full=1`, `POST /events/{id}/full-access`, `GET /full-access`, `POST /admin/full-access/{request_id}/approve|deny`, `GET /export?full=1` (John only).
@@ -152,6 +155,8 @@ with a dedicated Ed25519 key (not the DB credential). Sinks are pluggable (`null
 
 Each successful copy is recorded in `audit.checkpoint_witnesses`; a failed copy becomes an `integrity.witness_failed` event and never blocks the log.
 `python3 -m nullaudit.cli verify` re-checks the central chain, every server chain, every entry signature and the latest checkpoint (detects edits, deletions and tail truncation).
+Pass `--checkpoint-pubkey`; without it, or with no checkpoint stored, the result is "checkpoint unverified" and the exit code is 3 (0 = verified, 2 = broken) unless `--allow-unverified-checkpoint` is given.
+A database owner could remove the newest entries *and* their checkpoints, so also pass `--witness-checkpoint checkpoint-….json`, a copy fetched from nullwin1 or GitHub: that is the only check that catches it.
 
 ## Trail coverage (RA-2 inventory)
 
@@ -164,7 +169,7 @@ Each successful copy is recorded in `audit.checkpoint_witnesses`; a failed copy 
 | 13 | MCP gateway `approval.db` | SQLite `mode=ro`, native seq/prev/hash kept |
 | 14 | MCP upstream calls (both files) | adapter |
 | 16–19 | InterServer broker, recovery broker, nvoob, nulldo | adapters |
-| 20–21, 24 | SSH accept/fail, sudo, logind sessions, systemd unit jobs | journald source |
+| 20–21, 24 | SSH accept/fail, sudo, logind sessions, systemd unit jobs | journald source; only records whose kernel-supplied fields (`_UID`, `_EXE`) fit the program are trusted, so `logger -t sudo` is ignored. Tag `journal-exe-missing`: the program exited before journald could read its path |
 | nullwin1 | Security/System/RDP/OpenSSH/Defender (4624/4625/4672/4688/4720…/1102/7045/1149/21–25…) | `wevtutil` source; WorkspaceLauncher adapter |
 | planned | Council relay `audit.jsonl`, Council jobs audit (v4 §12), NullAxis ledger | adapters ready; jobs/relay/hook producers submit via `nullaudit.client.submit()` |
 | audit of the audit | reads, tag changes, verify, checkpoints, witness failures, forks, gaps, rollback, silence, spool overflow, roles loaded | collector's own chain (`server_id=collector`) |
@@ -178,10 +183,10 @@ Nothing below has been done. John said yes to steps 1, 2 and 9 in principle (dec
 
 1. Install the Postgres driver: `apt install python3-psycopg` (main VPS). *(decision 2: yes, at deploy)*
 2. Create DB + roles: `sudo -u postgres psql -f nullaudit/sql/000_create_database_and_roles.sql`, then set passwords with `\password` into root-owned 0600 files under `/etc/nullaudit/secrets/`. *(decision 1: separate database, yes)*
-3. Apply schema: `sudo -u postgres psql -d nullaudit -f nullaudit/sql/001_nullaudit_schema.sql`.
+3. Apply schema: `sudo -u postgres psql -d nullaudit -f nullaudit/sql/001_nullaudit_schema.sql`, then `002_…`, `003_…` and `004_projected_columns_guard.sql` in order.
 4. Create OS users `nullaudit-agent`, `nullaudit-collector`, `nullaudit-ro`; grant read-only ACLs on the audit files/DBs listed in `deploy/agent.main-vps.example.json` (including the Caddy access log) and `systemd-journal` membership for the agent (permission changes).
 5. Keys: `python3 -m nullaudit.cli keygen --out …` for each agent, the collector chain and the checkpoint key; run `enroll-sql` output for each server (main-vps, collector, nullwin1).
-6. Install and start `nullaudit-collector.service` (listens on 100.93.224.4:8790 only), `nullaudit-agent.service`, `nullaudit-api.service` (127.0.0.1:8791). Create `/var/lib/nullaudit/api/` (0700, owned by the API user) for `bot-readers.json` and `full-access.json`.
+6. Install and start `nullaudit-collector.service` (listens on 100.93.224.4:8790 only), `nullaudit-agent.service`, `nullaudit-api.service` (127.0.0.1:8791). Create `/var/lib/nullaudit/api/` (0700, owned by the API user) for `bot-readers.json` and `full-access.json`. The API unit needs its `SupplementaryGroups=nullaudit-agent` and its user in the agent's `trusted_producers`. Each start runs `--check-audit` as the API user; check `journalctl -u nullaudit-api` for "audit self-check recorded".
 7. One-time legacy import: `python3 -m nullaudit.legacy.importer --config /etc/nullaudit/legacy.json`.
 8. nullwin1: create local service account in Event Log Readers, install Python + agent as a service, enrol.
 9. Checkpoint copies *(decision 3: both on, at deploy)*: (a) nullwin1 — create `nullaudit-witness` account with an SSH key restricted to SFTP/scp into `C:\ProgramData\nullaudit-witness`, pin its host key, set `enabled:true`; (b) GitHub — create private repo `johnshorttn/nullaudit-anchors`, add a write deploy key held only on the VPS, protect `main` against force-push, clone to `/var/lib/nullaudit/anchors`, set `enabled:true`.

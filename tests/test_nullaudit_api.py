@@ -8,9 +8,11 @@ import socket
 import time
 import unittest
 import urllib.parse
+from pathlib import Path
+from unittest import mock
 
 from nullaudit.api.readers import ReaderRegistry
-from nullaudit.api.server import Api, serve
+from nullaudit.api.server import Api, check_audit, serve
 from tests.nullaudit_helpers import Env
 
 GATE = "test-gate-secret-not-real"
@@ -176,7 +178,17 @@ class ApiTests(ApiBase):
         # if the read cannot be recorded, a bot read is refused (fail closed)
         self.audit_ok = False
         self.assertEqual(self.req("/api/v1/events?q=other", who="bot")[0], 503)
+        self.assertEqual(self.req("/api/v1/events?q=other", who="bot")[0], 503)  # an identical retry too
+        for _ in range(2):
+            st, js = self.req("/api/v1/stream", who="bot")  # a JSON refusal, no stream data
+            self.assertEqual((st, js["error"]), (503, "read_not_recorded"))
         self.assertEqual(self.req("/api/v1/events?q=other", who="john")[0], 200)
+        self.audit_ok = True
+        count = lambda: len(self.env.store.query({"action_prefix": "audit.read.", "q": "other", "actor": "morc"})["items"])
+        self.assertEqual(count(), 0)
+        for _ in range(2):  # recorded once, then deduplicated
+            self.assertEqual(self.req("/api/v1/events?q=other", who="bot")[0], 200)
+            self.assertEqual(count(), 1)
 
     def test_john_manual_tags_are_audited(self):
         st, js = self.req("/api/v1/events?action=vault.delete")
@@ -197,7 +209,8 @@ class ApiTests(ApiBase):
     def test_export_servers_tags_integrity(self):
         st, body = self.req("/api/v1/export?format=ndjson&job_id=J12")
         lines = body.decode().strip().split("\n")
-        self.assertEqual(json.loads(lines[-1])["verification"], "chain ok")
+        self.assertEqual(json.loads(lines[-1]), {"verification": "entry hashes ok", "count": 2, "truncated": False,
+                                                 "next_cursor": None})
         self.assertEqual(len(lines), 3)
         st, js = self.req("/api/v1/servers")
         main = [s for s in js["servers"] if s["server_id"] == "main-vps"][0]
@@ -225,6 +238,88 @@ class ApiTests(ApiBase):
         ids2, buf2 = self._read_ids(s, 1)
         s.close()
         self.assertIn(ids[0], ids2)
+
+    def _bot_sse(self, path):
+        return self._sse(path, {"X-Nullaudit-User": "morc", "X-Nullaudit-Kind": "editor"})
+
+    def test_revoking_a_bot_closes_its_open_stream(self):
+        self.readers.set_allowed("morc", True, "john")
+        head = self.env.store.central_head()[0]
+        s = self._bot_sse(f"/api/v1/stream?since={head}")
+        self.a.submit({"action": "job.started", "actor_id": "codex", "summary": "before revoke"})
+        self.a.ship_once()
+        ids, buf = self._read_ids(s, 1)
+        self.assertIn(b"before revoke", buf)
+        self.readers.set_allowed("morc", False, "john")
+        self.a.submit({"action": "job.started", "actor_id": "codex", "summary": "after revoke"})
+        self.a.ship_once()
+        rest, start = b"", time.time()
+        while chunk := s.recv(65536):  # b"" = closed by the server
+            rest += chunk
+        s.close()
+        self.assertLess(time.time() - start, 4)  # well before stream_max_sec
+        self.assertNotIn(b"after revoke", rest)
+
+    def test_reader_changes_show_by_default_in_list_and_stream(self):
+        head = self.env.store.central_head()[0]
+        for allowed in (True, False):
+            self.assertEqual(self.req("/api/v1/admin/readers", "POST", body={"bot": "morc", "allowed": allowed})[0], 200)
+        actions = [i["sections"]["what"]["action"] for i in self.req("/api/v1/events")[1]["items"]]
+        self.assertIn("audit.readers.grant", actions)
+        self.assertIn("audit.readers.revoke", actions)
+        self.assertFalse([a for a in actions if a.startswith("audit.read.")])
+        s = self._sse(f"/api/v1/stream?since={head}")
+        _ids, buf = self._read_ids(s, 2)
+        s.close()
+        self.assertIn(b"audit.readers.grant", buf)
+        self.assertIn(b"audit.readers.revoke", buf)
+        self.assertNotIn(b"audit.read.", buf)
+
+    def test_edited_columns_are_shown_as_broken_everywhere(self):
+        eid = self.req("/api/v1/events?action=file.commit")[1]["items"][0]["event_id"]
+        seq = self.env.store.get_event(event_id=eid)["ingest_seq"]
+        db = self.env.store.db
+        db.execute("DROP TRIGGER events_no_upd")
+        db.execute("UPDATE events SET summary='forged', details='{}' WHERE event_id=?", (eid,))
+        integ = self.req(f"/api/v1/events/{eid}")[1]["sections"]["integrity"]
+        self.assertEqual((integ["ok"], integ["status"]), (False, "broken (columns edited: summary, details)"))
+        self.assertFalse(self.req("/api/v1/events?action=file.commit")[1]["items"][0]["sections"]["integrity"]["ok"])
+        rows = {r["event_id"]: r["integrity_ok"] for r in self.req("/api/v1/events?view=rows")[1]["items"]}
+        self.assertFalse(rows.pop(eid))
+        self.assertTrue(rows and all(rows.values()))
+        check = self.req("/api/v1/integrity")[1]["recent_check"]
+        self.assertEqual((check["ok"], check["broken_at"]), (False, seq))
+        self.assertIn(f"# entry broken at seq {seq}".encode(), self.req("/api/v1/export?format=csv&job_id=J12")[1])
+        s = self._sse(f"/api/v1/stream?since={seq - 1}")
+        _ids, buf = self._read_ids(s, 1)
+        s.close()
+        self.assertIn(b'"integrity_ok": false', buf)
+
+    def test_export_reports_truncation_and_resumes(self):
+        export = lambda q="": self.req("/api/v1/export?" + q)[1].decode().strip().split("\n")
+        with mock.patch("nullaudit.api.server.EXPORT_MAX_ROWS", 2):
+            first = export()
+            end = json.loads(first[-1])
+            self.assertEqual((end["verification"], end["count"], end["truncated"]), ("chain ok", 2, True))
+            csv_text = self.req("/api/v1/export?format=csv")[1].decode()
+            self.assertIn(f"# truncated: true; next_cursor: {end['next_cursor']}", csv_text)
+        rest = export("cursor=" + end["next_cursor"])
+        self.assertEqual(json.loads(rest[0])["server_seq"], 3)
+        self.assertEqual(json.loads(rest[-1])["verification"], "chain ok")
+        self.assertFalse(json.loads(rest[-1])["truncated"])
+        self.assertEqual(self.req("/api/v1/export?cursor=junk")[0], 400)
+
+    def test_unfiltered_export_detects_deleted_entries(self):
+        last = lambda q="": json.loads(self.req("/api/v1/export?" + q)[1].decode().strip().split("\n")[-1])["verification"]
+        self.assertEqual(last(), "chain ok")
+        db = self.env.store.db
+        db.execute("DROP TRIGGER events_no_del")
+        head = self.env.store.central_head()[0]
+        db.execute("DELETE FROM events WHERE ingest_seq=?", (head,))  # the tail, chain_head left behind
+        self.assertEqual(self.api.export({}, "ndjson")[0].decode().strip().split("\n")[-1].count(f"broken at seq {head}"), 1)
+        db.execute("DELETE FROM events WHERE ingest_seq=2")
+        self.assertIn("chain broken at seq 2", self.api.export({}, "ndjson")[0].decode())
+        self.assertEqual(last("job_id=J12"), "entry hashes ok")  # a filtered export never claims the chain
 
     def test_optional_viewer_static(self):
         st, html = self.req("/")
@@ -371,6 +466,27 @@ class BotAccessTests(ApiBase):
         finally:
             self.api.store.servers_overview = orig
         self.assertEqual(self.req("/api/v1/servers")[0], 200)
+
+
+class DeployTests(unittest.TestCase):
+    def test_api_unit_can_reach_the_agent_socket(self):
+        unit = (Path(__file__).resolve().parent.parent / "nullaudit/deploy/nullaudit-api.service").read_text()
+        self.assertRegex(unit, r"(?m)^SupplementaryGroups=nullaudit-agent$")
+        self.assertRegex(unit, r"(?m)^ExecStartPre=-.*nullaudit\.api\.server .*--check-audit$")
+
+    def test_check_audit_submits_through_the_socket(self):
+        from nullaudit.agent.socket_server import serve as serve_socket
+        env = Env()
+        self.addCleanup(env.close)
+        agent = env.agent("main-vps")
+        path = str(env.dir / "agent.sock")
+        with self.assertLogs("nullaudit.api", level="ERROR"):
+            self.assertEqual(check_audit({"agent_socket": path}), 1)
+        srv = serve_socket(agent, path)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.assertEqual(check_audit({"agent_socket": path}), 0)
+        self.assertIn("audit.api.selfcheck", agent.spool.pending(1)[0]["canonical"])
 
 
 if __name__ == "__main__":

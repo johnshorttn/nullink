@@ -7,6 +7,7 @@
   "collector_url": "http://100.93.224.4:8790",
   "socket_path": "/run/nullaudit/agent.sock",
   "socket_mode": "660",
+  "trusted_producers": ["nullaudit-ro"],
   "roles_file": "/etc/nullaudit/roles.json",
   "hmac_key_file": "/run/credentials/nullaudit-agent.service/hmac-key",
   "heartbeat_sec": 300,

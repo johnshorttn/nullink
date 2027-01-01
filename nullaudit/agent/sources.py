@@ -1,5 +1,6 @@
-"""Live sources the agent tails (read-only). Each has poll() -> list[producer events] and keeps
-its position in the spool's agent_state so restarts resume without duplicates.
+"""Live sources the agent tails (read-only). Each has read() -> (producer event or None, position) pairs.
+The agent saves a position in the spool's agent_state in the same transaction as its event, so a restart
+neither repeats nor skips records. poll() is the one-shot form: it saves every position and returns a list.
 
   JsonlTail       Nullink/NullVault/broker JSONL audit files (after the legacy import cutover)
   SqlitePoll      one audit table, opened mode=ro (master worker, recovery, MCP approval.db)
@@ -9,6 +10,7 @@ its position in the spool's agent_state so restarts resume without duplicates.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -20,7 +22,28 @@ import xml.etree.ElementTree as ET
 from nullaudit.legacy.adapters import adapt
 
 
+def bad_record_event(name: str, exc: BaseException, position: dict | None) -> dict:
+    """Stands in for a record that cannot be parsed or stored, so the loss is visible in the chain."""
+    return {"action": "agent.source_record_failed", "actor_id": "system:agent", "actor_kind": "system",
+            "identity_source": "agent", "category": "audit_meta", "result": "failed", "target": name,
+            "summary": f"A record from {name} could not be recorded ({type(exc).__name__}).",
+            "details": {"err": type(exc).__name__,
+                        "position": {k.split(":", 2)[-1]: v for k, v in (position or {}).items()}},
+            "source": {"name": name}, "tags": ["gap"]}
+
+
 class _StateMixin:
+    def _pos(self, **kv) -> dict:
+        return {f"src:{self.name}:{k}": v for k, v in kv.items()}
+
+    def poll(self) -> list[dict]:
+        out = []
+        for ev, position in self.read():
+            if ev is not None:
+                out.append(ev)
+            self.spool.set_state(position)
+        return out
+
     def _get(self, k, default=None):
         return self.spool._get(f"src:{self.name}:{k}", default)
 
@@ -40,29 +63,27 @@ class JsonlTail(_StateMixin):
             self._set("offset", size)
             self._set("cutover_offset", size)  # chain coverage starts here (recorded on first poll)
 
-    def poll(self) -> list[dict]:
-        out = []
+    def read(self):
         try:
             fd = os.open(self.path, os.O_RDONLY)
         except FileNotFoundError:
-            return out
+            return
         try:
             st = os.fstat(fd)
             off = int(self._get("offset", 0))
             ino = self._get("inode")
             if ino not in (None, st.st_ino) or st.st_size < off:
-                out.append({"action": "legacy.source_changed", "actor_id": "system:agent", "actor_kind": "system",
+                yield ({"action": "legacy.source_changed", "actor_id": "system:agent", "actor_kind": "system",
                             "identity_source": "agent", "category": "audit_meta", "result": "info",
                             "target": self.path, "tags": ["tamper-suspected" if st.st_size < off and ino == st.st_ino else "rotated"],
                             "summary": f"{os.path.basename(self.path)} was rotated or shrank; tailing restarts at 0.",
-                            "details": {"seq_from": off, "bytes": st.st_size}})
+                            "details": {"seq_from": off, "bytes": st.st_size}}, self._pos(offset=0, inode=st.st_ino))
                 off = 0
             if self._get("cutover_logged") is None:
-                self._set("cutover_logged", True)
-                out.append({"action": "legacy.cutover", "actor_id": "system:agent", "actor_kind": "system",
+                yield ({"action": "legacy.cutover", "actor_id": "system:agent", "actor_kind": "system",
                             "identity_source": "agent", "category": "audit_meta", "result": "info",
                             "target": self.path, "summary": f"Chained coverage of {os.path.basename(self.path)} starts at byte {off}.",
-                            "details": {"seq_from": off}})
+                            "details": {"seq_from": off}}, self._pos(cutover_logged=True))
             with os.fdopen(fd, "rb", closefd=False) as f:
                 f.seek(off)
                 for _ in range(self.max_lines):
@@ -74,21 +95,23 @@ class JsonlTail(_StateMixin):
                     raw = line.strip()
                     if not raw:
                         continue
+                    position = self._pos(offset=off, inode=st.st_ino)
                     try:
-                        rec = json.loads(raw)
-                        if not isinstance(rec, dict):
-                            raise ValueError
-                    except ValueError:
-                        rec = {"event": "unparsed_line", "line": raw.decode("utf-8", "replace")}
-                    ev = adapt(self.adapter, rec)
-                    ev["source"] = {"name": self.name, "file": self.path, "offset": start,
-                                    "line_sha256": hashlib.sha256(raw).hexdigest()}
-                    out.append(ev)
-            self._set("offset", off)
-            self._set("inode", st.st_ino)
+                        try:
+                            rec = json.loads(raw)
+                            if not isinstance(rec, dict):
+                                raise ValueError
+                        except ValueError:
+                            rec = {"event": "unparsed_line", "line": raw.decode("utf-8", "replace")}
+                        ev = adapt(self.adapter, rec)
+                        ev["source"] = {"name": self.name, "file": self.path, "offset": start,
+                                        "line_sha256": hashlib.sha256(raw).hexdigest()}
+                    except Exception as exc:
+                        ev = bad_record_event(self.name, exc, position)
+                    yield ev, position
+            yield None, self._pos(offset=off, inode=st.st_ino)
         finally:
             os.close(fd)
-        return out
 
 
 class SqlitePoll(_StateMixin):
@@ -97,9 +120,9 @@ class SqlitePoll(_StateMixin):
             raise ValueError("bad identifier")
         self.name, self.path, self.table, self.adapter, self.spool, self.id_col = name, path, table, adapter, spool, id_col
 
-    def poll(self) -> list[dict]:
+    def read(self):
         if not os.path.exists(self.path):
-            return []
+            return
         last = int(self._get("last_id", 0))
         con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2)
         try:
@@ -108,15 +131,16 @@ class SqlitePoll(_StateMixin):
                                (last,)).fetchall()
         finally:
             con.close()
-        out = []
         for r in rows:
             rec = dict(r)
-            ev = adapt(self.adapter, rec)
-            ev["source"] = {"name": self.name, "table": self.table, "rowid": rec[self.id_col]}
-            out.append(ev)
             last = max(last, int(rec[self.id_col]))
-        self._set("last_id", last)
-        return out
+            position = self._pos(last_id=last)
+            try:
+                ev = adapt(self.adapter, rec)
+                ev["source"] = {"name": self.name, "table": self.table, "rowid": rec[self.id_col]}
+            except Exception as exc:
+                ev = bad_record_event(self.name, exc, position)
+            yield ev, position
 
 
 SSH_KEY_BOTS_FILE = "/etc/nullaudit/ssh-key-bots.json"
@@ -173,19 +197,64 @@ _SSH_FROM = re.compile(r" from \S+ port \d+")
 _SUDO = re.compile(r"^\s*(\S+) : (?:(.*?) ; )?TTY=(\S+) ; PWD=(\S+) ; USER=(\S+) ; (?:.*?; )?COMMAND=(.*)$")
 
 
+# SYSLOG_IDENTIFIER and MESSAGE are whatever the sender wrote (`logger -t sudo ...`). Fields starting with "_"
+# are set by journald from the kernel and cannot be forged.
+_SUDO_EXES = {"/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo", "/usr/bin/sudo.ws",
+              "/usr/lib/cargo/bin/sudo", "/usr/bin/sudo-rs"}  # the last ones: Ubuntu 25.10+ ships sudo-rs
+_ROOT_EXES = {"sshd": {"sshd", "sshd-session", "sshd-auth"}, "sudo": {"sudo", "sudo.ws", "sudo-rs"},
+              "systemd-logind": {"systemd-logind"}}
+
+
+def _uid_name(uid: str) -> str | None:
+    try:
+        import pwd
+        return pwd.getpwuid(int(uid)).pw_name
+    except (ImportError, KeyError, ValueError, OverflowError):
+        return None
+
+
+def _journal_trust(rec: dict, program: str, actor: str | None = None) -> list[str] | None:
+    """None = the record was not written by program. Otherwise extra tags for the event.
+
+    sshd and logind log as root. sudo is setuid, and journald records the CALLER's uid for it, so a non-root
+    sudo record must come from the account it names: a local user cannot speak for anyone else, even by racing
+    journald's read of _EXE. _EXE/_COMM are missing when the process exits before journald looks (a refused
+    sudo can); such a record is kept and tagged instead of losing it. _SYSTEMD_UNIT is not checked: sshd moves
+    itself from ssh.service to session-N.scope, so the unit of a real login varies."""
+    uid, exe, comm = rec.get("_UID"), rec.get("_EXE"), rec.get("_COMM")
+    if not isinstance(uid, str):
+        return None
+    if program == "sudo" and rec.get("_TRANSPORT") == "stdout":
+        return None  # `systemd-cat -t sudo sudo ...`: sudo's terminal output under a chosen identifier
+    if uid != "0" and not (program == "sudo" and actor and _uid_name(uid) == actor):
+        return None
+    if exe:
+        ok = os.path.basename(str(exe)) in _ROOT_EXES[program] if uid == "0" else exe in _SUDO_EXES
+        return [] if ok else None
+    if comm and comm not in _ROOT_EXES[program]:
+        return None
+    return ["journal-exe-missing"]
+
+
 def parse_journal(rec: dict, key_map: "SshKeyMap | None" = None) -> dict | None:
     """One journald JSON record -> producer event (or None to skip).
+    Records whose trusted journald fields do not fit the program are skipped (see _journal_trust).
     With a key_map, a publickey login is attributed by the key fingerprint (see SshKeyMap)."""
     msg = rec.get("MESSAGE")
     if isinstance(msg, list):  # binary message
         return None
     msg = str(msg or "")
     ident = rec.get("SYSLOG_IDENTIFIER") or rec.get("_COMM") or ""
+    if not isinstance(ident, str):  # a sender may repeat its own fields; real programs do not
+        return None
     ts = None
     if rec.get("__REALTIME_TIMESTAMP"):
         ts = int(rec["__REALTIME_TIMESTAMP"]) / 1_000_000
     base = {"ts_utc": ts, "source": {"name": "journald", "unit": rec.get("_SYSTEMD_UNIT"), "cursor": rec.get("__CURSOR")}}
     if ident.startswith("sshd"):
+        trust = _journal_trust(rec, "sshd")
+        if trust is None:
+            return None
         m = _SSH_OK.fullmatch(msg)
         if m:
             ev = {**base, "action": "ssh.login", "category": "ssh", "actor_id": m.group(2), "identity_source": "os_user",
@@ -215,6 +284,8 @@ def parse_journal(rec: dict, key_map: "SshKeyMap | None" = None) -> dict | None:
                         ev["tags"] = ["ssh-service-key"]
                     else:
                         ev["tags"] = ["ssh-unmapped-key"]
+            if trust:
+                ev["tags"] = ev.get("tags", []) + trust
             return ev
         m = _SSH_FAIL.fullmatch(msg)
         if m:
@@ -222,27 +293,31 @@ def parse_journal(rec: dict, key_map: "SshKeyMap | None" = None) -> dict | None:
             ip = m["ip"]
             if m["extra"] and _SSH_FROM.search(user):
                 ip = None  # certificate key IDs are client-chosen too: the real address is ambiguous, see details.line
-            return {**base, "action": "ssh.login_failed", "category": "ssh", "actor_id": "external",
+            return {**base, "tags": trust, "action": "ssh.login_failed", "category": "ssh", "actor_id": "external",
                     "actor_kind": "external", "identity_source": "unverified", "src_ip": ip, "result": "denied",
                     "target": f"user:{user}", "summary": f"Failed SSH login for {user} from {ip or 'an ambiguous address'}",
                     "details": {"user": user, "auth": m["auth"], "line": msg}}
         return None
     if ident == "sudo":
         m = _SUDO.search(msg)
-        if m:
+        trust = _journal_trust(rec, "sudo", m.group(1)) if m else None
+        if trust is not None:
             denied = bool(m.group(2)) and "not allowed" in (m.group(2) or "") or "incorrect password" in (m.group(2) or "")
-            return {**base, "action": "sudo.command", "category": "sudo", "actor_id": m.group(1),
+            return {**base, "tags": trust, "action": "sudo.command", "category": "sudo", "actor_id": m.group(1),
                     "identity_source": "os_user", "identity_ref": m.group(1), "result": "denied" if denied else "ok",
                     "target": f"runas:{m.group(5)}", "summary": f"{m.group(1)} ran as {m.group(5)}: {m.group(6)[:150]}",
                     "details": {"runas": m.group(5), "cwd": m.group(4), "command": m.group(6), "tty": m.group(3)}}
         return None
-    if ident == "systemd" and rec.get("UNIT") and rec.get("JOB_RESULT"):
+    if ident == "systemd" and rec.get("_PID") == "1" and rec.get("UNIT") and rec.get("JOB_RESULT"):
         return {**base, "action": f"service.{rec.get('JOB_TYPE', 'job')}", "category": "service",
                 "actor_id": "system:systemd", "actor_kind": "system", "identity_source": "os_user",
                 "target": rec["UNIT"], "result": "ok" if rec["JOB_RESULT"] == "done" else "failed",
                 "summary": msg[:200], "details": {"unit": rec["UNIT"], "result_detail": rec["JOB_RESULT"]}}
     if ident == "systemd-logind" and ("New session" in msg or "Removed session" in msg):
-        return {**base, "action": "login.session_" + ("open" if "New" in msg else "close"), "category": "login",
+        trust = _journal_trust(rec, "systemd-logind")
+        if trust is None:
+            return None
+        return {**base, "tags": trust, "action": "login.session_" + ("open" if "New" in msg else "close"), "category": "login",
                 "actor_id": "system:logind", "actor_kind": "system", "identity_source": "os_user", "result": "info",
                 "summary": msg[:200], "details": {"line": msg}}
     return None
@@ -257,9 +332,9 @@ class Journald(_StateMixin):
         self.key_map = SshKeyMap(key_bots_file)
         self.runner = runner or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout)
 
-    def poll(self) -> list[dict]:
+    def read(self):
         if not shutil.which("journalctl") and self.runner is None:
-            return []
+            return
         cur = self._get("cursor")
         argv = ["journalctl", "-o", "json", "--no-pager", "-n", "2000"]
         argv += [f"--after-cursor={cur}"] if cur else ["--since=-5min"]
@@ -267,19 +342,21 @@ class Journald(_StateMixin):
             if i:
                 argv.append("+")
             argv.append(m)
-        out = []
-        for line in (self.runner(argv) or "").splitlines():
+        for line in (self.runner(argv) or "").split("\n"):  # splitlines() also cuts at U+2028/U+0085 inside a message
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
             cur = rec.get("__CURSOR") or cur
-            ev = parse_journal(rec, self.key_map)
+            position = self._pos(cursor=cur) if cur else {}
+            try:
+                ev = parse_journal(rec, self.key_map)
+            except Exception as exc:
+                ev = bad_record_event(self.name, exc, position)
             if ev:
-                out.append(ev)
+                yield ev, position
         if cur:
-            self._set("cursor", cur)
-        return out
+            yield None, self._pos(cursor=cur)
 
 
 WIN_EVENTS = {
@@ -293,7 +370,40 @@ WIN_EVENTS = {
     1102: ("integrity.security_log_cleared", "info"), 7045: ("service.installed", "ok"), 7040: ("service.start_type_changed", "ok"),
     4697: ("service.installed", "ok"), 4688: ("process.created", "info"), 4104: ("process.powershell_script", "info"),
 }
+# The Target* fields name the person acting only in these events. Everywhere else Subject* acted ON Target*.
+_WIN_TARGET_IS_ACTOR = {4624, 4625, 4634, 4647}
+# Account and group changes: with no subject the actor is unknown, never the affected account.
+_WIN_ACCOUNT_CHANGE = {4720, 4722, 4723, 4724, 4725, 4726, 4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737,
+                       4738, 4740, 4754, 4755, 4756, 4757, 4758, 4764, 4767, 4781}
+_WIN_GROUP_CHANGE = {4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4754, 4755, 4756, 4757, 4758, 4764}
 _NS = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
+
+
+def _win_ip(value: str | None) -> str | None:
+    """Terminal Services also writes LOCAL (console) or nothing here."""
+    try:
+        return str(ipaddress.ip_address((value or "").strip().split("%")[0]))
+    except ValueError:
+        return None
+
+
+def _win_actor(eid: int, data: dict) -> tuple[str | None, str | None, str | None]:
+    """(actor name, its SID, affected account or group) for one event."""
+    def val(key):
+        v = (data.get(key) or "").strip()
+        return None if v in ("", "-") else v
+    target = (val("TargetUserName"), val("TargetUserSid") or val("TargetSid"))
+    subject = (val("SubjectUserName"), val("SubjectUserSid"))
+    if eid in _WIN_TARGET_IS_ACTOR:
+        return (*(target if target[0] else subject), None)
+    if eid in _WIN_ACCOUNT_CHANGE:
+        return (*subject, target[0])
+    if subject[0]:
+        return (*subject, target[0] if eid == 4648 else None)  # 4648: subject used target's credentials
+    if target[0]:
+        return (*target, None)
+    session = val("Param1") if eid == 1149 else (val("User") or (val("AccountName") if eid in (4778, 4779) else None))
+    return (session.rsplit("\\", 1)[-1] if session else None), None, None
 
 
 def parse_win_event_xml(xml_text: str, channel: str) -> dict | None:
@@ -312,17 +422,22 @@ def parse_win_event_xml(xml_text: str, channel: str) -> dict | None:
     for d in root.iterfind(".//e:EventData/e:Data", _NS):
         if d.get("Name"):
             data[d.get("Name")] = d.text or ""
-    for d in root.iterfind(".//e:UserData//*", _NS):
-        pass
+    for d in root.iterfind("e:UserData//*", _NS):  # Terminal Services, 1102: named elements, provider namespace
+        if len(d) == 0:
+            data.setdefault(d.tag.rsplit("}", 1)[-1], d.text or "")
     action, result = WIN_EVENTS.get(eid, (f"win.event_{eid}", "info"))
-    user = data.get("TargetUserName") or data.get("SubjectUserName") or "unknown"
-    ip = data.get("IpAddress") if data.get("IpAddress") not in (None, "-", "") else None
+    user, sid, affected = _win_actor(eid, data)
+    user = user or "unknown"
+    ip = _win_ip(data.get("IpAddress") or data.get("ClientAddress") or data.get("Address")
+                 or (data.get("Param3") if eid == 1149 else None))
     tags = ["tamper-suspected"] if eid in (1102, 4719) else []
     return {"ts_utc": ts, "action": action, "category": action.split(".")[0] if action.split(".")[0] in
             ("login", "rdp", "service", "config", "integrity") else "other", "actor_id": user.lower()[:63],
-            "identity_source": "os_user", "identity_ref": data.get("TargetUserSid") or data.get("SubjectUserSid"),
-            "src_ip": ip, "result": result, "target": channel, "tags": tags,
-            "summary": f"Windows event {eid} on {channel}: {action.replace('.', ' ')} ({user})",
+            "identity_source": "os_user", "identity_ref": sid,
+            "src_ip": ip, "result": result, "target": affected or channel, "tags": tags,
+            "target_type": ("group" if eid in _WIN_GROUP_CHANGE else "account") if affected else None,
+            "summary": f"Windows event {eid} on {channel}: {action.replace('.', ' ')} "
+                       f"({user}{' -> ' + affected if affected else ''})",
             "details": {"event_id_win": eid, "record_id": rid, "channel": channel, "logon_type": data.get("LogonType"),
                         **{k: v for k, v in data.items() if k not in ("LogonType",)}},
             "source": {"name": f"win.{channel}", "record_id": rid}}
@@ -338,19 +453,24 @@ class WinEventLog(_StateMixin):
         self.channels = channels or self.CHANNELS
         self.runner = runner or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout)
 
-    def poll(self) -> list[dict]:
-        out = []
+    def read(self):
         for ch in self.channels:
             last = int(self._get(f"rid:{ch}", 0))
             q = f"*[System[EventRecordID>{last}]]"
             xml = self.runner(["wevtutil", "qe", ch, f"/q:{q}", "/f:xml", "/c:500", "/rd:false"]) or ""
             for chunk in re.findall(r"<Event [\s\S]*?</Event>", xml):
-                ev = parse_win_event_xml(chunk, ch)
-                if ev:
-                    out.append(ev)
-                    last = max(last, ev["details"]["record_id"])
-            self._set(f"rid:{ch}", last)
-        return out
+                rid = re.search(r"<EventRecordID>\s*(\d+)", chunk)
+                if not rid:
+                    continue
+                last = max(last, int(rid[1]))
+                position = self._pos(**{f"rid:{ch}": last})
+                try:
+                    ev = parse_win_event_xml(chunk, ch)
+                    if ev is None:
+                        raise ValueError("unreadable event XML")
+                except Exception as exc:
+                    ev = bad_record_event(self.name, exc, position)
+                yield ev, position
 
 
 def build_sources(cfg_list: list[dict], spool) -> list:

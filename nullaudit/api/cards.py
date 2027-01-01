@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from nullaudit import chain
+from nullaudit.collector.store import column_mismatches
 
 ET = ZoneInfo("America/New_York")
 KIND_WORDS = {"admin": "administrator", "editor": "editor (bot)", "relay": "relay", "system": "system",
@@ -91,18 +92,21 @@ def plain_action(action: str) -> str:
 
 
 def integrity_of(e: dict, prev_entry_hash: bytes | None = None) -> dict:
+    """Needs a full event row with the REAL canonical text: the displayed columns are checked against it."""
     ok_hash = chain.entry_hash(e["canonical"]) == bytes(e["entry_hash"])
+    bad_cols = column_mismatches(e) if ok_hash else []
+    edited = f"broken (columns edited: {', '.join(bad_cols)})" if bad_cols else None
     if e.get("integrity") == "imported":
-        return {"status": "not chained (legacy)" if ok_hash else "broken (content edited)",
-                "ok": ok_hash, "central_seq": e["ingest_seq"], "legacy_source": e.get("legacy_source_id"),
+        return {"status": edited or ("not chained (legacy)" if ok_hash else "broken (content edited)"),
+                "ok": ok_hash and not bad_cols, "central_seq": e["ingest_seq"], "legacy_source": e.get("legacy_source_id"),
                 "legacy_locator": e.get("legacy_locator")}
-    status = "ok" if ok_hash else "broken (entry edited)"
+    status = edited or ("ok" if ok_hash else "broken (entry edited)")
     link_ok = None
     if prev_entry_hash is not None:
         link_ok = bytes(e["prev_hash"]) == prev_entry_hash
         if not link_ok:
             status = "broken (link)"
-    return {"status": status, "ok": ok_hash and link_ok is not False, "server_seq": e.get("server_seq"),
+    return {"status": status, "ok": ok_hash and not bad_cols and link_ok is not False, "server_seq": e.get("server_seq"),
             "central_seq": e["ingest_seq"], "entry_hash": bytes(e["entry_hash"]).hex()[:16]}
 
 
@@ -146,7 +150,7 @@ def card(e: dict, full: bool = True, integrity: dict | None = None, restricted: 
         flags.append(f"approval: {e['approval_state']}")
     for t in tags:
         if t in ("tamper-suspected", "secret-suspected", "identity-unverified", "identity-unverified-admin",
-                 "role-mismatch", "clock-skew", "fork", "silent", "spool-overflow", "gap", "redaction-failed"):
+                 "identity-untrusted-producer", "identity-mismatch", "role-mismatch", "clock-skew", "fork", "silent", "spool-overflow", "gap", "redaction-failed"):
             flags.append(t)
     if e.get("redaction"):
         flags.append(f"secrets removed: {e['redaction'].get('count', '?')}")

@@ -10,9 +10,14 @@ import os
 import re
 import time
 import uuid
+try:
+    import pwd
+except ImportError:  # Windows agents have no producer socket
+    pwd = None
 from datetime import datetime, timezone
 
-from nullaudit.redact import Redactor, merge_reports
+from nullaudit.canon import MAX_SAFE_INT
+from nullaudit.redact import Redactor, clean_chars, merge_reports
 
 CANON_VERSION = 1
 
@@ -140,6 +145,16 @@ def is_high_priority(core: dict) -> bool:
                 or HIGH_PRIORITY_RE.search(core.get("action") or "")
                 or core.get("result") in ("denied", "failed"))
 
+# Identity claims only a configured trusted producer may make over the agent socket.
+TRUSTED_ONLY_SOURCES = ("ui_session", "a2a_token", "legacy_inferred")
+
+
+def _os_account(uid: int) -> str | None:
+    try:
+        return pwd.getpwuid(uid).pw_name.lower() if pwd else None
+    except (KeyError, OverflowError):
+        return None
+
 
 class Roles:
     """Role registry. John is the administrator; bots are editors.
@@ -156,12 +171,33 @@ class Roles:
         self.tokens = dict(data.get("tokens") or {})
         self.uids = {str(k): v for k, v in (data.get("uids") or {}).items()}
 
-    def resolve(self, ev: dict) -> tuple[str, str, str, str, list[str]]:
-        """Returns (actor_id, actor_kind, actor_role, identity_source, tags)."""
+    def resolve(self, ev: dict, peer_uid: int | None = None,
+                trusted: bool = False) -> tuple[str, str, str, str, list[str]]:
+        """Returns (actor_id, actor_kind, actor_role, identity_source, tags).
+
+        peer_uid is the kernel-provided UID of a socket producer (None = the agent's own sources).
+        For a peer, an OS identity comes from that UID, and session/token claims count only when the
+        producer is `trusted`; otherwise they are recorded as unverified and tagged."""
         tags: list[str] = []
         src = ev.get("identity_source") or "unverified"
         actor = (ev.get("actor_id") or "").strip().lower() or "unknown"
         ref = ev.get("identity_ref")
+        if peer_uid is not None:
+            if src == "os_user":
+                ref = str(peer_uid)
+                mapped = self.uids.get(ref)
+                owner = mapped or _os_account(peer_uid)
+                if owner and actor in ("unknown", owner):
+                    actor = owner
+                elif actor != "unknown":
+                    tags.append("identity-mismatch")
+                    if mapped:
+                        actor = mapped
+                    else:  # keep the claimed name readable, but not as a verified identity
+                        src = "unverified"
+            elif src in TRUSTED_ONLY_SOURCES and not trusted:
+                tags.append("identity-untrusted-producer")
+                src = "unverified"
         if src == "a2a_token" and ref and str(ref) in self.tokens:
             mapped = self.tokens[str(ref)]
             if actor not in ("unknown", mapped):
@@ -185,17 +221,18 @@ class Roles:
 
 
 def normalize(ev: dict, redactor: Redactor, roles: Roles | None = None,
-              allow: dict[str, set[str]] | None = None, use_allowlist: bool = False) -> dict:
+              allow: dict[str, set[str]] | None = None, use_allowlist: bool = False,
+              peer_uid: int | None = None, trusted_producer: bool = False) -> dict:
     """Producer dict -> redacted core fields (without chain fields). Fails closed."""
     roles = roles or Roles()
     allow = allow if allow is not None else DETAIL_ALLOW
-    tags: list[str] = [str(t)[:64].lower() for t in (ev.get("tags") or []) if t][:20]
+    tags: list[str] = [clean_chars(str(t))[:64].lower() for t in (ev.get("tags") or []) if t][:20]
     action = str(ev.get("action") or "unknown").strip().lower()
     action = re.sub(r"[^a-z0-9_.:-]+", "_", action)[:96] or "unknown"
     core: dict = {"v": CANON_VERSION, "action": action}
     reports = []
     try:
-        actor, kind, role, src, rtags = roles.resolve(ev)
+        actor, kind, role, src, rtags = roles.resolve(ev, peer_uid, trusted_producer)
         tags.extend(rtags)
         core.update(actor_id=actor if SLUG_RE.match(actor) else re.sub(r"[^a-z0-9._:@-]", "_", actor)[:63] or "unknown",
                     actor_kind=kind, actor_role=role, identity_source=src if src in IDENTITY_SOURCES else "unverified")
@@ -212,7 +249,7 @@ def normalize(ev: dict, redactor: Redactor, roles: Roles | None = None,
         if res:
             core["result"] = res if res in RESULTS else "unknown"
             if res not in RESULTS:
-                core.setdefault("details_extra_result", res[:40])
+                core.setdefault("details_extra_result", clean_chars(res[:40]))
         cat = ev.get("category")
         if cat:
             core["category"] = cat if cat in CATEGORIES else "other"
@@ -243,10 +280,10 @@ def normalize(ev: dict, redactor: Redactor, roles: Roles | None = None,
             reports.append(rep2)
             core["source"] = s2
         elif src_info:
-            core["source"] = {"name": str(src_info)[:80]}
+            core["source"] = {"name": clean_chars(str(src_info))[:80]}
         native = ev.get("native")
         if isinstance(native, dict):
-            core["native"] = {k: (str(v)[:128] if not isinstance(v, int) else v)
+            core["native"] = {k: (clean_chars(str(v))[:128] if not isinstance(v, int) or abs(v) > MAX_SAFE_INT else v)
                               for k, v in native.items() if k in ("seq", "prev", "hash", "rowid", "offset")}
         rs = ev.get("restricted")
         if isinstance(rs, dict) and str(ev.get("stream") or "") in RESTRICTED_STREAMS:
@@ -254,7 +291,7 @@ def normalize(ev: dict, redactor: Redactor, roles: Roles | None = None,
             for k in RESTRICTED_KEYS:
                 v = rs.get(k)
                 if isinstance(v, str) and v:
-                    v = v.encode("utf-8", "replace").decode("utf-8")
+                    v = v.encode("utf-8", "replace").decode("utf-8").replace("\x00", "\ufffd")  # jsonb refuses NUL
                     if len(v) > RESTRICTED_MAX:
                         v, blk["truncated"] = v[:RESTRICTED_MAX], True
                     blk[k] = v

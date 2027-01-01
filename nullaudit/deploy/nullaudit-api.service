@@ -1,12 +1,16 @@
 # NOT INSTALLED. Template for John's approval. Read-only API on 127.0.0.1:8791.
 [Unit]
 Description=NullAudit read API (SELECT-only DB role)
-After=postgresql.service
+After=postgresql.service nullaudit-agent.service
 
 [Service]
 User=nullaudit-ro
 Group=nullaudit-ro
+# Lets the API reach the agent's socket (/run/nullaudit, 0750). Without it every bot read is refused.
+SupplementaryGroups=nullaudit-agent
 WorkingDirectory=/opt/nullink
+# Deployment check: logs a clear error if this user cannot record audit events; never blocks the start.
+ExecStartPre=-/usr/bin/python3 -m nullaudit.api.server --config /etc/nullaudit/api.json --check-audit
 ExecStart=/usr/bin/python3 -m nullaudit.api.server --config /etc/nullaudit/api.json
 LoadCredential=reader-dsn:/etc/nullaudit/secrets/reader-dsn
 LoadCredential=viewer-dsn:/etc/nullaudit/secrets/viewer-dsn
