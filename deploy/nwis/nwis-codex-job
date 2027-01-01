@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 # NWIS NBiS Codex job launcher (root via sudo from nullink-codex only). Installed 2026-12-11.
 # - accepts only the exact Codex argv shapes nullink-master-worker builds
-# - syncs the Codex ChatGPT login in (and back only if Codex refreshed it, same account)
+# - syncs the Codex ChatGPT login in (and back only if Codex refreshed it, same account: only the token strings
+#   and last_refresh are taken from the sandbox; they are NOT verified with the issuer)
 # - runs Codex in nwis-wrap (scope limits, bwrap, seccomp, OpenAI-only egress)
 # - kills the job if the worker-side dispatcher dies (cancel / timeout / worker stop)
 # - 2026-12-12 (John approved NBiS workspace lock, 8:12 PM ET Dec 11): holds the exclusive NBiS
@@ -13,7 +14,7 @@
 #   job output (stdout+stderr, unchanged for the master worker) to a root-only capture file and, after the
 #   job ends, runs nwis-council-post, which posts the runner's final message + status to Council through
 #   the A2A gateway as codex-runner. The sandbox gets no token and no Council network access.
-import atexit, fcntl, json, os, pwd, re, select, signal, sqlite3, stat, subprocess, sys, syslog, tempfile, time, uuid
+import atexit, calendar, fcntl, json, os, pwd, re, select, signal, sqlite3, stat, subprocess, sys, syslog, tempfile, time, uuid
 def die(msg, code=97):
     print("NWIS FAIL-CLOSED: " + msg, file=sys.stderr, flush=True); sys.exit(code)
 if os.geteuid() != 0: die("not root")
@@ -141,6 +142,21 @@ def get_auth(dfd):  # bytes of the sandbox's auth.json, or None unless it is a p
         s = os.fstat(fd)
         if not stat.S_ISREG(s.st_mode) or s.st_uid != NBIS.pw_uid or s.st_size > 1 << 20: return None
         return f.read(1 << 20)
+def refresh_time(v):  # epoch seconds of Codex's UTC last_refresh, or None
+    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|\+00:00)", v, re.ASCII): return None
+    try: return calendar.timegm(time.strptime(v[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError: return None
+def merge_auth(cur, raw):
+    # The sandbox's file is untrusted: keep the worker's own document and take over only well-formed token strings
+    # and a plausible, newer last_refresh (a future date would block every later refresh). None = nothing to sync.
+    try: n = json.loads(raw)
+    except (TypeError, ValueError, RecursionError): return None
+    if not acct(cur) or acct(n) != acct(cur): return None
+    new, old = refresh_time(n.get("last_refresh")), refresh_time(cur.get("last_refresh"))
+    if new is None or new <= (old or 0) or new > time.time() + 300: return None
+    picked = {k: n["tokens"].get(k) for k in ("id_token", "access_token", "refresh_token")}
+    if not all(isinstance(v, str) and re.fullmatch(r"[!-~]{1,16384}", v) for v in picked.values()): return None
+    return json.dumps({**cur, "tokens": {**cur["tokens"], **picked}, "last_refresh": n["last_refresh"]}, indent=2).encode()
 try:
     auth_dfd = open_scratch("codex"); put_auth(auth_dfd, open(WORKER_AUTH, "rb").read())
 except OSError as e: die("unsafe codex auth directory: %s" % e)
@@ -238,12 +254,10 @@ while rc is None:
 if outfd is not None and not eof:
     for _ in range(50):  # drain what is left, at most ~5 s
         if not drain(outfd, 0.1): break
-raw = get_auth(auth_dfd)
-try: n = json.loads(raw) if raw else None
-except Exception: n = None
-if n and acct(n) == acct(w) and str(n.get("last_refresh", "")) > str(w.get("last_refresh", "")):
+merged = merge_auth(load(WORKER_AUTH), get_auth(auth_dfd))  # re-read: the worker may have refreshed its own login meanwhile
+if merged:
     st_ = os.stat(WORKER_AUTH)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(WORKER_AUTH)); os.write(fd, raw)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(WORKER_AUTH)); os.write(fd, merged)
     os.fchmod(fd, 0o600); os.fchown(fd, st_.st_uid, st_.st_gid); os.close(fd); os.replace(tmp, WORKER_AUTH)
     print("NWIS: codex login refresh synced back", file=sys.stderr, flush=True)
 council_report(rc if rc >= 0 else 128 - rc)

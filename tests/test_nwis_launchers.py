@@ -1,11 +1,15 @@
 """Root launchers in deploy/nwis: startup order and symlink-safe work in the sandbox-writable scratch."""
 import ast
+import calendar
 import contextlib
 import io
+import json
 import os
+import re
 import stat
 import sys
 import tempfile
+import time
 import types
 import unittest
 import uuid
@@ -14,6 +18,7 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1] / "deploy" / "nwis"
 LAUNCHERS = {"nwis-codex-job": ("codex",), "nwis-cursor-job": ("cursor", ".config", "cursor")}
+HELPERS = ("open_scratch", "put_auth", "get_auth", "acct", "refresh_time", "merge_auth")
 ME = types.SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
 
 
@@ -21,8 +26,8 @@ def helpers(name, scratch):
     """The launcher's scratch functions, without running the launcher."""
     tree = ast.parse((HERE / name).read_text())
     tree.body = [n for n in tree.body
-                 if isinstance(n, ast.FunctionDef) and n.name in ("open_scratch", "put_auth", "get_auth")]
-    ns = {"os": os, "stat": stat, "uuid": uuid, "SCRATCH": str(scratch), "NBIS": ME}
+                 if isinstance(n, ast.FunctionDef) and n.name in HELPERS]
+    ns = {"os": os, "stat": stat, "uuid": uuid, "calendar": calendar, "json": json, "re": re, "time": time, "SCRATCH": str(scratch), "NBIS": ME}
     exec(compile(tree, name, "exec"), ns)
     return types.SimpleNamespace(**ns)
 
@@ -113,6 +118,35 @@ class ScratchTests(unittest.TestCase):
         auth.unlink()
         os.mkfifo(auth)  # must not block the launcher
         self.assertIsNone(h.get_auth(fd))
+
+    def test_codex_sync_back_takes_only_plausible_token_strings(self):
+        merge = helpers("nwis-codex-job", self.scratch).merge_auth
+
+        def stamp(offset):
+            return time.strftime("%Y-%m-%dT%H:%M:%S.123456789Z", time.gmtime(time.time() + offset))
+
+        def auth(when, tokens=(), **top):
+            return {"auth_mode": "chatgpt", "last_refresh": when, **top, "tokens": {
+                "id_token": "i", "access_token": "a", "refresh_token": "r", "account_id": "acct", **dict(tokens)}}
+        cur = auth(stamp(-7200), OPENAI_API_KEY=None)
+        new = {"id_token": "i2", "access_token": "a2", "refresh_token": "r2"}
+        when = stamp(-5)
+        good = auth(when, {**new, "extra": "x"}, OPENAI_API_KEY="planted", base_url="https://evil.example")
+        self.assertEqual(json.loads(merge(cur, json.dumps(good))), {
+            **cur, "last_refresh": when, "tokens": {**cur["tokens"], **new}})
+        for label, bad in {
+            "older": auth(stamp(-9000), new), "same": cur, "future": auth(stamp(86400), new),
+            "not a date": auth("zzzz", new), "no date": auth(None, new),
+            "other account": auth(when, {**new, "account_id": "other"}),
+            "object token": auth(when, {**new, "access_token": {"a": 1}}),
+            "newline in token": auth(when, {**new, "access_token": "a\n"}),
+            "empty token": auth(when, {**new, "refresh_token": ""}), "not an object": [],
+        }.items():
+            with self.subTest(label):
+                self.assertIsNone(merge(cur, json.dumps(bad)))
+        for raw in (None, b"", b"{", b"\xff"):
+            self.assertIsNone(merge(cur, raw))
+        self.assertIsNone(merge(None, json.dumps(good)))
 
     def test_no_path_based_chown(self):
         for name in LAUNCHERS:

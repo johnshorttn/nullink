@@ -83,7 +83,7 @@ def main():
     master_names = {t['name'] for t in TOOLS}
     transport.adapter.TOOLS = transport.adapter.TOOLS + TOOLS
     transport.adapter.tool_call = lambda name, args: call_worker(name, args) if name in master_names else old_call(name, args)
-    with transport.ThreadingHTTPServer(('127.0.0.1', int(os.environ.get('MASTER_PORT', '8768'))), MasterHandler) as server:
+    with transport.ThreadingHTTPServer(('127.0.0.1', int(os.environ.get('MASTER_PORT', '8771'))), MasterHandler) as server:
         server.admin_token = token
         server.serve_forever()
 

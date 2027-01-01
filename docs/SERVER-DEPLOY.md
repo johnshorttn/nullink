@@ -60,4 +60,6 @@ journalctl -u nullink-deploy-hook.service
 cat /var/lib/server-deploy/last_deploy__johnshorttn__nullink.json
 ```
 
+Deploys of one repository run one at a time; different repositories deploy independently. A push that arrives during a deploy waits for it, up to `SERVER_DEPLOY_LOCK_TIMEOUT` seconds (default 3600), then is abandoned with an alert and an entry in `last_error.json`.
+
 The hook response only confirms that a valid deployment was queued. The per-repository state record confirms completion.
