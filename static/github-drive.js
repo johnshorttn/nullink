@@ -57,6 +57,14 @@ function setEditable(on) {
 }
 const dirty = () => state.editing && state.file && view && view.state.doc.toString() !== state.file.content;
 window.addEventListener("beforeunload", (e) => { if (dirty()) { e.preventDefault(); e.returnValue = ""; } });
+// Session ended: drop the open file (and its undo history) along with the listing.
+document.addEventListener("nl:signed-out", () => {
+  if (view) { view.destroy(); view = null; }
+  Object.assign(state, { repo: null, ref: null, path: "", file: null, editing: false, inited: false, branches: [], items: [] });
+  state.sel.clear(); renderSelbar();
+  els.list.textContent = ""; els.name.textContent = ""; els.branch.hidden = true;
+  showList(); crumbs(); status("");
+});
 function guard() { return !dirty() || confirm("Discard unsaved changes?"); }
 
 // ---- navigation ----
@@ -228,4 +236,4 @@ function openFav(p) {
   window.NLServerDrive && window.NLServerDrive.pick("github");
   openRepo(m[1], m[2], m[3]);
 }
-window.NLGitHub = { download: downloadFile, zip: downloadZip, open: openFav, repos, tree: (p) => tree(p), file: (p) => openFile(p), openRepo, state };
+window.NLGitHub = { download: downloadFile, zip: downloadZip, open: openFav, repos, tree: (p) => tree(p), file: (p) => openFile(p), openRepo, state, dirty };

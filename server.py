@@ -4696,7 +4696,8 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == "/phone-drive/":
-            return self._serve_static("phone-drive.html", "text/html; charset=utf-8")
+            # Shown inside the Apps panel (same origin only).
+            return self._serve_static("phone-drive.html", "text/html; charset=utf-8", "'self'")
 
         if path == "/api/phone/devices":
             if self._require_owner() is None:
@@ -6410,7 +6411,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._json(502, {"error": "upstream_unreachable", "message": str(e)[:200]})
 
-    def _serve_static(self, name: str, ctype: str) -> None:
+    def _serve_static(self, name: str, ctype: str, frame_ancestors: str = "'none'") -> None:
         fp = STATIC / name
         if not fp.exists():
             return self._json(404, {"error": "missing static"})
@@ -6426,7 +6427,7 @@ class Handler(BaseHTTPRequestHandler):
                  "img-src 'self' data: blob:; "
                  "connect-src 'self'; "
                  "frame-src 'self' https://nullmail.nullverse.cloud https://nullmail.216.158.238.236.sslip.io; "
-                 "frame-ancestors 'none'; "
+                 f"frame-ancestors {frame_ancestors}; "
                  "base-uri 'self'; "
                  "form-action 'self'"),
                 ("X-Content-Type-Options", "nosniff"),

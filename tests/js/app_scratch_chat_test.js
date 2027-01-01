@@ -53,7 +53,9 @@ class El {
   querySelectorAll(sel) { return sel === ".bubble-row" ? this.children.filter((c) => c._cls.has("bubble-row")) : []; }
   querySelector(sel) {
     const m = /^\.bubble-row\[data-id="(\d+)"\]$/.exec(sel);
-    return (m && this.children.find((c) => String(c.dataset.id) === m[1])) || null;
+    if (m) return this.children.find((c) => String(c.dataset.id) === m[1]) || null;
+    // innerHTML is not parsed; hand out a stand-in for a class that appears in it.
+    return sel[0] === "." && this._text.includes(`"${sel.slice(1)}"`) ? new El() : null;
   }
 }
 
@@ -62,7 +64,7 @@ const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 
 // Mock server: `rooms` maps room -> messages; `routes` maps "METHOD path" -> (body) => json.
 async function boot({ rooms = {}, files = [], routes = {} } = {}) {
-  const els = {}; const calls = []; const hold = {}; const socket = {};
+  const els = {}; const calls = []; const hold = {}; const socket = {}; const nav = []; const timers = []; const clock = { now: 1e12 };
   const $ = (id) => els[id] || (els[id] = new El());
   ["btn-pull", "btn-accept", "btn-reject", "btn-diff"].forEach((id) => { $(id).disabled = true; });
   const doc = Object.assign(new El(), {
@@ -83,16 +85,17 @@ async function boot({ rooms = {}, files = [], routes = {} } = {}) {
     } else if (key === "GET /api/files") js = { files };
     else if (routes[key]) js = routes[key](body);
     else if (key === "GET /api/me" || key.startsWith("GET /api/auth")) js = { ok: true, authenticated: true };
+    if (js.__status) { status = js.__status; delete js.__status; }
     if (hold[key]) await hold[key];
     return { status, ok: status < 400, json: async () => js, text: async () => JSON.stringify(js), headers: { get: () => null } };
   }
   const store = { getItem: () => null, setItem() {}, removeItem() {} };
   const win = Object.assign(new El(), {
     document: doc, fetch, localStorage: store, sessionStorage: store, URL, URLSearchParams, FormData, console,
-    location: { hostname: "x.test", search: "", hash: "", pathname: "/", href: "https://x.test/", origin: "https://x.test", replace() {} },
+    location: { hostname: "x.test", search: "", hash: "", pathname: "/", href: "https://x.test/", origin: "https://x.test", replace(u) { nav.push(u); } },
     history: { replaceState() {}, pushState() {} }, navigator: { userAgent: "" }, innerWidth: 1200, innerHeight: 800,
     matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
+    Date: class extends Date { static now() { return clock.now; } }, setTimeout: (f, ms) => timers.push({ f, at: clock.now + (ms || 0) }), clearTimeout(id) { if (timers[id - 1]) timers[id - 1].f = null; }, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
     getSelection: () => null, alert: (m) => { throw new Error("alert: " + m); }, confirm: () => true, prompt: () => null, open() {},
     CustomEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } }, Event: class {},
     io: () => Object.assign(socket, {
@@ -102,7 +105,17 @@ async function boot({ rooms = {}, files = [], routes = {} } = {}) {
   win.window = win; win.self = win; win.globalThis = win;
   vm.runInNewContext(SRC, win, { filename: "app.js" });
   await settle();
-  return { $, calls, hold, socket, rooms, win,
+  // Move the clock forward, running due timers in order.
+  const advance = async (sec) => {
+    const end = clock.now + sec * 1000;
+    for (;;) {
+      const t = timers.filter((x) => x.f && x.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!t) break;
+      const f = t.f; t.f = null; clock.now = Math.max(clock.now, t.at); f(); await settle();
+    }
+    clock.now = end;
+  };
+  return { $, calls, hold, socket, rooms, win, nav, advance,
     ids: () => $("messages").children.map((c) => Number(c.dataset.id)),
     last: (p) => calls.filter((c) => c.path === p).pop(),
     open: async (id) => { await $("file-list").children.find((li) => li.dataset.id === id).click(); await settle(); } };
@@ -192,4 +205,215 @@ test("14: a reply that lands just before a send is still loaded, above the sent 
   assert.deepStrictEqual(app.ids(), [1, 2, 3, 4, 5, 7]);
   await app.win.fire("focus"); await settle();
   assert.deepStrictEqual(app.ids(), range(1, 7));
+});
+
+// ---- medium review findings 132-136, 139, 140 ----
+const gate = (app, key) => { let release; app.hold[key] = new Promise((r) => { release = r; }); return async () => { delete app.hold[key]; release(); await settle(); }; };
+const type = (app, id, v) => { app.$(id).value = v; return app.$(id).fire("input"); };
+const signedOut = (app) => app.$("chat-view").classList.contains("hidden");
+
+test("132: recovery codes survive typing and are submitted; PIN mode stays numeric", async () => {
+  const app = await boot({ routes: {
+    "GET /api/me": () => ({ authenticated: false }), "GET /api/auth/method": () => ({ totp_enabled: true }),
+    "POST /api/auth/verify": () => ({ ok: true }) } });
+  const pin = app.$("pin-input");
+  assert.deepStrictEqual([pin.getAttribute("inputmode"), pin.getAttribute("pattern")], ["text", null]);
+  await type(app, "pin-input", " ghxyz-27qrs\n");
+  assert.strictEqual(pin.value, "GHXYZ-27QRS");
+  await app.$("pin-form").fire("submit"); await settle();
+  assert.strictEqual(app.last("/api/auth/verify").body.code, "GHXYZ-27QRS");
+  await app.$("auth-method-pin").click();
+  assert.deepStrictEqual([pin.getAttribute("inputmode"), pin.getAttribute("pattern")], ["numeric", "[0-9]*"]);
+  await type(app, "pin-input", "12ab34567");
+  assert.strictEqual(pin.value, "123456");
+});
+
+const vaultRoutes = (extra) => Object.assign(fileRoutes(), {
+  "GET /api/vault": () => ({ items: [{ id: "v1", title: "Bank", tags: [] }] }),
+  "GET /api/vault/v1": () => ({ item: { id: "v1", title: "Bank", tags: [], body: "hunter2", locked: false }, unlocked_for_sec: 300 }),
+}, extra);
+async function openVault(app) {
+  await type(app, "vault-search", ""); await app.advance(1); await settle();
+  await app.$("vault-list").children[0].click(); await settle();
+  assert.strictEqual(app.$("vault-body-input").value, "hunter2");
+}
+
+test("133: sign out clears private data and replaces the page", async () => {
+  const app = await boot({ files: FILES, rooms: { morc: msgs(1, 3) }, routes: vaultRoutes({ "POST /api/auth/logout": () => ({ ok: true }) }) });
+  await app.open("A"); await openVault(app);
+  app.$("recovery-codes").textContent = "ABCDE-FGHIJ";
+  await app.$("logout-btn").click(); await settle();
+  assert.ok(signedOut(app));
+  assert.deepStrictEqual(app.nav, ["/"]);
+  ["vault-body-input", "vault-title-input", "editor"].forEach((id) => assert.strictEqual(app.$(id).value, "", id));
+  ["vault-list", "messages", "recovery-codes", "file-list"].forEach((id) => assert.strictEqual(app.$(id).textContent, "", id));
+});
+
+test("133: session expiry clears private data, including a response that lands late", async () => {
+  const routes = vaultRoutes();
+  const app = await boot({ files: FILES, rooms: { morc: msgs(1, 3) }, routes });
+  await app.open("A"); await openVault(app);
+  const release = gate(app, "GET /api/vault/v1");
+  app.$("vault-list").children[0].click();
+  const file = gate(app, "GET /api/files/B/content");
+  app.open("B");
+  routes["POST /api/files/preview"] = () => ({ __status: 401 });
+  await app.$("btn-preview").click(); await settle();
+  assert.ok(signedOut(app));
+  await release(); await file();
+  assert.deepStrictEqual([app.$("vault-body-input").value, app.$("editor").value, app.$("messages").children.length], ["", "", 0]);
+  assert.deepStrictEqual(app.nav, []);
+});
+
+test("133: signing in again on the Vault tab reloads the list but not the old body", async () => {
+  const routes = vaultRoutes({ "POST /api/auth/verify": () => ({ ok: true }) });
+  const app = await boot({ routes });
+  await app.$("tab-vault").click(); await settle();
+  await app.$("vault-list").children[0].click(); await settle();
+  assert.strictEqual(app.$("vault-body-input").value, "hunter2");
+  app.win.NL.showAuth(); await settle();
+  assert.strictEqual(app.$("vault-list").children.length, 0);
+  app.$("pin-input").value = "123456";
+  await app.$("pin-form").fire("submit"); await settle();
+  assert.strictEqual(app.$("vault-list").children.length, 1);
+  assert.strictEqual(app.$("vault-body-input").value, "");
+});
+
+test("133: the vault body is masked when the unlock window ends", async () => {
+  const app = await boot({ routes: vaultRoutes({ "PATCH /api/vault/v1": (b) => ({ item: { id: "v1", title: b.title, locked: true, body: "x" } }) }) });
+  await openVault(app);
+  await type(app, "vault-title-input", "Bank 2");
+  await app.advance(250);
+  assert.match(app.$("toast").textContent, /locks in under a minute/);
+  assert.strictEqual(app.$("vault-body-input").value, "hunter2");
+  await app.advance(51);
+  assert.strictEqual(app.$("vault-body-input").value, "•".repeat(12));
+  assert.strictEqual(app.$("vault-body-input").readOnly, true);
+  await app.$("vault-save-btn").click(); await settle();
+  const sent = app.last("/api/vault/v1").body;
+  assert.strictEqual(sent.title, "Bank 2");
+  assert.ok(!("body" in sent), "the mask must never be saved as the body");
+});
+
+for (const [btn, url] of [["logout-btn", "/api/auth/logout"], ["logout-all-btn", "/api/auth/logout-all"]]) {
+  test(`134: ${url} failure keeps the app open and says so; 401 counts as signed out`, async () => {
+    const routes = {};
+    const app = await boot({ routes });
+    for (const fail of [() => ({ __status: 502 }), () => { throw new Error("offline"); }]) {
+      routes["POST " + url] = fail;
+      app.$("toast").textContent = "";
+      await app.$(btn).click(); await settle();
+      assert.ok(!signedOut(app));
+      assert.match(app.$("toast").textContent, /still signed in/);
+      assert.strictEqual(app.$(btn).disabled, false);
+      assert.deepStrictEqual(app.nav, []);
+    }
+    routes["POST " + url] = () => ({ __status: 401 });
+    await app.$(btn).click(); await settle();
+    assert.ok(signedOut(app));
+  });
+}
+
+const saveRoutes = () => Object.assign(fileRoutes(), { "POST /api/files/save": (b) => ({ file: { id: b.id, name: b.name }, sha256: "a2" }) });
+
+test("135: text typed while a save is in flight stays unsaved", async () => {
+  const app = await boot({ files: FILES, routes: saveRoutes() });
+  await app.open("A");
+  await type(app, "editor", "AAA1");
+  const release = gate(app, "POST /api/files/save");
+  app.$("btn-save").click();
+  await type(app, "editor", "AAA12");
+  await release();
+  assert.ok(app.win.NL.isEditorDirty());
+  await app.$("btn-save").click(); await settle();
+  assert.ok(!app.win.NL.isEditorDirty());
+  assert.strictEqual(app.last("/api/files/save").body.base_sha256, "a2");
+});
+
+test("135: a save that finishes after switching files does not retarget the editor", async () => {
+  const app = await boot({ files: FILES, routes: saveRoutes() });
+  await app.open("A");
+  await type(app, "editor", "AAA1");
+  const release = gate(app, "POST /api/files/save");
+  app.$("btn-save").click();
+  await app.open("B");
+  await release();
+  assert.strictEqual(app.$("editor-filename").textContent, "b.txt");
+  await type(app, "editor", "BBB1");
+  await app.$("btn-save").click(); await settle();
+  const b = app.last("/api/files/save").body;
+  assert.deepStrictEqual([b.id, b.base_sha256, b.content], ["B", "b", "BBB1"]);
+});
+
+test("136: a failed send restores the text and shows the reason", async () => {
+  const routes = {};
+  const app = await boot({ routes });
+  const box = app.$("compose-input");
+  routes["POST /api/messages"] = () => ({ __status: 400, message: "Message too long." });
+  box.value = "hello"; await app.$("compose").fire("submit"); await settle();
+  assert.strictEqual(box.value, "hello");
+  assert.match(app.$("toast").textContent, /Message too long/);
+  routes["POST /api/messages"] = () => { throw new Error("offline"); };
+  await app.$("compose").fire("submit"); await settle();
+  assert.strictEqual(box.value, "hello");
+  assert.match(app.$("toast").textContent, /network error/);
+  routes["POST /api/messages"] = () => ({ __status: 503 });
+  const release = gate(app, "POST /api/messages");
+  app.$("compose").fire("submit"); box.value = "next";
+  await release();
+  assert.strictEqual(box.value, "hello\n\nnext");
+  routes["POST /api/messages"] = () => ({ message: { id: 1, role: "user", text: "ok", ts: "" } });
+  await app.$("compose").fire("submit"); await settle();
+  assert.strictEqual(box.value, "");
+});
+
+const SESSIONS = { sessions: [{ id: "morc", title: "Morc" }, { id: "jinx", title: "Jinx" }],
+  categories: [{ id: "c", title: "C", bots: [{ id: "morc", title: "Morc" }, { id: "jinx", title: "Jinx" }] }] };
+async function pickRoom(app, id) {
+  app.$("roster-root").children[0].children[1].children.find((li) => li.dataset.id === id).click(); await settle();
+}
+
+test("139: a poll or send answered after a room switch does not touch the new room", async () => {
+  const app = await boot({ rooms: { morc: msgs(1, 5), jinx: msgs(20, 21) },
+    routes: { "GET /api/sessions": () => SESSIONS, "POST /api/messages": () => ({ message: { id: 7, role: "user", text: "hi", ts: "" } }) } });
+  app.rooms.morc = msgs(1, 50);
+  const poll = gate(app, "GET /api/messages"); app.win.fire("focus");
+  delete app.hold["GET /api/messages"];
+  const send = gate(app, "POST /api/messages");
+  app.$("compose-input").value = "hi"; app.$("compose").fire("submit");
+  await pickRoom(app, "jinx");
+  await poll(); await send();
+  assert.deepStrictEqual(app.ids(), [20, 21]);
+  assert.strictEqual(app.win.__nlRt.lastId, 21);
+});
+
+test("139: falling back to another default room drops the first room's messages", async () => {
+  const only = { sessions: [SESSIONS.sessions[1]], categories: [{ id: "c", title: "C", bots: [SESSIONS.sessions[1]] }] };
+  const app = await boot({ rooms: { morc: msgs(1, 5), jinx: msgs(20, 21) }, routes: { "GET /api/sessions": () => only } });
+  assert.deepStrictEqual(app.ids(), [20, 21]);
+});
+
+test("140: a slow or failed brief never lands in, or overwrites, another room", async () => {
+  const routes = { "GET /api/sessions": () => SESSIONS,
+    "GET /api/session-memory/morc": () => ({ memory: { goal: "morc goal" } }),
+    "GET /api/session-memory/jinx": () => ({ memory: { goal: "jinx goal" } }),
+    "PUT /api/session-memory/jinx": (b) => ({ memory: b }) };
+  const app = await boot({ routes });
+  const goal = app.$("sm-goal"), save = app.$("session-memory-save");
+  assert.deepStrictEqual([goal.value, save.disabled], ["morc goal", false]);
+  const slow = gate(app, "GET /api/session-memory/morc");
+  await pickRoom(app, "morc");
+  await pickRoom(app, "jinx");
+  await slow();
+  assert.deepStrictEqual([goal.value, save.disabled], ["jinx goal", false]);
+  await save.click(); await settle();
+  assert.strictEqual(app.last("/api/session-memory/jinx").method, "PUT");
+  for (const fail of [() => ({ __status: 500 }), () => { throw new Error("offline"); }]) {
+    routes["GET /api/session-memory/morc"] = fail;
+    await pickRoom(app, "morc");
+    assert.deepStrictEqual([goal.value, save.disabled], ["", true]);
+    assert.match(app.$("session-memory-updated").textContent, /Could not load/);
+    await save.click(); await settle();
+    assert.ok(!app.calls.some((c) => c.method === "PUT" && c.path.endsWith("/morc")));
+  }
 });
