@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import files_manager as fm
@@ -260,6 +261,7 @@ def _complete(h, uid: str) -> bool:
         if dest.exists() or dest.is_symlink():
             stem, suf = Path(safe).stem, Path(safe).suffix
             dest = dest_dir / f"{stem}-{fid[:6]}{suf}"
+        S.load_files(strict=True)  # keep the upload resumable if the registry is unreadable
         os.replace(_part_path(uid), dest)
         try:
             dest.chmod(0o644)
@@ -273,9 +275,8 @@ def _complete(h, uid: str) -> bool:
         import file_dates
         file_dates.stamp(entry, exif_path=dest, client_ms=meta.get("last_modified"), now_iso=entry["updated_at"])
         with fm._lock:
-            files = S.load_files()
-            files.append(entry)
-            S.save_files(files)
+            with S.update_files() as files:
+                files.append(entry)
             if entry["folder"]:
                 fm.save_folders(set(fm.load_folders()) | fm._with_parents({entry["folder"]}))
         _remove(uid)
@@ -354,8 +355,9 @@ def _zip(h, qs) -> None:
     h.send_header("Connection", "close")
     h.end_headers()
     h.close_connection = True
+    sink = _Sink(h.wfile)
     try:
-        with zipfile.ZipFile(_Sink(h.wfile), "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+        with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED, allowZip64=True) as z, sink.abort_on_error():
             for d in dict.fromkeys(dirs):
                 z.writestr(zipfile.ZipInfo(d), b"")
             for arc, p in items:
@@ -365,16 +367,31 @@ def _zip(h, qs) -> None:
                     shutil.copyfileobj(src, dst, 1024 * 1024)
     except (BrokenPipeError, ConnectionResetError):
         pass
+    except OSError as e:  # a source could not be read; headers are already sent
+        print(f"fm zip aborted: {type(e).__name__}", flush=True)
 
 
 class _Sink:
-    """Non-seekable write-only wrapper so zipfile streams with data descriptors."""
+    """Non-seekable write-only wrapper so zipfile streams with data descriptors.
+
+    Closing a ZipFile always writes its central directory, which would make a partial archive look
+    complete. Inside abort_on_error() a failure discards all later writes, so the client gets a zip
+    that does not open."""
 
     def __init__(self, w):
-        self.w, self.n = w, 0
+        self.w, self.n, self.dead = w, 0, False
+
+    @contextmanager
+    def abort_on_error(self):
+        try:
+            yield
+        except BaseException:
+            self.dead = True
+            raise
 
     def write(self, b):
-        self.w.write(b)
+        if not self.dead:
+            self.w.write(b)
         self.n += len(b)
         return len(b)
 

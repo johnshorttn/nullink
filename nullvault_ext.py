@@ -634,6 +634,7 @@ def upload_complete(h, d, uid):
         dest = dest_dir / safe
         if dest.exists() or dest.is_symlink():
             dest = dest_dir / f"{Path(safe).stem}-{fid[:6]}{Path(safe).suffix}"
+        S.load_files(strict=True)  # keep the upload resumable if the registry is unreadable
         os.replace(up._part_path(uid), dest)
         try:
             dest.chmod(0o644)
@@ -643,8 +644,8 @@ def upload_complete(h, d, uid):
                  "size": meta["size"], "updated_at": S.iso_now(), "source": "nullvault", "folder": "",
                  "trashed_at": None, "fm": fm.FM_VERSION}
         file_dates.stamp(entry, exif_path=dest, client_ms=None, now_iso=entry["updated_at"])
-        with fm._lock:
-            files = S.load_files(); files.append(entry); S.save_files(files)
+        with S.update_files() as files:
+            files.append(entry)
         up._remove(uid)
     finally:
         lk.release()
@@ -661,15 +662,11 @@ def upload_complete(h, d, uid):
 
 
 def file_trash(fid: str) -> bool:
-    fm = _fm()
-    with fm._lock:
-        files = server.load_files()
+    with server.update_files() as files:
         hit = False
         for e in files:
             if isinstance(e, dict) and e.get("id") == fid and not e.get("trashed_at"):
                 e["trashed_at"] = server.iso_now(); hit = True
-        if hit:
-            server.save_files(files)
     return hit
 
 

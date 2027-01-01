@@ -210,7 +210,8 @@ function commitDialog() {
         content: view.state.doc.toString(), message: msg.value.trim(), mode: modeSel.value, new_branch: nb.value.trim(), pr_title: msg.value.trim() } }, true);
       els.dlg.close();
       state.file.content = view.state.doc.toString(); state.file.sha = d.sha; setEditable(false);
-      status(d.pr_url ? `Committed to ${d.branch}; PR #${d.pr_number} opened.` : `Committed ${String(d.commit || "").slice(0, 7)} to ${d.branch}.`);
+      if (d.pr_error) status(`Committed ${String(d.commit || "").slice(0, 7)} to ${d.branch}, but the pull request was not opened (${d.pr_error}). Open it for that branch on GitHub; do not commit again.`, true);
+      else status(d.pr_url ? `Committed to ${d.branch}; PR #${d.pr_number} opened.` : `Committed ${String(d.commit || "").slice(0, 7)} to ${d.branch}.`);
     } catch (e) {
       status(e.code === "changed_since_open" ? "The file changed on GitHub since you opened it. Copy your edits, reload, and re-apply." : e.message, true);
     }

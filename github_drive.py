@@ -9,6 +9,7 @@ only: guests and any Authorization header (agent / AI Bearer tokens) are refused
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import mimetypes
 import os
@@ -300,14 +301,22 @@ def _commit(h, b, ip, sid):
     res = _ok(st, res)
     commit_sha = (res.get("commit") or {}).get("sha")
     out = {"ok": True, "branch": target, "commit": commit_sha, "sha": (res.get("content") or {}).get("sha")}
-    if mode == "pr":
-        st, pr = gh("POST", f"/repos/{repo}/pulls", {"title": str(b.get("pr_title") or message)[:200],
-                                                      "head": target, "base": branch,
-                                                      "body": "Edited in Nullink GitHub drive."})
-        pr = _ok(st, pr)
-        out["pr_url"], out["pr_number"] = pr.get("html_url"), pr.get("number")
+    # The commit exists from here on, so record it before anything else can fail.
     audit("commit", repo=repo, branch=target, base=branch, path=p, mode=mode, commit=commit_sha,
-          pr=out.get("pr_number"), message=message, ip=ip, session=sid)
+          message=message, ip=ip, session=sid)
+    if mode == "pr":
+        try:
+            st, pr = gh("POST", f"/repos/{repo}/pulls", {"title": str(b.get("pr_title") or message)[:200],
+                                                          "head": target, "base": branch,
+                                                          "body": "Edited in Nullink GitHub drive."})
+            pr = _ok(st, pr)
+            out["pr_url"], out["pr_number"] = pr.get("html_url"), pr.get("number")
+            audit("pr_created", repo=repo, branch=target, base=branch, commit=commit_sha,
+                  pr=out["pr_number"], ip=ip, session=sid)
+        except GhErr as e:
+            out["pr_error"] = e.extra.get("message") or e.err
+            audit("pr_failed", repo=repo, branch=target, base=branch, commit=commit_sha, err=e.err,
+                  ip=ip, session=sid)
     return h._json(200, out)
 
 
@@ -328,12 +337,14 @@ def _rate_check(need: int) -> None:
                     message=f"GitHub rate limit too low for this download ({rem} calls left); try again later.")
 
 
-def _copy(src, dst, n=1024 * 1024):
+def _copy(src, dst, n=1024 * 1024) -> int:
+    total = 0
     while True:
         b = src.read(n)
         if not b:
-            break
+            return total
         dst.write(b)
+        total += len(b)
 
 
 def _download(h, qs, ip, sid):
@@ -435,8 +446,9 @@ def _zip(h, qs, ip, sid):
     h.close_connection = True
     audit("zip", repo=repo, ref=ref, paths=",".join(sel), files=len(files), bytes=total, ip=ip, session=sid)
     from fm_uploads import _Sink
+    sink = _Sink(h.wfile)
     try:
-        with zipfile.ZipFile(_Sink(h.wfile), "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+        with zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z, sink.abort_on_error():
             for d in dict.fromkeys(dirs):
                 z.writestr(zipfile.ZipInfo(d), b"")
             for arc in sorted(files):
@@ -448,10 +460,12 @@ def _zip(h, qs, ip, sid):
                     if e.get("mode") == "100755":
                         zi.external_attr = 0o100755 << 16
                     with z.open(zi, "w", force_zip64=True) as dst:
-                        _copy(src, dst)
+                        if _copy(src, dst) != int(e.get("size") or 0):  # upstream closed early
+                            raise GhErr(502, "github_truncated")
                 finally:
                     src.close()
     except (BrokenPipeError, ConnectionResetError):
         pass
-    except GhErr as ex:  # mid-stream failure: headers already sent; drop the connection (zip left incomplete)
-        audit("zip_aborted", repo=repo, ref=ref, err=ex.err, ip=ip, session=sid)
+    except (GhErr, OSError, http.client.HTTPException) as ex:
+        # mid-stream failure: headers already sent; drop the connection (zip left incomplete)
+        audit("zip_aborted", repo=repo, ref=ref, err=getattr(ex, "err", type(ex).__name__), ip=ip, session=sid)

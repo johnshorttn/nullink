@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -360,23 +361,13 @@ def ensure_chatgpt_in_roster() -> None:
 def ensure_chatgpt_playground_label() -> None:
     """Seed/ensure Files UI label chatgpt-playground without removing others."""
     ensure_dirs()
-    labels = load_labels()
-    by_id = {str(l.get("id")): l for l in labels if isinstance(l, dict)}
     want = dict(CHATGPT_PLAYGROUND_LABEL)
-    if "chatgpt-playground" in by_id:
-        cur = by_id["chatgpt-playground"]
-        changed = False
-        if cur.get("name") != want["name"]:
-            cur["name"] = want["name"]
-            changed = True
-        if cur.get("color") != want["color"]:
-            cur["color"] = want["color"]
-            changed = True
-        if changed:
-            save_labels(labels)
-    else:
-        labels.append(want)
-        save_labels(labels)
+    with update_labels() as labels:
+        cur = next((l for l in labels if isinstance(l, dict) and str(l.get("id")) == "chatgpt-playground"), None)
+        if cur is None:
+            labels.append(want)
+        else:
+            cur.update(name=want["name"], color=want["color"])
     # Files UI folder for cookie uploads tagged with this label
     (UPLOADS / "chatgpt-playground").mkdir(parents=True, exist_ok=True)
     PLAYGROUND_DIR.mkdir(parents=True, exist_ok=True)
@@ -486,41 +477,40 @@ def sync_playground_to_files_registry(name: str, size: int) -> dict:
     if not safe:
         raise ValueError("invalid_name")
     rel = f"playground/chatgpt/{safe}"
-    files = load_files()
-    entry = None
-    for f in files:
-        if not isinstance(f, dict):
-            continue
-        if f.get("path") == rel:
-            entry = f
-            break
-        if f.get("name") == safe and "chatgpt-playground" in (f.get("labels") or []):
-            entry = f
-            break
-    if entry is None:
-        entry = {
-            "id": uuid.uuid4().hex[:12],
-            "name": safe,
-            "path": rel,
-            "labels": ["chatgpt-playground"],
-            "size": int(size),
-            "updated_at": iso_now(),
-            "source": "playground",
-        }
-        file_dates.stamp(entry, src_path=playground_resolve(safe), now_iso=entry["updated_at"])
-        files.insert(0, entry)
-    else:
-        entry["name"] = safe
-        entry["path"] = rel
-        entry["size"] = int(size)
-        entry["updated_at"] = iso_now()
-        labs = list(entry.get("labels") or [])
-        if "chatgpt-playground" not in labs:
-            labs.append("chatgpt-playground")
-            entry["labels"] = labs
-        if not entry.get("source"):
-            entry["source"] = "playground"
-    save_files(files)
+    with update_files() as files:
+        entry = None
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            if f.get("path") == rel:
+                entry = f
+                break
+            if f.get("name") == safe and "chatgpt-playground" in (f.get("labels") or []):
+                entry = f
+                break
+        if entry is None:
+            entry = {
+                "id": uuid.uuid4().hex[:12],
+                "name": safe,
+                "path": rel,
+                "labels": ["chatgpt-playground"],
+                "size": int(size),
+                "updated_at": iso_now(),
+                "source": "playground",
+            }
+            file_dates.stamp(entry, src_path=playground_resolve(safe), now_iso=entry["updated_at"])
+            files.insert(0, entry)
+        else:
+            entry["name"] = safe
+            entry["path"] = rel
+            entry["size"] = int(size)
+            entry["updated_at"] = iso_now()
+            labs = list(entry.get("labels") or [])
+            if "chatgpt-playground" not in labs:
+                labs.append("chatgpt-playground")
+                entry["labels"] = labs
+            if not entry.get("source"):
+                entry["source"] = "playground"
     return entry
 
 
@@ -529,18 +519,17 @@ def remove_playground_from_files_registry(name: str) -> None:
     if not safe:
         return
     rel = f"playground/chatgpt/{safe}"
-    files = load_files()
-    new_files = []
-    for f in files:
-        if not isinstance(f, dict):
-            continue
-        if f.get("path") == rel:
-            continue
-        if f.get("name") == safe and "chatgpt-playground" in (f.get("labels") or []) and str(f.get("path") or "").startswith("playground/"):
-            continue
-        new_files.append(f)
-    if len(new_files) != len(files):
-        save_files(new_files)
+    with update_files() as files:
+        new_files = []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            if f.get("path") == rel:
+                continue
+            if f.get("name") == safe and "chatgpt-playground" in (f.get("labels") or []) and str(f.get("path") or "").startswith("playground/"):
+                continue
+            new_files.append(f)
+        files[:] = new_files
 
 
 def upload_dest_for_labels(labels: list[str]) -> Path:
@@ -623,32 +612,15 @@ def save_session_memory(bot_id: str, data: dict) -> dict:
     return out
 
 
-def load_tasks() -> list[dict]:
+def load_tasks(strict: bool = False) -> list[dict]:
     ensure_dirs()
-    with _lock:
-        if not TASKS_FILE.exists():
-            return []
-        try:
-            data = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
-            tasks = data.get("tasks") if isinstance(data, dict) else data
-            if not isinstance(tasks, list):
-                return []
-            return [t for t in tasks if isinstance(t, dict)]
-        except (OSError, json.JSONDecodeError):
-            return []
+    return [t for t in _read_registry(TASKS_FILE, "tasks", [], strict) if isinstance(t, dict)]
 
 
 def save_tasks(tasks: list[dict]) -> None:
     ensure_dirs()
     with _lock:
-        TASKS_FILE.write_text(
-            json.dumps({"tasks": tasks}, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        try:
-            TASKS_FILE.chmod(0o600)
-        except OSError:
-            pass
+        _atomic_write_json(TASKS_FILE, {"tasks": tasks})
 
 
 def create_task(
@@ -672,43 +644,39 @@ def create_task(
         "created_at": now,
         "updated_at": now,
     }
-    tasks = load_tasks()
-    tasks.insert(0, entry)
-    save_tasks(tasks)
+    with update_tasks() as tasks:
+        tasks.insert(0, entry)
     return entry
 
 
 def update_task(tid: str, patch: dict) -> dict | None:
-    tasks = load_tasks()
-    found = None
-    for t in tasks:
-        if t.get("id") == tid:
-            found = t
-            break
-    if not found:
-        return None
-    if "title" in patch and patch["title"] is not None:
-        found["title"] = str(patch["title"]).strip()[:200] or found["title"]
-    if "body" in patch and patch["body"] is not None:
-        found["body"] = str(patch["body"])[:8000]
-    if "label_id" in patch:
-        lid = patch["label_id"]
-        found["label_id"] = (str(lid).strip() if lid else None) or None
-    if "status" in patch and patch["status"] is not None:
-        st = str(patch["status"]).strip().lower()
-        found["status"] = "done" if st in ("done", "handled", "closed") else "open"
-    found["updated_at"] = iso_now()
-    save_tasks(tasks)
-    return found
+    with update_tasks() as tasks:
+        found = None
+        for t in tasks:
+            if t.get("id") == tid:
+                found = t
+                break
+        if not found:
+            return None
+        if "title" in patch and patch["title"] is not None:
+            found["title"] = str(patch["title"]).strip()[:200] or found["title"]
+        if "body" in patch and patch["body"] is not None:
+            found["body"] = str(patch["body"])[:8000]
+        if "label_id" in patch:
+            lid = patch["label_id"]
+            found["label_id"] = (str(lid).strip() if lid else None) or None
+        if "status" in patch and patch["status"] is not None:
+            st = str(patch["status"]).strip().lower()
+            found["status"] = "done" if st in ("done", "handled", "closed") else "open"
+        found["updated_at"] = iso_now()
+        return found
 
 
 def delete_task(tid: str) -> bool:
-    tasks = load_tasks()
-    new_tasks = [t for t in tasks if t.get("id") != tid]
-    if len(new_tasks) == len(tasks):
-        return False
-    save_tasks(new_tasks)
-    return True
+    with update_tasks() as tasks:
+        n = len(tasks)
+        tasks[:] = [t for t in tasks if t.get("id") != tid]
+        return len(tasks) < n
 
 
 def _vault_safe_id(vid: str) -> str | None:
@@ -1021,6 +989,7 @@ def create_labeled_paste(text: str, label_id: str, name: str | None = None) -> d
     body = text if isinstance(text, str) else str(text or "")
     if not body.strip():
         raise ValueError("empty")
+    load_files(strict=True)  # refuse before writing anything if the registry is unreadable
     fid = uuid.uuid4().hex[:12]
     safe = slugify(name or f"paste-{fid[:6]}.txt")
     if not safe.lower().endswith((".txt", ".md")):
@@ -1047,9 +1016,8 @@ def create_labeled_paste(text: str, label_id: str, name: str | None = None) -> d
         "source": "paste",
     }
     file_dates.stamp(entry, now_iso=entry["updated_at"])
-    files = load_files()
-    files.insert(0, entry)
-    save_files(files)
+    with update_files() as files:
+        files.insert(0, entry)
     return entry
 
 
@@ -3098,32 +3066,81 @@ def public_app_view(app: dict) -> dict:
 
 
 
-def load_labels() -> list[dict]:
+# ---------- registries: files.json, labels.json, tasks.json ----------
+# One lock for every load-change-save of these files. It lives in files_manager because that module
+# exists once per process, while server.py can be loaded twice (as __main__ and as "server").
+registry_lock = files_manager._lock
+
+
+class RegistryUnreadable(RuntimeError):
+    """An existing registry file cannot be read or parsed, so it must not be overwritten."""
+
+
+def _read_registry(path: Path, key: str, default: list, strict: bool) -> list:
     with _lock:
         try:
-            data = json.loads(LABELS_FILE.read_text(encoding="utf-8"))
-            return list(data.get("labels") or [])
-        except (json.JSONDecodeError, OSError):
-            return list(SEED_LABELS)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            items = data if isinstance(data, list) else (data.get(key) or [])
+            if not isinstance(items, list):
+                raise ValueError(f"{key} is not a list")
+            return list(items)
+        except FileNotFoundError:
+            return list(default)
+        except (OSError, ValueError, AttributeError) as e:
+            if strict:
+                raise RegistryUnreadable(path.name) from e
+            return list(default)
+
+
+def _write_registry(path: Path, key: str, items: list) -> None:
+    with _lock:
+        try:
+            mode = path.stat().st_mode & 0o777
+        except OSError:
+            mode = 0o600
+        _atomic_write_json(path, {key: items}, mode)
+
+
+@contextmanager
+def _update_registry(load, save):
+    with registry_lock:
+        items = load(strict=True)
+        before = json.dumps(items)
+        yield items
+        if json.dumps(items) != before:
+            save(items)
+
+
+def update_files():
+    """`with update_files() as files:` change the list in place; it is saved when the block ends.
+
+    Every writer must use this (or update_labels / update_tasks) so that concurrent changes are not
+    lost. Send the HTTP response after the block, once the save has succeeded."""
+    return _update_registry(load_files, save_files)
+
+
+def update_labels():
+    return _update_registry(load_labels, save_labels)
+
+
+def update_tasks():
+    return _update_registry(load_tasks, save_tasks)
+
+
+def load_labels(strict: bool = False) -> list[dict]:
+    return _read_registry(LABELS_FILE, "labels", SEED_LABELS, strict)
 
 
 def save_labels(labels: list[dict]) -> None:
-    with _lock:
-        LABELS_FILE.write_text(json.dumps({"labels": labels}, indent=2), encoding="utf-8")
+    _write_registry(LABELS_FILE, "labels", labels)
 
 
-def load_files() -> list[dict]:
-    with _lock:
-        try:
-            data = json.loads(FILES_FILE.read_text(encoding="utf-8"))
-            return list(data.get("files") or [])
-        except (json.JSONDecodeError, OSError):
-            return []
+def load_files(strict: bool = False) -> list[dict]:
+    return _read_registry(FILES_FILE, "files", [], strict)
 
 
 def save_files(files: list[dict]) -> None:
-    with _lock:
-        FILES_FILE.write_text(json.dumps({"files": files}, indent=2), encoding="utf-8")
+    _write_registry(FILES_FILE, "files", files)
 
 
 def slugify(name: str) -> str:
@@ -4003,6 +4020,15 @@ class Handler(BaseHTTPRequestHandler):
             return json.loads(raw.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return {}
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except RegistryUnreadable as e:  # raised before any response was sent
+            self.close_connection = True
+            print(f"registry unreadable, change refused: {e}", flush=True)
+            self._json(503, {"error": "registry_unreadable", "message":
+                             f"{e} is damaged or unreadable. Nothing was changed; restore it from a backup."})
 
     def _send(self, code: int, body: bytes, content_type: str = "application/json",
               extra_headers: list[tuple[str, str]] | None = None) -> None:
@@ -5348,61 +5374,53 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "empty", "message": "Label name required."})
         color = str(body.get("color") or "").strip() or None
         lid = slugify(name).lower() or secrets.token_hex(4)
-        labels = load_labels()
-        existing = {l["id"] for l in labels}
-        base_id = lid
-        n = 2
-        while lid in existing:
-            lid = f"{base_id}-{n}"
-            n += 1
-        entry = {"id": lid, "name": name}
-        if color:
-            entry["color"] = color
-        labels.append(entry)
-        save_labels(labels)
+        with update_labels() as labels:
+            existing = {l["id"] for l in labels}
+            base_id = lid
+            n = 2
+            while lid in existing:
+                lid = f"{base_id}-{n}"
+                n += 1
+            entry = {"id": lid, "name": name}
+            if color:
+                entry["color"] = color
+            labels.append(entry)
         return self._json(200, {"ok": True, "label": entry})
 
     def _label_update(self, lid: str) -> None:
         if not self._require_auth():
             return
         body = self._read_json()
-        labels = load_labels()
-        found = None
-        for l in labels:
-            if l["id"] == lid:
-                found = l
-                break
+        with update_labels() as labels:
+            found = next((l for l in labels if l["id"] == lid), None)
+            if found:
+                if "name" in body and str(body["name"]).strip():
+                    found["name"] = str(body["name"]).strip()
+                if "color" in body:
+                    c = str(body["color"] or "").strip()
+                    if c:
+                        found["color"] = c
+                    elif "color" in found:
+                        del found["color"]
         if not found:
             return self._json(404, {"error": "not_found"})
-        if "name" in body and str(body["name"]).strip():
-            found["name"] = str(body["name"]).strip()
-        if "color" in body:
-            c = str(body["color"] or "").strip()
-            if c:
-                found["color"] = c
-            elif "color" in found:
-                del found["color"]
-        save_labels(labels)
         return self._json(200, {"ok": True, "label": found})
 
     def _label_delete(self, lid: str) -> None:
         if not self._require_auth():
             return
-        labels = load_labels()
-        new_labels = [l for l in labels if l["id"] != lid]
-        if len(new_labels) == len(labels):
+        with update_labels() as labels:
+            n = len(labels)
+            labels[:] = [l for l in labels if l["id"] != lid]
+            found = len(labels) < n
+        if not found:
             return self._json(404, {"error": "not_found"})
-        save_labels(new_labels)
         # strip from files
-        files = load_files()
-        changed = False
-        for f in files:
-            labs = f.get("labels") or []
-            if lid in labs:
-                f["labels"] = [x for x in labs if x != lid]
-                changed = True
-        if changed:
-            save_files(files)
+        with update_files() as files:
+            for f in files:
+                labs = f.get("labels") or []
+                if lid in labs:
+                    f["labels"] = [x for x in labs if x != lid]
         return self._json(200, {"ok": True})
 
     # ---------- tasks (F3) ----------
@@ -5629,29 +5647,42 @@ class Handler(BaseHTTPRequestHandler):
         fp = resolve_file_path(entry)
         if not fp:
             return self._json(404, {"error": "missing_file"})
-        data = fp.read_bytes()
         name = entry.get("name") or fp.name
-        disp = f'attachment; filename="{slugify(name)}"'
-        self._send(200, data, "application/octet-stream", [
-            ("Content-Disposition", disp),
-            ("X-Content-Type-Options", "nosniff"),
-            ("Content-Security-Policy", "default-src 'none'; sandbox"),
-        ])
+        with fp.open("rb") as f:  # streamed: chunked uploads can be about 5 GB
+            left = os.fstat(f.fileno()).st_size
+            self.send_response(200)
+            for k, v in (("Content-Type", "application/octet-stream"), ("Content-Length", str(left)),
+                         ("Cache-Control", "no-store"),
+                         ("Content-Disposition", f'attachment; filename="{slugify(name)}"'),
+                         ("X-Content-Type-Options", "nosniff"),
+                         ("Content-Security-Policy", "default-src 'none'; sandbox")):
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                while left:
+                    buf = f.read(min(1024 * 1024, left))
+                    if not buf:  # file shrank while being sent
+                        self.close_connection = True
+                        break
+                    self.wfile.write(buf)
+                    left -= len(buf)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
     def _file_update_meta(self, fid: str) -> None:
         if not self._require_auth():
             return
         body = self._read_json()
-        files = load_files()
-        entry = next((f for f in files if f["id"] == fid), None)
+        with update_files() as files:
+            entry = next((f for f in files if f["id"] == fid), None)
+            if entry:
+                if "name" in body and str(body["name"]).strip():
+                    entry["name"] = str(body["name"]).strip()
+                if "labels" in body and isinstance(body["labels"], list):
+                    entry["labels"] = [str(x) for x in body["labels"]]
+                entry["updated_at"] = iso_now()
         if not entry:
             return self._json(404, {"error": "not_found"})
-        if "name" in body and str(body["name"]).strip():
-            entry["name"] = str(body["name"]).strip()
-        if "labels" in body and isinstance(body["labels"], list):
-            entry["labels"] = [str(x) for x in body["labels"]]
-        entry["updated_at"] = iso_now()
-        save_files(files)
         return self._json(200, {"ok": True, "file": entry})
 
     def _file_delete(self, fid: str) -> None:
@@ -5663,13 +5694,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "forbidden", "message": "owner cookie session required"})
         if self._require_owner() is None or not self._require_stepup():
             return
-        files = load_files()
-        entry = next((f for f in files if f["id"] == fid), None)
+        with update_files() as files:
+            entry = next((f for f in files if f["id"] == fid), None)
+            if entry and not entry.get("trashed_at"):
+                entry["trashed_at"] = iso_now()
         if not entry:
             return self._json(404, {"error": "not_found"})
-        if not entry.get("trashed_at"):
-            entry["trashed_at"] = iso_now()
-            save_files(files)
         return self._json(200, {"ok": True, "trashed": True})
 
     def _file_save(self) -> None:
@@ -5685,64 +5715,68 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "content_must_be_string"})
         if len(content.encode("utf-8")) > MAX_UPLOAD_BYTES:
             return self._json(400, {"error": "too_large", "message": "Max 50MB."})
-        files = load_files()
-        entry = next((f for f in files if f["id"] == fid), None) if fid else None
-        if not entry:
-            # create new vault file
-            name = str(body.get("name") or "untitled.txt").strip() or "untitled.txt"
-            labels = body.get("labels") if isinstance(body.get("labels"), list) else ["inbox"]
-            labels = [str(x) for x in labels] or ["inbox"]
-            fid = uuid.uuid4().hex[:12]
-            dest_dir = upload_dest_for_labels(labels)
-            safe_name = slugify(name)
-            if "chatgpt-playground" in labels:
-                # Keep sandbox names traversal-safe
-                if playground_safe_name(safe_name) is None:
-                    safe_name = playground_safe_name(slugify(name).replace(" ", "-")) or "file.txt"
-            dest = dest_dir / safe_name
-            if dest.exists():
-                dest = dest_dir / f"{Path(safe_name).stem}-{fid[:6]}{Path(safe_name).suffix or '.txt'}"
-            dest.write_text(content, encoding="utf-8")
-            try:
-                dest.chmod(0o644)
-            except OSError:
-                pass
-            entry = {
-                "id": fid,
-                "name": name,
-                "path": str(dest.relative_to(BASE)),
-                "labels": labels,
-                "size": dest.stat().st_size,
-                "updated_at": iso_now(),
-                "source": "upload",
-            }
-            file_dates.stamp(entry, now_iso=entry["updated_at"])
-            files.append(entry)
-            save_files(files)
-            link_scratch_to_file(str(body.get("scratch_id") or ""), fid)
-            return self._json(200, {"ok": True, "file": entry, **file_version(dest)})
+        code, out = self._save_entry(body, fid, content)
+        if code == 200 and out["file"]["id"] != fid:  # saved as a new file
+            link_scratch_to_file(str(body.get("scratch_id") or ""), out["file"]["id"])
+        return self._json(code, out)
 
-        fp = resolve_file_path(entry)
-        if not fp:
-            return self._json(404, {"error": "missing_file"})
-        if not is_text_file(entry.get("name") or fp.name):
-            return self._json(400, {"error": "not_text"})
-        # Changed-since-open check: the editor sends the sha256/mtime it opened;
-        # a mismatch means someone else wrote the file -> 409 unless force=true.
-        base_sha = body.get("base_sha256")
-        base_mtime = body.get("base_mtime_ns")
-        if (base_sha or base_mtime) and not body.get("force"):
-            cur = file_version(fp)
-            changed = (base_sha and str(base_sha) != cur["sha256"]) or (
-                not base_sha and str(base_mtime) != str(cur["mtime_ns"]))
-            if changed:
-                return self._json(409, {"error": "conflict", "message":
-                                        "File changed since you opened it.", **cur})
-        fp.write_text(content, encoding="utf-8")
-        entry["size"] = fp.stat().st_size
-        entry["updated_at"] = iso_now()
-        save_files(files)
-        return self._json(200, {"ok": True, "file": entry, **file_version(fp)})
+    def _save_entry(self, body: dict, fid: str, content: str) -> tuple[int, dict]:
+        """Create or overwrite one file. Returns (status, body); the caller sends it after the save."""
+        with update_files() as files:
+            entry = next((f for f in files if f["id"] == fid), None) if fid else None
+            if not entry:
+                # create new vault file
+                name = str(body.get("name") or "untitled.txt").strip() or "untitled.txt"
+                labels = body.get("labels") if isinstance(body.get("labels"), list) else ["inbox"]
+                labels = [str(x) for x in labels] or ["inbox"]
+                fid = uuid.uuid4().hex[:12]
+                dest_dir = upload_dest_for_labels(labels)
+                safe_name = slugify(name)
+                if "chatgpt-playground" in labels:
+                    # Keep sandbox names traversal-safe
+                    if playground_safe_name(safe_name) is None:
+                        safe_name = playground_safe_name(slugify(name).replace(" ", "-")) or "file.txt"
+                dest = dest_dir / safe_name
+                if dest.exists():
+                    dest = dest_dir / f"{Path(safe_name).stem}-{fid[:6]}{Path(safe_name).suffix or '.txt'}"
+                dest.write_text(content, encoding="utf-8")
+                try:
+                    dest.chmod(0o644)
+                except OSError:
+                    pass
+                entry = {
+                    "id": fid,
+                    "name": name,
+                    "path": str(dest.relative_to(BASE)),
+                    "labels": labels,
+                    "size": dest.stat().st_size,
+                    "updated_at": iso_now(),
+                    "source": "upload",
+                }
+                file_dates.stamp(entry, now_iso=entry["updated_at"])
+                files.append(entry)
+                return 200, {"ok": True, "file": entry, **file_version(dest)}
+
+            fp = resolve_file_path(entry)
+            if not fp:
+                return 404, {"error": "missing_file"}
+            if not is_text_file(entry.get("name") or fp.name):
+                return 400, {"error": "not_text"}
+            # Changed-since-open check: the editor sends the sha256/mtime it opened;
+            # a mismatch means someone else wrote the file -> 409 unless force=true.
+            base_sha = body.get("base_sha256")
+            base_mtime = body.get("base_mtime_ns")
+            if (base_sha or base_mtime) and not body.get("force"):
+                cur = file_version(fp)
+                changed = (base_sha and str(base_sha) != cur["sha256"]) or (
+                    not base_sha and str(base_mtime) != str(cur["mtime_ns"]))
+                if changed:
+                    return 409, {"error": "conflict", "message":
+                                 "File changed since you opened it.", **cur}
+            fp.write_text(content, encoding="utf-8")
+            entry["size"] = fp.stat().st_size
+            entry["updated_at"] = iso_now()
+            return 200, {"ok": True, "file": entry, **file_version(fp)}
 
     def _file_upload(self) -> None:
         if not self._require_auth():
@@ -5797,6 +5831,7 @@ class Handler(BaseHTTPRequestHandler):
         lm_raw = (form.get("last_modified") or {}).get("value") if isinstance(form.get("last_modified"), dict) else None
         last_mods = [x.strip() for x in str(lm_raw or "").split(",")]
 
+        load_files(strict=True)  # refuse before writing anything if the registry is unreadable
         saved = []
         errors = []
         for idx, fileitem in enumerate(file_items):
@@ -5850,9 +5885,8 @@ class Handler(BaseHTTPRequestHandler):
         if not saved:
             return self._json(400, {"error": "upload_failed", "errors": errors})
 
-        files = load_files()
-        files.extend(saved)
-        save_files(files)
+        with update_files() as files:
+            files.extend(saved)
 
         names = ", ".join(e["name"] for e in saved[:8])
         if len(saved) > 8:
@@ -5901,9 +5935,12 @@ class Handler(BaseHTTPRequestHandler):
         labels = [str(x) for x in labels] or ["inbox"]
         fid = uuid.uuid4().hex[:12]
         dest = VAULT / f"{fid}-{slugify(name)}"
+        load_files(strict=True)  # refuse before copying if the registry is unreadable
         try:
-            shutil.copy2(src_p, dest)
-            dest.chmod(0o644)
+            dest.touch(mode=0o600)  # private from the start; only this service reads the copy
+            shutil.copyfile(src_p, dest)
+            src_st = src_p.stat()
+            os.utime(dest, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
         except OSError as e:
             return self._json(500, {"error": "copy_failed", "message": str(e)})
 
@@ -5918,9 +5955,8 @@ class Handler(BaseHTTPRequestHandler):
             "registered_from": str(src_p),
         }
         file_dates.stamp(entry, exif_path=src_p, src_path=src_p, now_iso=entry["updated_at"])
-        files = load_files()
-        files.append(entry)
-        save_files(files)
+        with update_files() as files:
+            files.append(entry)
         write_pending("upload", {
             "file_id": fid,
             "name": name,
@@ -6250,50 +6286,48 @@ class Handler(BaseHTTPRequestHandler):
         file_out = None
         if save:
             fid = str(body.get("file_id") or meta.get("file_id") or "").strip()
-            files = load_files()
-            entry = next((f for f in files if f["id"] == fid), None) if fid else None
-            if entry:
-                fp = resolve_file_path(entry)
-                if fp and is_text_file(entry.get("name") or fp.name):
-                    fp.write_text(content, encoding="utf-8")
+            with update_files() as files:
+                entry = next((f for f in files if f["id"] == fid), None) if fid else None
+                if entry:
+                    fp = resolve_file_path(entry)
+                    if fp and is_text_file(entry.get("name") or fp.name):
+                        fp.write_text(content, encoding="utf-8")
+                        try:
+                            fp.chmod(fp.stat().st_mode & 0o666)  # never execute; private files stay private
+                        except OSError:
+                            pass
+                        entry["size"] = fp.stat().st_size
+                        entry["updated_at"] = iso_now()
+                        file_out = entry
+                else:
+                    # save as new
+                    name = str(body.get("name") or meta.get("name") or "accepted.txt")
+                    labels = body.get("labels") or meta.get("labels") or ["inbox"]
+                    fid = uuid.uuid4().hex[:12]
+                    folder = label_folder([str(x) for x in labels])
+                    dest_dir = UPLOADS / folder
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest = dest_dir / slugify(name)
+                    if dest.exists():
+                        dest = dest_dir / f"{Path(slugify(name)).stem}-{fid[:6]}{Path(slugify(name)).suffix or '.txt'}"
+                    dest.write_text(content, encoding="utf-8")
                     try:
-                        fp.chmod(0o644)
+                        dest.chmod(0o644)
                     except OSError:
                         pass
-                    entry["size"] = fp.stat().st_size
-                    entry["updated_at"] = iso_now()
-                    save_files(files)
+                    entry = {
+                        "id": fid,
+                        "name": name,
+                        "path": str(dest.relative_to(BASE)),
+                        "labels": [str(x) for x in labels],
+                        "size": dest.stat().st_size,
+                        "updated_at": iso_now(),
+                        "source": "scratch",
+                    }
+                    file_dates.stamp(entry, now_iso=entry["updated_at"])
+                    files.append(entry)
                     file_out = entry
-            else:
-                # save as new
-                name = str(body.get("name") or meta.get("name") or "accepted.txt")
-                labels = body.get("labels") or meta.get("labels") or ["inbox"]
-                fid = uuid.uuid4().hex[:12]
-                folder = label_folder([str(x) for x in labels])
-                dest_dir = UPLOADS / folder
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest = dest_dir / slugify(name)
-                if dest.exists():
-                    dest = dest_dir / f"{Path(slugify(name)).stem}-{fid[:6]}{Path(slugify(name)).suffix or '.txt'}"
-                dest.write_text(content, encoding="utf-8")
-                try:
-                    dest.chmod(0o644)
-                except OSError:
-                    pass
-                entry = {
-                    "id": fid,
-                    "name": name,
-                    "path": str(dest.relative_to(BASE)),
-                    "labels": [str(x) for x in labels],
-                    "size": dest.stat().st_size,
-                    "updated_at": iso_now(),
-                    "source": "scratch",
-                }
-                file_dates.stamp(entry, now_iso=entry["updated_at"])
-                files.append(entry)
-                save_files(files)
-                file_out = entry
-                meta["file_id"] = fid  # later accepts of this scratch update the same file
+                    meta["file_id"] = fid  # later accepts of this scratch update the same file
         if mp.exists():
             try:
                 meta["accepted_at"] = iso_now()

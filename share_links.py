@@ -591,6 +591,11 @@ def _form(fid, title, kind, teammate):
             '<button class="pri" type="submit">Send request</button><div class="res"></div></form>')
 
 
+def _script_json(v):
+    """JSON that is safe inside an inline <script> (json.dumps already escapes non-ASCII)."""
+    return json.dumps(v).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
 def shared_bar(l, base):
     head = BAR_CSS + '<meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer">'
     top = (f'<div id="nvbar" data-base="{html.escape(base)}" data-exp="{int(l["expires_at"])}">'
@@ -604,7 +609,7 @@ def shared_bar(l, base):
     who = " ".join(x for x in (l.get("for_name"), l.get("for_email")) if x) or f"{l['id']} {l.get('ip') or ''}"
     label = (l.get("for_name") or l["id"])[:60]
     return (head + DETER_CSS + scroll_css(label), DETER_HTML + top + scroll_open(label),
-            SCROLL_CLOSE + SHARED_JS + DETER_JS.replace("__WHO__", json.dumps(who[:120])) + SCROLL_JS)
+            SCROLL_CLOSE + SHARED_JS + DETER_JS.replace("__WHO__", _script_json(who[:120])) + SCROLL_JS)
 
 
 def page(title, body_html, base=None, form_kind=None):
@@ -735,9 +740,9 @@ def _shared(h, method, token, sub, qs):
     if sub == "/pdf":
         audit("pdf_rejected_share", link_id=l["id"], ip=S.client_ip(h))
         h._json(403, {"error": "forbidden"}); return True
-    st, l, extra = access(h, l) if not (method == "POST" and sub == "/request") else (None, l, [])
+    # Only opening the page itself may bind the link: it is the only response that sets the cookie.
+    st, l, extra = access(h, l) if method == "GET" and not sub else _peek(h, l)
     if method == "POST" and sub == "/request":
-        st, l, extra = _peek(h, l)
         body = h._read_json()
         kind = str(body.get("kind") or "")
         allowed = {"ok": ("extend", "teammate"), "expired": ("extend",), "other_device": ("access",)}.get(st, ())

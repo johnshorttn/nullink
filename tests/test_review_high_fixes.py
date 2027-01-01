@@ -141,11 +141,13 @@ class PurgeTests(_fm.FMBase):
             st, _, js, _ = self.j("/api/fm/purge", body)
             self.assertEqual((body, st, js.get("error")), (body, 400, "ids_required"))
         self.assertEqual(self.left(), {"aaa111", "pic222"})
-        self.assertTrue((server.BASE / "data/files/a.txt").exists())
+        for p in ("a.txt", "pic.png"):
+            self.assertTrue((server.BASE / "data/files" / p).exists())
 
     def test_purge_only_selected_and_empty_trash_still_empties(self):
         st, _, js, _ = self.j("/api/fm/purge", {"id": "aaa111"})
         self.assertEqual((st, js["purged"], self.left()), (200, 1, {"pic222"}))
+        self.assertTrue((server.BASE / "data/files/pic.png").exists())
         self.assertEqual(self.j("/api/fm/trash", {"ids": ["htm333"]})[2]["trashed"], 1)
         self.assertEqual(self.j("/api/fm/purge", {"ids": ["pic222"]})[2]["purged"], 1)
         self.assertEqual(self.j("/api/fm/empty-trash", {})[2]["purged"], 1)
