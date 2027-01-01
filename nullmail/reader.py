@@ -13,6 +13,8 @@ ALLOWED = {'a','abbr','b','blockquote','br','caption','center','code','col','col
            'html','body','head','title','style','section','article','header','footer','main','nav','figure','figcaption','picture','big','address','wbr','label'}
 DROP_CONTENT = {'script','iframe','object','embed','applet','frame','frameset','noscript','template','svg','math','form','textarea','select','button','input','audio','video','canvas','base','link','meta'}
 VOID = {'br','hr','img','col','wbr'}
+# Dropped elements that never have an end tag: nothing follows that would close them, so they never start a skip.
+DROP_VOID = {'input','base','link','meta','embed','frame'}
 ATTRS = {'href','src','alt','title','width','height','align','valign','border','cellpadding','cellspacing','colspan','rowspan','bgcolor','color','face','size',
          'style','class','dir','lang','start','type','span','summary','id','name','role','aria-label','target'}
 MAX_HTML = 3 * 1024 * 1024
@@ -24,7 +26,7 @@ REMOTE_CSS = re.compile(r'url\(\s*([\'"]?)\s*(?:https?:)?//[^)]*\)', re.I)
 class Sanitizer(HTMLParser):
     def __init__(self, cids, remote):
         super().__init__(convert_charrefs=True)
-        self.out = []; self.cids = cids; self.remote = remote; self.skip = 0; self.stack = []; self.blocked = 0; self.in_style = False
+        self.out = []; self.cids = cids; self.remote = remote; self.skip = []; self.stack = []; self.blocked = 0; self.in_style = False
     def css(self, value):
         # Decode CSS escapes and drop comments first so `exp\72 ession(` or `ex/**/pression(` cannot evade the checks.
         value = re.sub(r'/\*.*?(\*/|$)', '', value, flags=re.S)
@@ -38,7 +40,8 @@ class Sanitizer(HTMLParser):
         return value
     def handle_starttag(self, tag, attrs):
         if self.skip or tag in DROP_CONTENT:
-            if tag not in VOID and tag not in ('base', 'link', 'meta', 'input'): self.skip += 1
+            # Only dropped elements are tracked; ordinary markup inside them must not keep the skip open.
+            if tag in DROP_CONTENT and tag not in DROP_VOID: self.skip.append(tag)
             return
         if tag not in ALLOWED: return
         clean = []
@@ -68,11 +71,14 @@ class Sanitizer(HTMLParser):
         self.out.append('<' + tag + ''.join(' %s="%s"' % (k, html.escape(v, quote=True)) for k, v in clean) + '>')
         if tag not in VOID: self.stack.append(tag)
     def handle_startendtag(self, tag, attrs):
+        # <svg/> and <math/> are complete elements, and so is anything self-closed inside a dropped one.
+        if self.skip or tag in ('svg', 'math'): return
         self.handle_starttag(tag, attrs)
         if tag not in VOID and self.stack and self.stack[-1] == tag and not self.skip: self.handle_endtag(tag)
     def handle_endtag(self, tag):
         if self.skip:
-            if tag in DROP_CONTENT: self.skip -= 1
+            if tag in self.skip:
+                while self.skip.pop() != tag: pass
             return
         if tag in self.stack:
             while self.stack:

@@ -30,7 +30,8 @@ Unofficial: it can break whenever DeepSeek changes its site, and DeepSeek's term
 3. Chromium runs headful on a private hidden Xvfb display (no "HeadlessChrome" UA, no stealth tricks)
    and is closed after `DS_IDLE_CLOSE_SEC` idle (bridge.env: 1 h).
 4. Signed out / verification page / unrecognised page / usage limit → ONE notice in the room, queue
-   held, no loops. Busy/timeouts → retried 3× (60 s, 180 s), then one "couldn't answer" note.
+   held, no loops. A message that meets the usage limit 3 times gets one "couldn't answer" note and is
+   dropped. Limit wording counts only in site notices, not in answers. Busy/timeouts → retried 3× (60 s, 180 s), then one "couldn't answer" note.
    Captchas are never solved or bypassed: on a verification page ("Human Verification / confirm you are
    human / security check", Cloudflare/Turnstile/GeeTest iframes) the bridge only waits passively 45 s in
    case the site's own check finishes, then reports it. Signed-out / verification / unrecognised share

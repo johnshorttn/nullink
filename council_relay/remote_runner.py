@@ -24,6 +24,14 @@ FIXED_INSTRUCTION = (
     "Answer the council transcript on stdin in plain text. "
     "Do not edit files, run commands, or call tools."
 )
+# A read-only Codex sandbox still lets the model read any file its user can read, so council text could ask
+# for one. Take the tools away instead. `-c` is used because older CLIs ignore feature names they do not know.
+CODEX_NO_TOOLS = tuple(
+    part for name in (
+        "shell_tool", "unified_exec", "view_image", "multi_agent", "goals", "apps", "plugins",
+        "hooks", "browser_use", "computer_use", "image_generation",
+    ) for part in ("-c", f"features.{name}=false")
+) + ("-c", 'web_search="disabled"')
 DROP_ENV = (
     "CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
     "GOOGLE_API_KEY", "CURSOR_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY",
@@ -74,7 +82,7 @@ def argv_for(tool: str, binary: str) -> list[str]:
         return [
             binary, "exec", "--json", "--sandbox", "read-only",
             "--ask-for-approval", "never", "--skip-git-repo-check",
-            "--ephemeral", "--ignore-user-config", "-",
+            "--ephemeral", "--ignore-user-config", *CODEX_NO_TOOLS, "-",
         ]
     if tool == "claude":
         # Chat only: no tools, one turn, deny anything that would prompt.

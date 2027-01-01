@@ -7,7 +7,9 @@ Official non-interactive path (OpenAI Codex CLI):
 
 The prompt is written to stdin so it does not appear in the process list.
 ``CODEX_API_KEY`` is placed only in the child environment. The sandbox is
-read-only. This is a chat seat, not ``nullink-master-worker``.
+read-only, which blocks writes but not reads, so the command, file and web tools
+are switched off as well (``CODEX_NO_TOOLS``). This is a chat seat, not
+``nullink-master-worker``.
 
 ``codex_profile=legacy`` matches the argv already used by master_worker.py
 (global flags before ``exec``) for an older CLI that lacks ``--ephemeral``.
@@ -25,6 +27,7 @@ from pathlib import Path
 from council_relay.adapters.base import Reply
 from council_relay.config import Participant
 from council_relay.http_json import ProviderError
+from council_relay.remote_runner import CODEX_NO_TOOLS
 from council_relay.secrets import load_secret, redact
 
 
@@ -61,12 +64,12 @@ def argv(participant: Participant) -> list[str]:
         # Same shape as master_worker.argv, with a read-only sandbox.
         return [
             binary, "--sandbox", "read-only", "--ask-for-approval", "never",
-            "exec", "--json", "--skip-git-repo-check", "-",
+            "exec", "--json", "--skip-git-repo-check", *CODEX_NO_TOOLS, "-",
         ]
     return [
         binary, "exec", "--json", "--sandbox", "read-only",
         "--ask-for-approval", "never", "--skip-git-repo-check",
-        "--ephemeral", "--ignore-user-config", "-",
+        "--ephemeral", "--ignore-user-config", *CODEX_NO_TOOLS, "-",
     ]
 
 

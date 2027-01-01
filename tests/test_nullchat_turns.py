@@ -157,10 +157,14 @@ class TurnTests(unittest.TestCase):
         self.assertEqual(adapters["deepseek"].calls, [])
         chain = hub.store.read(lambda c: dict(c.execute("SELECT * FROM chains").fetchone()))
         self.assertEqual(chain["close_reason"], "repeat")
-        # A later human message does not spend again while the last three are still the same.
+        notices = [m for m in hub.list_messages(room["id"], 0, 50)["messages"] if m["speaker"] == "system"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("nearly the same", notices[0]["text"])
+        # The stop closes that chain only: a later human message starts with an empty repeat window.
         hub.post_message(room["id"], {"text": "@Claude one more time"})
         hub.pump_until_idle()
-        self.assertEqual(len(adapters["claude"].calls), 1)
+        self.assertEqual(len(adapters["claude"].calls), 2)
+        self.assertEqual(hub.get_room(room["id"])["status"], "active")
 
     def test_chain_time_limit_blocks_the_call_and_a_late_reply_cannot_restart(self):
         claude = FakeAdapter(text="@ChatGPT continue")

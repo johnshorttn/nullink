@@ -6,7 +6,7 @@ the recipient's client may never send one. Open pixels are blocked or pre-fetche
 clients (Gmail proxies images; Apple Mail Privacy Protection pre-loads them), so an 'open'
 is a hint, not proof. Nullmail never sends an MDN automatically.
 """
-import email.policy, re, secrets, time
+import email.policy, re, secrets, sqlite3, time
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import formatdate, make_msgid, parseaddr
@@ -30,6 +30,8 @@ def init(db):
 
 def new_track_token(): return secrets.token_urlsafe(18)
 
+def valid_track(token): return bool(TRACK_RE.fullmatch(token or ''))
+
 def record_outbound(db, draft, message_id, envid, dsn, mdn, track, recipients, provider):
     init(db)
     db.execute('INSERT OR REPLACE INTO outbound_meta VALUES (?,?,?,?,?,?,?,?,?)',
@@ -37,10 +39,12 @@ def record_outbound(db, draft, message_id, envid, dsn, mdn, track, recipients, p
 
 def record_open(db, token, now=None):
     """Unauthenticated pixel hit. Stores time only (no IP, no user agent). Rate-limited per token."""
+    if not valid_track(token): return False
     init(db); now = now or time.time()
-    if not TRACK_RE.fullmatch(token or ''): return False
     row = db.execute('SELECT draft FROM outbound_meta WHERE track=?', (token,)).fetchone()
     if not row: return False
+    # Take the write lock before the check so two simultaneous hits cannot both pass the per-token limit.
+    if not db.in_transaction: db.execute('BEGIN IMMEDIATE')
     last = db.execute("SELECT MAX(at),COUNT(*) FROM receipt_events WHERE draft=? AND kind='open'", (row[0],)).fetchone()
     if (last[0] and now - last[0] < 60) or last[1] >= MAX_OPENS: return False
     db.execute("INSERT INTO receipt_events(draft,kind,recipient,status,detail,at,source) VALUES (?,?,?,?,?,?,NULL)", (row[0], 'open', None, 'opened', None, now))
@@ -99,9 +103,10 @@ def parse(msg):
         events = []
         for b in blocks:
             if 'action' not in b: continue
-            action = b['action'].lower().split()[0]
+            action = b['action'].lower().split()
+            if not action: continue   # an empty Action: field says nothing about this recipient
             rcpt = (b.get('final-recipient') or b.get('original-recipient') or '').split(';')[-1].strip()
-            events.append({'recipient': rcpt, 'status': ACTIONS.get(action, 'other'),
+            events.append({'recipient': rcpt, 'status': ACTIONS.get(action[0], 'other'),
                            'detail': ' '.join(x for x in (b.get('status', ''), b.get('diagnostic-code', '')) if x)[:300]})
         return {'kind': 'dsn', 'envid': head.get('original-envelope-id'), 'message_ids': ids, 'events': events} if events else None
     # Non-standard bounce (e.g. some Gmail/Google notices): mailer-daemon sender with failed-recipient header.
@@ -141,10 +146,14 @@ def scan(db, mail, folders=('inbox', 'spam'), limit=400):
             if key in seen: continue
             if done >= limit: return done
             done += 1
-            try: msg = mail.read(p)
+            # One savepoint per message: a report that cannot be parsed is marked scanned and never blocks the rest.
+            db.execute('SAVEPOINT receipt')
+            try: ingest(db, key, mail.read(p))
+            except sqlite3.Error: raise   # the store is failing, not this message
             except Exception:
-                db.execute('INSERT OR IGNORE INTO receipt_scanned VALUES (?,?)', (key, time.time())); continue
-            ingest(db, key, msg)
+                db.execute('ROLLBACK TO receipt')
+                db.execute('INSERT OR IGNORE INTO receipt_scanned VALUES (?,?)', (key, time.time()))
+            db.execute('RELEASE receipt')
     return done
 
 def summary(db, draft):

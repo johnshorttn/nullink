@@ -33,6 +33,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -664,15 +665,16 @@ class Bridge:
         kind = classify(st)
         if kind in ("captcha", "logged_out"):
             raise Blocked(kind, st.get("url", ""))
-        short = (st.get("toasts") or "")
-        if snap and snap.get("text") and len(snap["text"]) < 300:
-            short += " | " + snap["text"]
+        # Only the site's own notices are searched. An answer may legitimately discuss rate limits or busy
+        # servers, so answer text counts only when it is nothing but one of the site's error sentences.
+        short = st.get("toasts") or ""
+        answer = " ".join(((snap or {}).get("text") or "").split())
         if re.search(SEL.RATE_LIMIT_RE, short, re.I):
             raise RateLimited(short[:200])
         if re.search(SEL.CONTEXT_FULL_RE, short, re.I):
             raise ContextFull(short[:200])
-        if re.search(SEL.BUSY_RE, short, re.I):
-            raise Busy(short[:200])
+        if re.search(SEL.BUSY_RE, short, re.I) or re.fullmatch(SEL.BUSY_ANSWER_RE, answer, re.I):
+            raise Busy((short or answer)[:200])
 
     def wait_answer(self, text: str, snap0: dict) -> tuple[str, bool]:
         """-> (answer_markdown, complete)"""
@@ -807,6 +809,13 @@ class Bridge:
             else:
                 self.block(b.kind, str(b))
         except RateLimited as r:
+            n = int(self.state["attempts"].get(key, 0)) + 1
+            self.state["attempts"][key] = n
+            self.state.save()
+            log.warning("rate limited (attempt %d/%d) for %s", n, MAX_ATTEMPTS, key)
+            if n >= MAX_ATTEMPTS:  # one message must not hold up the queue for ever
+                self.write_result(m, "failed", f"no answer after {n} tries (ChatGPT usage/rate limit)")
+                self.finish(line, m, key)
             self.block("rate_limit", str(r))
         except Stopping:
             raise
@@ -862,10 +871,20 @@ class Bridge:
     def login_status(self, status: str, message: str = "") -> None:
         try:
             p = LOGIN_REQ_DIR / "status.json"
-            tmp = LOGIN_REQ_DIR / ".status.tmp"
-            tmp.write_text(json.dumps({"status": status, "message": message, "ts": time.time()}), encoding="utf-8")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, p)
+            # The desktop user can write in this directory. mkstemp opens a random name with O_EXCL|O_NOFOLLOW,
+            # and the mode is set on the descriptor, so a planted symlink is never followed.
+            fd, tmp = tempfile.mkstemp(dir=LOGIN_REQ_DIR, prefix=".status.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"status": status, "message": message, "ts": time.time()}, fh)
+                    os.fchmod(fh.fileno(), 0o644)
+                os.replace(tmp, p)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except OSError as exc:
             log.warning("cannot write login status: %s", exc)
 

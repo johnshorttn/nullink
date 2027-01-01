@@ -1,6 +1,6 @@
 """Nullmail HTTP service, loopback only. Auth delegated to Nullink's human API."""
 import reader
-import hashlib, hmac, http.client, ipaddress, json, os, secrets, socket, threading, time
+import functools, hashlib, hmac, http.client, ipaddress, json, os, secrets, socket, sqlite3, threading, time
 import api_v1
 from gmail import Gmail, CombinedMail
 from cases import Conflict
@@ -21,7 +21,27 @@ ORIGINS=frozenset('https://'+h for h in PUBLIC_HOSTS)
 COOKIE_NAME='__Host-nullink_session'
 AUTH_PORT=8766
 CSRF_KEY=secrets.token_bytes(32)
-MUTATION=threading.Lock()
+class MutationLock:
+    """The one lock around local changes. Calls wrapped with outside() give it up while they wait on the network."""
+    def __init__(self):self._lock=threading.Lock();self._owner=None
+    def acquire(self):self._lock.acquire();self._owner=threading.get_ident()
+    def release(self):self._owner=None;self._lock.release()
+    def __enter__(self):self.acquire();return self
+    def __exit__(self,*args):self.release()
+    def outside(self,call):
+        @functools.wraps(call)
+        def run(*args,**kwargs):
+            if self._owner!=threading.get_ident():return call(*args,**kwargs)
+            self.release()
+            try:return call(*args,**kwargs)
+            finally:self.acquire()
+        return run
+MUTATION=MutationLock()
+PIXEL_SLOTS=threading.BoundedSemaphore(8) # at most this many anonymous opens do any work at once
+
+def network_outside_lock(gmail):
+    """Google requests can take minutes; other writers and scheduled sends must not wait for them."""
+    gmail.http=MUTATION.outside(gmail.http);gmail.stream=MUTATION.outside(gmail.stream)
 
 def control(request):
     with socket.socket(socket.AF_UNIX) as s:
@@ -58,6 +78,18 @@ def owner_session_live(cookie):
         return res.status==200 and isinstance(data,dict) and data.get('ok') is True
     except Exception: return False
     finally: conn.close()
+
+def count_open(server,token,cookie):
+    """Record one pixel hit. Anonymous callers never take MUTATION: one short SQLite transaction, a bounded
+    number at a time. Under load an open goes uncounted; the pixel itself is always served."""
+    import receipts
+    if not receipts.valid_track(token) or not PIXEL_SLOTS.acquire(blocking=False):return
+    try:
+        if owner_session_live(cookie):return
+        with api_v1.state(server).db() as db:
+            db.execute('PRAGMA busy_timeout=2000');receipts.record_open(db,token)
+    except sqlite3.Error:pass
+    finally:PIXEL_SLOTS.release()
 
 class Handler(BaseHTTPRequestHandler):
     server_version='Nullmail'
@@ -122,8 +154,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Open-tracking pixel (opt-in per message). Unauthenticated; stores time only. John's own
                 # signed-in views (a valid, unexpired session; read-only lookup) are not counted.
                 import receipts
-                if not owner_session_live(self.cookie()):
-                    with MUTATION, api_v1.state(self.server).db() as db:receipts.record_open(db,path[3:-4])
+                count_open(self.server,path[3:-4],self.cookie())
                 return self.reply(200,receipts.PIXEL,'image/gif',{'Cache-Control':'no-store, private','Cross-Origin-Resource-Policy':'cross-origin'})
             if not write and path=='/health': return self.reply(200,{'ok':True,'service':'nullmail'})
             if path=='/api/auth/method' and not write:
@@ -410,7 +441,7 @@ def serve(mailroot='/var/lib/nullmail/john/Maildir',state='/var/lib/nullmail/app
     server.mail=MailStore(mailroot);server.drafts=Drafts(Path(state)/'drafts.sqlite3')
     server.preview_key=secrets.token_bytes(32)
     workspace=api_v1.state(server);workspace.initialize_baseline(server.mail)
-    server.gmail=Gmail(workspace);server.mail=CombinedMail(server.mail,server.gmail)
+    server.gmail=Gmail(workspace);network_outside_lock(server.gmail);server.mail=CombinedMail(server.mail,server.gmail)
     def worker():
         last_purge=0
         while True:

@@ -1,10 +1,10 @@
 """Server-held Google OAuth and bounded Gmail cache. HTTP is injectable in tests.
 
-Google is read-only except explicit send. Folders/read flags/labels/Cases are local.
+Nothing is ever permanently deleted at Google and Gmail settings are never touched.
 No credentials are returned through the API. No automatic retry of sends.
 """
-import base64, hashlib, json, os, re, secrets, time, stat, shutil
-import email.message, email.policy
+import base64, hashlib, json, os, re, secrets, threading, time, stat, shutil
+import email.errors, email.message, email.policy
 from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -17,16 +17,18 @@ from core import MailStore, MAX_MAIL, FOLDERS, SPAM_DAYS, addresses
 READ='https://www.googleapis.com/auth/gmail.readonly'
 SEND='https://www.googleapis.com/auth/gmail.send'
 MODIFY='https://www.googleapis.com/auth/gmail.modify'
-LABELS='https://www.googleapis.com/auth/gmail.labels'
 FULL='https://mail.google.com/'
 COMPOSE='https://www.googleapis.com/auth/gmail.compose'
-SETTINGS_BASIC='https://www.googleapis.com/auth/gmail.settings.basic'
-SETTINGS_SHARING='https://www.googleapis.com/auth/gmail.settings.sharing'
-REQUESTED=[FULL,MODIFY,LABELS,COMPOSE,SETTINGS_BASIC,SETTINGS_SHARING]
+# gmail.modify alone covers every call made here: read, send, message labels and label creation.
+# It allows neither permanent deletion nor Gmail settings changes.
+REQUESTED=[MODIFY]
 SCOPE='openid email '+' '.join(REQUESTED)
 def can_read(scopes):return bool({READ,MODIFY,FULL}&scopes)
 def can_send(scopes):return bool({SEND,COMPOSE,MODIFY,FULL}&scopes)
-def missing_scopes(scopes):return [s for s in REQUESTED if s not in scopes]
+def can_write_labels(scopes):return bool({MODIFY,FULL}&scopes)
+def missing_scopes(scopes):
+    """Scopes to ask for again, judged by what the features need. Older, wider grants miss nothing."""
+    return [] if can_read(scopes) and can_send(scopes) and can_write_labels(scopes) else list(REQUESTED)
 CONFIG=Path('/etc/nullmail/google-oauth.json')
 KEY=Path('/etc/nullmail/google-token.key')
 class ProviderError(ValueError): pass
@@ -127,7 +129,8 @@ def restricted(path):
 
 class Gmail:
     def __init__(self,state,config=None,http=request_json,key=None,cache=None):
-        self.state,self.http=state,http;self.stream=request_stream
+        # The app may release its global lock inside http/stream, so local state can change across any request here.
+        self.state,self.http=state,http;self.stream=request_stream;self.syncing=threading.Lock()
         self.config={};self.cipher=None;self.problem=None
         try:
             self.config=json.loads(restricted(CONFIG)) if config is None and CONFIG.exists() else (config or {})
@@ -158,6 +161,8 @@ CREATE TABLE IF NOT EXISTS gmail_messages(id TEXT PRIMARY KEY,account TEXT NOT N
             db.execute('CREATE TABLE IF NOT EXISTS gmail_labels(account TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,type TEXT NOT NULL,PRIMARY KEY(account,id))')
             db.execute('CREATE TABLE IF NOT EXISTS gmail_label_maps(account TEXT NOT NULL,provider_label TEXT NOT NULL,label TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,provider_label,label))')
             mcols=[r[1] for r in db.execute('PRAGMA table_info(gmail_messages)')]
+            # When each message entered Spam. File mtime is the delivery time, so it cannot drive Spam retention.
+            db.execute('CREATE TABLE IF NOT EXISTS spam_since(id TEXT PRIMARY KEY,since REAL NOT NULL)')
             if 'labels_checked' not in mcols:db.execute('ALTER TABLE gmail_messages ADD COLUMN labels_checked REAL NOT NULL DEFAULT 0')
         self.migrate_spam()
         from provider_sync import ProviderSync, GmailAdapter
@@ -222,7 +227,8 @@ CREATE TABLE IF NOT EXISTS gmail_messages(id TEXT PRIMARY KEY,account TEXT NOT N
             if not refreshed.get('access_token'):raise ProviderError('Refresh failed; reconnect Gmail')
             if 'scope' in refreshed and not (can_read(set(refreshed['scope'].split())) and can_send(set(refreshed['scope'].split()))):raise ProviderError('Google permissions were reduced; reconnect')
             data.update(refreshed);data['expires_at']=time.time()+min(86400,int(refreshed.get('expires_in',3600)))
-            with self.state.db() as db:db.execute('UPDATE gmail_accounts SET token=? WHERE id=?',(self.cipher.encrypt(json.dumps(data).encode()).decode(),key))
+            # Only replace the token that was refreshed: a reconnect may have stored a new grant meanwhile.
+            with self.state.db() as db:db.execute('UPDATE gmail_accounts SET token=? WHERE id=? AND token=?',(self.cipher.encrypt(json.dumps(data).encode()).decode(),key,account['token']))
         return data['access_token']
     def get(self,actor,key,path,params=None):
         return self.http('https://gmail.googleapis.com/gmail/v1/users/me/'+path+('?' +urlencode(params) if params else ''),token=self.access_token(actor,key))
@@ -269,6 +275,8 @@ CREATE TABLE IF NOT EXISTS gmail_messages(id TEXT PRIMARY KEY,account TEXT NOT N
                 temp.write_bytes(raw);os.chmod(temp,0o600)
                 stamp=min(time.time(),max(0,int(result.get('internalDate',str(int(time.time()*1000))))/1000))
                 os.utime(temp,(stamp,stamp));os.replace(temp,dest)
+                # Google filed this one as spam itself, so its 30 days run from receipt, as they do in Gmail.
+                if folder=='spam':db.execute('INSERT OR REPLACE INTO spam_since VALUES (?,?)',(key,stamp))
             db.execute('INSERT INTO gmail_messages(id,account,native,thread,labels,deleted,labels_checked) VALUES (?,?,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET labels=excluded.labels,deleted=0,labels_checked=excluded.labels_checked',(key,account,native,str(result.get('threadId',''))[:100],json.dumps(labels),time.time()))
             db.execute('DELETE FROM gmail_skipped WHERE account=? AND native=?',(account,native))
             if historic:db.execute("INSERT OR IGNORE INTO seen VALUES (?,'gmail-historical')",(key,))
@@ -282,11 +290,13 @@ CREATE TABLE IF NOT EXISTS gmail_messages(id TEXT PRIMARY KEY,account TEXT NOT N
     def refresh_labels(self,actor,key,force=False,every=6*3600):
         with self.state.db() as db:row=db.execute('SELECT v FROM gmail_meta WHERE k=?',('labels:'+key,)).fetchone()
         if not force and row and float(row[0])>time.time()-every:return False
+        with self.state.db() as db:before=db.execute('SELECT account,id FROM gmail_labels WHERE account=?',(key,)).fetchall()
         result=self.get(actor,key,'labels')
         items=result.get('labels',[])
         if not isinstance(items,list) or len(items)>10000:raise ProviderError('Invalid Gmail label list')
         with self.state.db() as db:
-            db.execute('DELETE FROM gmail_labels WHERE account=?',(key,))
+            # Not a blanket delete: a label created during the request is missing from this response.
+            db.executemany('DELETE FROM gmail_labels WHERE account=? AND id=?',before)
             for l in items:
                 if not isinstance(l,dict) or not isinstance(l.get('id'),str) or len(l['id'])>200:continue
                 db.execute('INSERT OR REPLACE INTO gmail_labels VALUES (?,?,?,?)',(key,l['id'],clean(l.get('name',l['id']))[:300],'system' if l.get('type')=='system' else 'user'))
@@ -532,7 +542,15 @@ CREATE TABLE IF NOT EXISTS gmail_messages(id TEXT PRIMARY KEY,account TEXT NOT N
             except RetryLater:raise
             except ProviderError as e:self.record_failure(key,native,e)
     def sync_page(self,actor,key):
+        self.account(actor,key)
+        if not self.syncing.acquire(blocking=False):return {'status':'busy'}
+        try:return self.sync_page_once(actor,key)
+        finally:self.syncing.release()
+    def sync_page_once(self,actor,key):
         a=self.account(actor,key)
+        # Save progress only if the owner did not restart, pause or resume the import during this pass.
+        unchanged='id=? AND phase IS ? AND stage IS ? AND page IS ? AND history IS ? AND backfill_paused IS ?'
+        seen=(key,a['phase'],a['stage'],a['page'],a['history'],a['backfill_paused'])
         if a['phase'] not in ('import','history') or a['retry']>time.time():return {'status':a['phase'],'backoff_until':a['retry']}
         try:
             self.retry_failed(actor,key)
@@ -568,15 +586,16 @@ CREATE TABLE IF NOT EXISTS gmail_messages(id TEXT PRIMARY KEY,account TEXT NOT N
                 elif a['phase']=='history' and stage=='older_paused' and not a.get('backfill_paused',1):phase,stage,page='import','older',None
                 else:phase,stage='history',(stage if a['phase']=='history' else 'complete')
                 delay=15 if phase=='history' or stage=='recent' else 45
-                db.execute("UPDATE gmail_accounts SET page=?,history=?,phase=?,stage=?,retry=?,failures=0,error=NULL,updated=? WHERE id=?",(page,history,phase,stage,time.time()+delay,time.time(),key))
+                saved=db.execute("UPDATE gmail_accounts SET page=?,history=?,phase=?,stage=?,retry=?,failures=0,error=NULL,updated=? WHERE "+unchanged,(page,history,phase,stage,time.time()+delay,time.time(),*seen)).rowcount
             self.note_sync(key,'ok',len(items))
+            if not saved:return {'status':'changed'}
             return {'status':phase,'stage':stage,'imported':len(items),'has_more':phase=='import'}
         except FullSyncRequired:
-            with self.state.db() as db:db.execute("UPDATE gmail_accounts SET phase='resync_required',error='History expired; explicitly reimport' WHERE id=?",(key,))
+            with self.state.db() as db:db.execute("UPDATE gmail_accounts SET phase='resync_required',error='History expired; explicitly reimport' WHERE "+unchanged,seen)
             return {'status':'resync_required'}
         except ProviderError as e:
             failures=a['failures']+1
-            with self.state.db() as db:db.execute('UPDATE gmail_accounts SET retry=?,failures=?,error=? WHERE id=?',(time.time()+min(3600,30*2**min(failures,7))+secrets.randbelow(20),failures,str(e)[:180],key))
+            with self.state.db() as db:db.execute('UPDATE gmail_accounts SET retry=?,failures=?,error=? WHERE '+unchanged,(time.time()+min(3600,30*2**min(failures,7))+secrets.randbelow(20),failures,str(e)[:180],*seen))
             self.note_sync(key,'backoff',0,str(e)[:180])
             return {'status':'backoff'}
     def submit(self,actor,key,sender,raw):
@@ -626,17 +645,20 @@ class CombinedMail:
             part.set_payload(base64.encodebytes(ext[0].read_bytes()).decode())
         return msg.as_bytes(),True
     def metadata(self,path,msg):
-        m=self.local.metadata(path,msg);ref=self.gmail.reference(m['id'])
-        if ref:
-            with self.gmail.state.db() as db:r=db.execute('SELECT labels,deleted FROM gmail_messages WHERE id=?',(m['id'],)).fetchone()
-            m.update(gmail_account=ref['account_id'],provider='gmail',provider_labels=json.loads(r[0]),provider_deleted=bool(r[1]),envelope_recipient=None)
-            m['provider_label_details']=self.gmail.describe(ref['account_id'],m['provider_labels'])
+        m=self.local.metadata(path,msg)
+        # One query, so a message forgotten meanwhile is simply absent instead of half-present.
+        with self.gmail.state.db() as db:r=db.execute('SELECT account,labels,deleted FROM gmail_messages WHERE id=?',(m['id'],)).fetchone()
+        if r:
+            m.update(gmail_account=r[0],provider='gmail',provider_labels=json.loads(r[1]),provider_deleted=bool(r[2]),envelope_recipient=None)
+            m['provider_label_details']=self.gmail.describe(r[0],m['provider_labels'])
+        elif self.gmail.cache.root in Path(path).parents:raise FileNotFoundError('Message not found')
         return m
     def listing(self,folder='inbox',query='',recipient='',unread=False):
         rows=self.local.listing(folder,query,recipient,unread)
         for p in self.gmail.cache.files(folder):
-            m=self.metadata(p,self.read(p))
-            if not m.get('gmail_account'):continue
+            # Same skip rule as MailStore.listing(): a file moved, flagged or purged meanwhile is not an error.
+            try:m=self.metadata(p,self.read(p))
+            except (OSError,ValueError,email.errors.MessageError):continue
             if unread and not m['unread']:continue
             if recipient.lower() not in m['recipient'].lower():continue
             if query.lower() not in ' '.join(str(m[k]) for k in ('subject','from','to','recipient')).lower():continue
@@ -652,16 +674,27 @@ class CombinedMail:
                 if ext:a['size']=ext[1]
         return result
     def purge_spam(self,now=None,days=SPAM_DAYS):
-        """Delete Spam messages whose received time (file mtime = delivery / Gmail internalDate) is older than `days`."""
-        cutoff=(now or time.time())-days*86400;count=0
-        for p in list(self.gmail.cache.files('spam')):
-            if p.stat().st_mtime<cutoff:
-                key=self.key(p);record_deletion(self.gmail.state,self,p)
-                if self.gmail.reference(key):self.gmail.forget(key)
-                p.unlink(missing_ok=True);count+=1
-        for p in list(self.local.files('spam')):
-            if p.stat().st_mtime<cutoff:record_deletion(self.gmail.state,self,p);p.unlink(missing_ok=True);count+=1
+        """Delete messages that entered Spam more than `days` ago.
+
+        A message without a record (already in Spam before records existed, or filed there by
+        something other than move/ingest) starts its full period at this pass."""
+        now=now or time.time();cutoff=now-days*86400;count=0
+        files=[(self.key(p),p,True) for p in self.gmail.cache.files('spam')]+[(self.key(p),p,False) for p in self.local.files('spam')]
+        present={key for key,_,_ in files}
+        with self.gmail.state.db() as db:
+            db.executemany('INSERT OR IGNORE INTO spam_since VALUES (?,?)',[(key,now) for key in present])
+            since=dict(db.execute('SELECT id,since FROM spam_since').fetchall())
+            db.executemany('DELETE FROM spam_since WHERE id=?',[(key,) for key in since if key not in present])
+        for key,p,cached in files:
+            if since[key]>=cutoff:continue
+            record_deletion(self.gmail.state,self,p)
+            if cached and self.gmail.reference(key):self.gmail.forget(key)
+            p.unlink(missing_ok=True);self.spam_left(key);count+=1
         return count
+    def spam_entered(self,key):
+        with self.gmail.state.db() as db:db.execute('INSERT OR REPLACE INTO spam_since VALUES (?,?)',(key,time.time()))
+    def spam_left(self,key):
+        with self.gmail.state.db() as db:db.execute('DELETE FROM spam_since WHERE id=?',(key,))
     def attachment(self,folder,key,index):
         if not self.gmail.reference(key):return self.local.attachment(folder,key,index)
         store=self.gmail.cache;msg=store.read(store.locate(folder,key))
@@ -685,6 +718,12 @@ class CombinedMail:
         if not self.gmail.reference(key):return self.local.delete(folder,key,confirm)
         self.gmail.forget(key);p.unlink(missing_ok=True)
     def move(self,folder,key,target):
+        # Recorded before the rename: a failure leaves an unused record (dropped by the next purge), never an old one.
+        if target=='spam' and folder!='spam':self.locate(folder,key);self.spam_entered(key)
+        result=self.move_file(folder,key,target)
+        if folder=='spam':self.spam_left(key)
+        return result
+    def move_file(self,folder,key,target):
         if not self.gmail.reference(key):return self.local.move(folder,key,target)
         result=self.gmail.cache.move(folder,key,target)
         account,native=self.gmail.native(key);add,remove=self.gmail.sync.adapter('gmail').folder_change(folder,target)

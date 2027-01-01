@@ -13,7 +13,7 @@ from council_relay.adapters import SshSeat
 from council_relay.config import from_dict, load
 from council_relay.policy import RoomMessage
 from council_relay.relay import Relay
-from council_relay.remote_runner import argv_for, execute
+from council_relay.remote_runner import CODEX_NO_TOOLS, argv_for, execute
 from council_relay.ssh_cli import REMOTE_COMMAND, MachineQueue, ssh_argv
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,6 +80,13 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("--yolo", seen[2][0])
         self.assertIn("ask", seen[3][0])
         self.assertNotIn("--force", seen[3][0])
+
+    def test_codex_runs_without_tools(self):
+        argv = argv_for("codex", r"C:\Tools\codex.exe")
+        self.assertIn(" ".join(CODEX_NO_TOOLS), " ".join(argv))
+        for name in ("shell_tool", "unified_exec", "view_image"):
+            self.assertIn(f"features.{name}=false", argv)
+        self.assertEqual(argv[-1], "-")
 
     def test_signed_out_plan_limit_and_refusal(self):
         def boom(argv, prompt, timeout, workdir):

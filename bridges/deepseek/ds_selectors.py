@@ -61,7 +61,9 @@ CODE_BLOCK_SELECTOR = ".md-code-block"
 CODE_LANG_SELECTORS = [".md-code-block-banner span", "[class*='banner'] span", "[class*='lang']"]
 TOAST_SELECTORS = [".ds-toast", "[role='alert']", "[role='status']", ".ds-notification"]
 
-# ---- answer-level error text (checked only on SHORT answers/toasts) ------
+# ---- error text (searched in toasts only) --------------------------------
 BUSY_RE = r"(server is busy|服务器繁忙|try again later|稍后再试|network error|网络错误)"
+# The site can also put this error where the answer goes. Must match the WHOLE answer, never part of one.
+BUSY_ANSWER_RE = r"(the )?server is busy[.,!]? ?(please )?try again later[.!]?|服务器繁忙，请稍后再试。?"
 RATE_LIMIT_RE = r"(too many requests|too frequent|sending messages too fast|rate limit|reached (the|your) (daily |usage )?limit|usage limit|次数已达上限|请求过于频繁|达到上限)"
 CONTEXT_FULL_RE = r"(maximum length|length limit|conversation is too long|上下文长度|长度上限|对话长度)"

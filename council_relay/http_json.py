@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 import urllib.request
 
@@ -9,8 +10,9 @@ from council_relay.secrets import header_secrets, redact
 
 
 class ProviderError(Exception):
-    def __init__(self, status, message: str):
+    def __init__(self, status, message: str, unsent: bool = False):
         self.status = status
+        self.unsent = unsent  # True only when the request certainly never reached the provider
         super().__init__(f"{status}: {message}")
 
 
@@ -40,7 +42,8 @@ def request_json(method: str, url: str, payload: dict | None, headers: dict,
         body = exc.read()[:500].decode("utf-8", "replace")
         raise ProviderError(exc.code, redact(body, secrets)) from None
     except urllib.error.URLError as exc:
-        raise ProviderError("network", redact(str(exc.reason), secrets)) from None
+        unsent = isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror))
+        raise ProviderError("network", redact(str(exc.reason), secrets), unsent=unsent) from None
     try:
         parsed = json.loads(raw.decode("utf-8") or "{}")
     except json.JSONDecodeError as exc:

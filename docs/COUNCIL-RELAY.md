@@ -41,7 +41,7 @@ Other controls:
 - A seat never answers its own line.
 - `/stop` from a human (`role` `user`, no seat prefix) halts the room. `/resume` clears it. A bot cannot issue either.
 - `rate_limit` calls per `rate_window_sec` (default 6 per 60 seconds).
-- Spend caps, checked before the call using a worst-case output estimate, then reconciled to actual token usage.
+- Spend caps, checked before the call using a worst-case output estimate, then reconciled to actual token usage. The estimate is saved before the call. It is released only when the provider cannot have charged (nothing was sent, or it refused with a 4xx other than 408). A timeout, a 5xx, or a failed cloud run without usage keeps the estimate, so the local figure can be higher than the invoice.
 
 Each call gets the newest council lines that fit `context_token_budget` (default 3000, counted as 4 characters per token) and a short system prompt with that seat's name and persona.
 
@@ -70,7 +70,7 @@ Those dollar caps apply to API seats (`"via": "api"`, the default). A seat with 
 
 When a cap is hit the relay posts one `[Council]` notice for that reason per day and skips the call. `[Council]` is not a seat, so the notice does not start another turn.
 
-`/var/lib/nullink-council/audit.jsonl` records provider, participant, model, prompt tokens, completion tokens, estimated USD, and status. It does not store the prompt, the reply, or any key. `state.json` in that directory holds the spend ledger, halt flag, and log cursor.
+`/var/lib/nullink-council/audit.jsonl` records provider, participant, model, prompt tokens, completion tokens, estimated USD, and status. It does not store the prompt, the reply, or any key. `state.json` in that directory holds the spend ledger, halt flag, and log cursor. If that file exists but cannot be read or parsed, the relay refuses to start, because starting empty would clear the caps and a `/stop`. Repair or restore it. Deleting it resets the spend ledger and the halt.
 
 ## Keys John supplies
 
@@ -99,7 +99,7 @@ On Windows, OpenSSH `ForceCommand` runs `council_relay/remote_runner.py` and ign
 
 | Seat | `via: ssh` runs | Mode |
 |---|---|---|
-| Codex | `codex exec --json --sandbox read-only --ask-for-approval never --skip-git-repo-check --ephemeral --ignore-user-config -` | ChatGPT sign-in. Prompt on stdin. |
+| Codex | `codex exec --json --sandbox read-only --ask-for-approval never --skip-git-repo-check --ephemeral --ignore-user-config <tool switches> -` | ChatGPT sign-in. Prompt on stdin. Shell, file and web tools are switched off; see Codex below. |
 | Claude | `claude -p <fixed instruction> --permission-mode dontAsk --tools "" --max-turns 1 --output-format text` | Claude subscription. No tools, one turn. Needs Claude Code recent enough for `--tools` and `--max-turns`. |
 | Gemini | `gemini -p <fixed instruction> --output-format json` | Google sign-in already cached. `--yolo` is not used. |
 | Cursor | `agent -p --mode ask --output-format text --trust <fixed instruction>` | Cursor plan. Ask mode, no `--force`, so it does not write files. |
@@ -160,10 +160,13 @@ Current CLI (default `codex_profile` `current`):
 
 ```text
 codex exec --json --sandbox read-only --ask-for-approval never \
-  --skip-git-repo-check --ephemeral --ignore-user-config -
+  --skip-git-repo-check --ephemeral --ignore-user-config \
+  <tool switches> -
 ```
 
 The prompt is stdin, so it is not on the process command line. `CODEX_API_KEY` is injected only into that child. `--ignore-user-config` skips project MCP servers. The sandbox is always `read-only`. This seat cannot use `danger-full-access`.
+
+A read-only sandbox still lets Codex read any file its user can read, and council text is untrusted. `CODEX_NO_TOOLS` in `council_relay/remote_runner.py` therefore adds `-c` switches that turn off the shell, image viewing, web search and related tools, for the local seat and the Windows runner. Copy `remote_runner.py` to nullwin1 again after it changes. The CLI can accept a switch it does not know without an error, so the switches are not proof on every version. Keep the Codex user unable to read anything you would not post in council; a separate OS account for this seat is the stronger boundary. Posted text also has the configured key values removed.
 
 `codex_profile` `legacy` matches the argv shape already used by `master_worker.py` (`--sandbox` and `--ask-for-approval` before `exec`) for an older CLI without `--ephemeral`. Still read-only, still not the root worker.
 
@@ -190,7 +193,7 @@ Supported route: Cloud Agents API **v1** at `https://api.cursor.com` (Bearer key
 - `GET /v1/agents/{id}/runs/{runId}` reads run status. The final assistant text is `result`.
 - `GET /v1/agents/{id}/usage?runId=` supplies token counts for the cap.
 
-Active run statuses are `CREATING`, `RUNNING`, and `WAITING_FOR_BACKGROUND_WORK`. The relay posts when the run is `FINISHED`. `ERROR`, `CANCELLED`, and `EXPIRED` are recorded and not posted. An `ARCHIVED` agent is dropped so the next turn launches a new one. `409` (agent busy) does not start a second run.
+Active run statuses are `CREATING`, `RUNNING`, and `WAITING_FOR_BACKGROUND_WORK`. The relay posts when the run is `FINISHED`. `ERROR`, `CANCELLED`, and `EXPIRED` are recorded and not posted. A run is dropped, with a `[Council]` notice, when Cursor no longer knows it (404 or 410), when status reads fail for an hour, or 6 hours after it was submitted. The reserved charge stays and the next turn starts a new agent. An `ARCHIVED` agent is dropped so the next turn launches a new one. `409` (agent busy) does not start a second run.
 
 Defaults: `cursor_mode` `plan`, `auto_create_pr` false, no repository (a no-repo agent). Set `repository` and `starting_ref` only if that seat should work in a repo. Leave `auto_create_pr` false unless a pull request is intended.
 

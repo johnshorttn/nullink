@@ -17,7 +17,7 @@ from pathlib import Path
 from council_relay.adapters import build
 from council_relay.config import load
 from council_relay.poster import Poster
-from council_relay.relay import Relay
+from council_relay.relay import Relay, StateError
 from council_relay.secrets import redact, secret_present
 from council_relay.watch import serve
 
@@ -90,7 +90,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load(_config_path(args))
     if args.check:
         return check(cfg)
-    relay = _relay(cfg)
+    try:
+        relay = _relay(cfg)
+    except StateError as exc:
+        raise SystemExit(str(exc)) from None
     messages = Path(cfg.messages_file)
     if args.once:
         relay.bootstrap(messages)

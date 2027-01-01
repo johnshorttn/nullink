@@ -20,7 +20,6 @@ from council_relay.secrets import load_secret
 
 ACTIVE = {"CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"}
 TERMINAL_OK = {"FINISHED"}
-TERMINAL_BAD = {"ERROR", "CANCELLED", "EXPIRED"}
 
 
 @dataclass
@@ -42,7 +41,7 @@ class CursorAdapter:
     def _headers(self, participant: Participant) -> dict:
         key = load_secret(participant.key_env, participant.key_file)
         if not key:
-            raise ProviderError("auth", "missing_key")
+            raise ProviderError("auth", "missing_key", unsent=True)
         return {"Authorization": f"Bearer {key}"}
 
     def _url(self, participant: Participant, path: str) -> str:
@@ -92,11 +91,14 @@ class CursorAdapter:
         status = str(run.get("status") or "")
         if status in ACTIVE or not status:
             return CursorPoll("pending", detail=status or "pending")
-        if status in TERMINAL_BAD:
-            return CursorPoll("error", detail=status)
-        if status not in TERMINAL_OK:
-            return CursorPoll("error", detail=status or "unknown_status")
         usage = self._usage(participant, headers, agent_id, run_id)
+        if status not in TERMINAL_OK:
+            # A failed run may still have used tokens; zero counts mean "unknown", not "free".
+            return CursorPoll(
+                "error", detail=status,
+                prompt_tokens=int(usage.get("inputTokens") or 0),
+                completion_tokens=int(usage.get("outputTokens") or 0),
+            )
         return CursorPoll(
             "done",
             text=str(run.get("result") or "").strip(),

@@ -27,6 +27,19 @@ class SanitizerTests(unittest.TestCase):
   d=reader.details(parse(HTML))
   self.assertEqual(d['auth'],{'spf':'softfail','dkim':'pass','dmarc':'fail'});self.assertEqual(d['cc'],'c@x.test');self.assertEqual(d['list_id'],'<news.shop.test>');self.assertEqual(d['dkim_domains'],['shop.test'])
 
+ def test_text_after_dropped_elements_survives(self):
+  import compose
+  def read(h):s=reader.Sanitizer({},False);s.feed(h);s.close();return s.result()
+  for h in ('<form><p>x</p></form>','<button><span>x</span></button>','<svg/>','<math />','<svg><path/><g><rect/></g></svg>','<embed src=x>','<form><select></form>','<svg><svg/></svg>',
+            '<noscript><img src=x><div>y</div></noscript>','<form></button><b>x</b></form>','<object><embed src=x><p>z</p></object>'):
+   for clean in (read,lambda v:compose.sanitize(v)[0]):
+    out=clean(h+'<p>AFTER</p>');self.assertEqual(out,'<p>AFTER</p>',h)
+ def test_dropped_content_stays_dropped(self):
+  import compose
+  for h in ('<form><p>HID</p></form>','<svg><script>HID</script></svg>','<script/>HID</script>','<svg/><script>HID</script>','<form><svg/>HID<svg></svg>HID</form>','<button></form>HID</button>'):
+   for out in (reader.render(parse(b'Content-Type: text/html\r\n\r\n'+h.encode()))['html'],compose.sanitize(h)[0]):
+    self.assertNotIn('HID',out,h);self.assertNotIn('<script',out)
+
 class ScanTests(unittest.TestCase):
  def test_detects_scripts_handlers_urls_frames_forms(self):
   kinds={f['kind'] for f in reader.scan(parse(HTML))}

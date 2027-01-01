@@ -68,6 +68,22 @@ class ReceiptParseTests(unittest.TestCase):
         self.assertEqual(receipts.parse(mdn)['kind'],'mdn');receipts.ingest(self.db,'m',mdn);self.assertTrue(receipts.summary(self.db,'d1')['read_at'])
     def test_unrelated_mail_ignored(self):
         m=EmailMessage();m['From']='a@b.c';m['Subject']='hello';m.set_content('x');self.assertIsNone(receipts.ingest(self.db,'u',m))
+    def test_malformed_report_does_not_block_others(self):
+        self.assertIsNone(receipts.parse(dsn_report('d1','')))
+        class Mail:
+            key=staticmethod(str)
+            def files(self,folder):return ['empty','broken','good'] if folder=='inbox' else []
+            def read(self,p):return dsn_report('d1','' if p=='empty' else 'delivered')
+        real=receipts.parse;calls=[]
+        def parse(msg):
+            calls.append(1)
+            if len(calls)==2:raise IndexError('fixture')
+            return real(msg)
+        with patch('receipts.parse',parse):self.assertEqual(receipts.scan(self.db,Mail()),3)
+        self.assertEqual({r[0] for r in self.db.execute('SELECT key FROM receipt_scanned')},{'empty','broken','good'})
+        self.assertEqual(receipts.summary(self.db,'d1')['status'],'delivered');self.assertEqual(receipts.scan(self.db,Mail()),0)
+        with patch('receipts.parse',side_effect=sqlite3.OperationalError('locked')),self.assertRaises(sqlite3.OperationalError):
+            self.db.execute('DELETE FROM receipt_scanned');receipts.scan(self.db,Mail())
     def test_open_pixel_rate_limit(self):
         self.assertTrue(receipts.record_open(self.db,'T'*24,1000));self.assertFalse(receipts.record_open(self.db,'T'*24,1030))
         self.assertTrue(receipts.record_open(self.db,'T'*24,1100));self.assertFalse(receipts.record_open(self.db,'bad',1200));self.assertFalse(receipts.record_open(self.db,'U'*24,1200))
@@ -128,6 +144,20 @@ class HttpReceiptTests(unittest.TestCase):
                 self.assertEqual((s,opens()),(200,want),cookie);bodies.append(b);self.assertEqual(h['Cache-Control'],'no-store, private')
         s,b,_=self.req('/t/'+'Z'*24+'.gif',cookie='');bodies.append(b)
         self.assertTrue(all(x==receipts.PIXEL for x in bodies))
+    def test_pixel_never_waits_for_the_global_lock_and_is_bounded(self):
+        import api_v1
+        with api_v1.state(self.server).db() as db:receipts.record_outbound(db,'D2','<d2@nm>',None,0,0,'Q'*24,['x@example.com'],'test')
+        def opens():
+            with api_v1.state(self.server).db() as db:return db.execute("SELECT COUNT(*) FROM receipt_events WHERE draft='D2'").fetchone()[0]
+        with app.MUTATION:
+            t=time.time();self.assertEqual(self.req('/t/'+'Q'*24+'.gif',cookie='')[0],200);self.assertLess(time.time()-t,5)
+        self.assertEqual(opens(),1)
+        with patch('app.owner_session_live',side_effect=AssertionError('no work for a malformed token')):
+            self.assertEqual(self.req('/t/bad.gif',cookie='__Host-nullink_session=x')[0],200)
+            for _ in range(8):app.PIXEL_SLOTS.acquire()
+            try:self.assertEqual(self.req('/t/'+'Q'*24+'.gif',cookie='__Host-nullink_session=x')[1],receipts.PIXEL)
+            finally:
+                for _ in range(8):app.PIXEL_SLOTS.release()
     def test_mdn_respond_requires_confirm_and_request(self):
         key=self.server.mail.listing()[0]['id']
         self.assertEqual(self.req('/api/mdn/respond',{'folder':'inbox','id':key,'action':'send'})[0],400)
