@@ -24,12 +24,18 @@ def die(msg, code=97):
 if os.geteuid() != 0: die("not root")
 if os.environ.get("SUDO_USER") != "nullink-codex": die("caller")
 WORKER_AUTH = "/var/lib/nullink-codex/.codex/auth.json"; NBIS = pwd.getpwnam("nullink-nbis")
-CHOME = "/var/lib/nullink-nbis/codex"; JAUTH = CHOME + "/auth.json"
+SCRATCH = "/var/lib/nullink-nbis"
 syslog.openlog("nwis-lock", syslog.LOG_PID, syslog.LOG_AUTHPRIV)
 def log(msg):
     syslog.syslog(syslog.LOG_NOTICE, msg)  # journal first: stderr may already be closed on cancel
     try: print("NWIS-LOCK: " + msg, file=sys.stderr, flush=True)
     except Exception: pass
+def load(p):
+    try: return json.load(open(p))
+    except Exception: return None
+def acct(d):
+    try: return (d.get("auth_mode"), d["tokens"]["account_id"])
+    except Exception: return None
 if len(sys.argv) != 1: die("argv not allowed")
 SUBMIT_CFG = "/etc/nullink-jobq/submit.json"
 _sc = load(SUBMIT_CFG) or {}
@@ -49,12 +55,6 @@ st = open("/proc/%d/status" % disp).read()
 if re.search(r"^Uid:\s+(\d+)", st, re.M).group(1) != str(pwd.getpwnam("nullink-codex").pw_uid): die("dispatcher uid")
 try: pidfd = os.pidfd_open(disp)
 except OSError: die("dispatcher gone")
-def load(p):
-    try: return json.load(open(p))
-    except Exception: return None
-def acct(d):
-    try: return (d.get("auth_mode"), d["tokens"]["account_id"])
-    except Exception: return None
 
 # ---- NBiS workspace lock + read-only lease (NVDAP-04) ----
 LOCKDIR = "/run/nwis/locks"; LEASEDIR = "/run/nwis/leases"; FENCEDIR = "/var/lib/nwis"
@@ -126,12 +126,28 @@ def release():
     log("RELEASED NBiS workspace lock: job %s token %d" % (jid, token))
 atexit.register(release)
 # ---- end lock ----
-CURSOR_HOME = "/var/lib/nullink-nbis/cursor"
-CAUTH_DIR = CURSOR_HOME + "/.config/cursor"
-for d in (CURSOR_HOME, CURSOR_HOME + "/.config", CAUTH_DIR):
-    os.makedirs(d, mode=0o700, exist_ok=True); os.chown(d, NBIS.pw_uid, NBIS.pw_gid)
-fd, tmp = tempfile.mkstemp(dir=CAUTH_DIR); os.write(fd, open(CURSOR_AUTH, "rb").read()); os.fchmod(fd, 0o600); os.fchown(fd, NBIS.pw_uid, NBIS.pw_gid); os.close(fd)
-os.replace(tmp, CAUTH_DIR + "/auth.json")
+# The sandbox can write everything below SCRATCH, so root must never resolve a path in there: each component
+# is opened with O_NOFOLLOW and all file work is relative to the resulting directory fd.
+def open_scratch(*parts):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    dfd = os.open(SCRATCH, flags)
+    for part in parts:
+        try: os.mkdir(part, 0o700, dir_fd=dfd)
+        except FileExistsError: pass
+        try: nfd = os.open(part, flags, dir_fd=dfd)
+        finally: os.close(dfd)
+        dfd = nfd; os.fchown(dfd, NBIS.pw_uid, NBIS.pw_gid)
+    return dfd
+def put_auth(dfd, data):
+    tmp = "auth.json." + uuid.uuid4().hex
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data); f.flush(); os.fchmod(fd, 0o600); os.fchown(fd, NBIS.pw_uid, NBIS.pw_gid)
+    os.replace(tmp, "auth.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+try:
+    auth_dfd = open_scratch("cursor", ".config", "cursor"); put_auth(auth_dfd, open(CURSOR_AUTH, "rb").read())
+except OSError as e: die("unsafe cursor auth directory: %s" % e)
+os.close(auth_dfd)
 env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "NWIS_UNIT": unit, "LANG": "C.UTF-8",
        "NWIS_LEASE_FILE": LEASE, "NWIS_JOB_ID": jid, "NWIS_LEASE_TOKEN": str(token)}
 # ---- Council relay capture (dispatcher side) ----

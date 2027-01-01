@@ -6,12 +6,17 @@ refused (logged + alert to Morc via Nullink /api/admin/reply) when tracked files
 changes, the checkout is not on the configured branch, or the update is not a fast-forward.
 A tarball of tracked files is written before updating; a failed health check rolls back with
 ``git reset --keep <previous>`` (refuses to discard local changes), never ``--hard``.
+
+Privileges: the checkout and every pushed commit are untrusted input for root. Git and the test
+commands therefore run as the (non-root) owner of ``.git``; only ``systemctl restart``, the backup
+and the state files are handled as root.
 """
 from __future__ import annotations
 
 import fcntl
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -20,6 +25,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import Iterable
 
 CONFIG_FILE = Path(os.environ.get("SERVER_DEPLOY_CONFIG", "/etc/server-deploy/repos.json"))
 STATE = Path(os.environ.get("SERVER_DEPLOY_STATE", "/var/lib/server-deploy"))
@@ -28,7 +34,29 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SERVICE_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
 
 
-def run(args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def unprivileged(repo_path: Path) -> dict:
+    """subprocess options that drop root to the owner of the checkout's .git (no-op when not root)."""
+    if os.geteuid() != 0:
+        return {}
+    uid = os.lstat(repo_path / ".git").st_uid
+    if uid == 0:
+        raise RuntimeError(f"{repo_path}/.git is owned by root; it must belong to an unprivileged deploy user")
+    try:
+        gid = pwd.getpwuid(uid).pw_gid
+    except KeyError:
+        raise RuntimeError(f"{repo_path}/.git is owned by unknown uid {uid}") from None
+    if gid == 0:
+        raise RuntimeError(f"the owner of {repo_path}/.git must not be in group root")
+    return {
+        "user": uid,
+        "group": gid,
+        "extra_groups": [],
+        "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8",
+                "GIT_TERMINAL_PROMPT": "0"},
+    }
+
+
+def run(args: list[str], cwd: Path | None = None, check: bool = True, **options) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         args,
         cwd=str(cwd) if cwd else None,
@@ -36,17 +64,28 @@ def run(args: list[str], cwd: Path | None = None, check: bool = True) -> subproc
         text=True,
         capture_output=True,
         timeout=300,
+        **options,
     )
 
 
 def git(repo_path: Path, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    # The hook runs as root while the checkout is owned by the service user;
-    # trust only this configured repo path (avoids git "dubious ownership").
+    # Never run git as root here: the owner of .git controls its config and hooks.
+    # Hooks and fsmonitor are switched off as well; a deploy needs neither.
     return run(
-        ["/usr/bin/git", "-c", f"safe.directory={repo_path}", *args],
+        ["/usr/bin/git", "-c", f"safe.directory={repo_path}", "-c", "core.hooksPath=/dev/null",
+         "-c", "core.fsmonitor=false", *args],
         cwd=cwd or repo_path,
         check=check,
+        **unprivileged(repo_path),
     )
+
+
+def refuse_foreign_owned(repository: str, repo_path: Path, paths: Iterable[Path]) -> None:
+    """Refuse up front rather than let git stop halfway on files left by deploys that ran it as root."""
+    uid = os.lstat(repo_path / ".git").st_uid
+    foreign = sorted(str(p) for p in paths if os.path.lexists(p) and os.lstat(p).st_uid != uid)
+    if foreign:
+        refuse(repository, "paths not owned by the owner of .git", ", ".join(foreign[:5]))
 
 
 def health_ok(check: dict, attempts: int = 15) -> bool:
@@ -163,6 +202,8 @@ def deploy(repository: str, commit: str) -> None:
         except BlockingIOError:
             return
 
+        refuse_foreign_owned(repository, repo_path, (
+            Path(root, name) for root, dirs, files in os.walk(repo_path / ".git") for name in dirs + files))
         dirty = git(repo_path, "status", "--porcelain", "--untracked-files=no").stdout.strip()
         if dirty:
             refuse(repository, "tracked production changes present", dirty[:500])
@@ -178,14 +219,21 @@ def deploy(repository: str, commit: str) -> None:
             return
         if git(repo_path, "merge-base", "--is-ancestor", previous, commit, check=False).returncode != 0:
             refuse(repository, f"{commit[:12]} is not a fast-forward of {previous[:12]}")
+        changed = git(repo_path, "diff", "--name-only", "--no-renames", "-z", previous, commit).stdout
+        refuse_foreign_owned(repository, repo_path, {
+            repo_path / parent for rel in changed.split("\0") if rel for parent in Path(rel).parents})
 
-        stage = Path(tempfile.mkdtemp(prefix="stage-", dir=STATE))
+        # Not below STATE: that is root-only (0700) and the deploy user must be able to reach the stage.
+        stage = Path(tempfile.mkdtemp(prefix="server-deploy-stage-"))
         try:
+            user = unprivileged(repo_path)
+            if user:
+                os.chown(stage, user["user"], user["group"])
             git(repo_path, "worktree", "add", "--detach", str(stage), commit)
             for command in test_commands:
                 if not isinstance(command, list) or not command or not all(isinstance(item, str) for item in command):
                     raise RuntimeError("test commands must be non-empty argument arrays")
-                run(command, cwd=stage)
+                run(command, cwd=stage, **unprivileged(repo_path))
 
             backup = backup_tracked(repo_path, repository, previous)
             merged = git(repo_path, "merge", "--ff-only", commit, check=False)

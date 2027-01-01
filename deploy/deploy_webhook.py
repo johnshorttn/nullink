@@ -24,7 +24,7 @@ SECRET_FILE = Path(os.environ.get(
 ))
 WORKER = os.environ.get(
     "NULLINK_DEPLOY_WORKER",
-    "/opt/nullink/deploy/deploy_worker.py",
+    "/usr/local/lib/nullink-deploy/deploy_worker.py",
 )
 MAX_BODY = 1024 * 1024
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
