@@ -27,8 +27,8 @@ class GmailAdapter(ProviderAdapter):
     def enabled(self, account):
         try: scopes = self.g.granted_scopes(account)
         except Exception: return False, 'Gmail credentials unavailable; reconnect'
-        from gmail import missing_scopes
-        if missing_scopes(scopes): return False, 'Reconnect Gmail to allow label sync'
+        from gmail import can_write_labels
+        if not can_write_labels(scopes): return False, 'Reconnect Gmail to allow label sync'
         return True, 'Label sync enabled'
     def find_label(self, account, name):
         with self.g.state.db() as db:

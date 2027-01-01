@@ -12,6 +12,8 @@ from html.parser import HTMLParser
 TAGS = {'p','br','div','span','b','strong','i','em','u','s','strike','del','a','ol','ul','li','blockquote','pre','code','h1','h2','h3','img','sub','sup','hr','font'}
 VOID = {'br','img','hr'}
 DROP = {'script','style','iframe','object','embed','applet','frame','frameset','noscript','template','svg','math','form','textarea','select','button','input','audio','video','canvas','base','link','meta','head','title','xml'}
+# Dropped elements that never have an end tag: nothing follows that would close them, so they never start a skip.
+DROP_VOID = {'input','base','link','meta','embed','frame'}
 CSS_PROPS = {'color','background-color','font-size','font-family','font-weight','font-style','text-decoration','text-align','padding-left','margin-left','margin','border-left','padding'}
 CSS_VALUE = re.compile(r'^[#(),.%\w\s\'"-]{1,120}$')
 SAFE_URL = re.compile(r'^(https?:|mailto:|tel:)', re.I)
@@ -47,10 +49,11 @@ def _classes(value):
 class _Clean(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.out = []; self.stack = []; self.skip = 0; self.images = []; self.token = secrets.token_hex(6)
+        self.out = []; self.stack = []; self.skip = []; self.images = []; self.token = secrets.token_hex(6)
     def handle_starttag(self, tag, attrs):
         if self.skip or tag in DROP:
-            if tag not in VOID and tag not in ('base', 'link', 'meta', 'input'): self.skip += 1
+            # Only dropped elements are tracked; ordinary markup inside them must not keep the skip open.
+            if tag in DROP and tag not in DROP_VOID: self.skip.append(tag)
             return
         if tag not in TAGS: return
         a = dict((k.lower(), v or '') for k, v in attrs)
@@ -78,11 +81,14 @@ class _Clean(HTMLParser):
         self.out.append('<' + tag + ''.join(' %s="%s"' % (k, html.escape(v, quote=True)) for k, v in clean) + '>')
         if tag not in VOID: self.stack.append(tag)
     def handle_startendtag(self, tag, attrs):
+        # <svg/> and <math/> are complete elements, and so is anything self-closed inside a dropped one.
+        if self.skip or tag in ('svg', 'math'): return
         self.handle_starttag(tag, attrs)
         if tag not in VOID and not self.skip and self.stack and self.stack[-1] == tag: self.handle_endtag(tag)
     def handle_endtag(self, tag):
         if self.skip:
-            if tag in DROP: self.skip -= 1
+            if tag in self.skip:
+                while self.skip.pop() != tag: pass
             return
         if tag == 'font': tag = 'span'
         if tag in self.stack:

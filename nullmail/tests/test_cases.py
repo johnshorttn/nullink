@@ -107,7 +107,8 @@ class CaseStoreTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):reader.detail(c['id'])
     def test_spam_purge_keeps_linked_cases_and_ignores_unlinked_mail(self):
         self.combined();c=self.create(message=cases.reference(self.key))
-        for key in (self.key,self.second):self.mail.move('inbox',key,'spam');os.utime(self.mail.locate('spam',key),(1,1))
+        for key in (self.key,self.second):self.mail.move('inbox',key,'spam')
+        with self.store.db() as db:db.execute('UPDATE spam_since SET since=1')
         self.assertEqual(self.mail.purge_spam(),2);self.assertTrue(self.service.detail(c['id'])['members'][0]['deleted'])
         with self.store.db() as db:self.assertEqual([r[0] for r in db.execute('SELECT message_id FROM case_tombstones')],[self.key])
     def test_missing_message_without_tombstone_still_fails_closed(self):

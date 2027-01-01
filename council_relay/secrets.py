@@ -46,6 +46,15 @@ def header_secrets(headers: dict | None) -> list[str]:
     return found
 
 
+def redact_known(text: str, values: tuple | list) -> str:
+    """Scrub exact secret values only. For room text, where the key-shape patterns would eat normal words."""
+    out = str(text)
+    for value in values:
+        if value and len(value) >= 6:
+            out = out.replace(value, "[redacted]")
+    return out
+
+
 def redact(text: str, extras: tuple | list = ()) -> str:
     out = _SECRET_RE.sub("[redacted]", str(text))
     for extra in extras:

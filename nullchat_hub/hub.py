@@ -25,6 +25,7 @@ log = logging.getLogger("nullchat")
 
 _ID = re.compile(r"^[A-Za-z0-9_.:-]{8,80}$")
 _ROOM = re.compile(r"^room_[0-9a-f]{16}$")
+REPEAT_TEXT = "The last three replies were nearly the same, so this exchange was stopped. A new message starts a fresh one."
 
 
 class HubError(Exception):
@@ -77,12 +78,19 @@ def _insert_message(conn, *, room_id, speaker, kind, text, created, chain_id=Non
     return dict(row)
 
 
-def _bot_texts(conn, room_id: str) -> list[str]:
+def _bot_texts(conn, room_id: str, chain_id: str) -> list[str]:
+    """Bot replies in one chain. A new human message opens a new chain, so its repeat window starts empty."""
     rows = conn.execute(
-        "SELECT text FROM messages WHERE room_id=? AND speaker_kind='bot' ORDER BY id",
-        (room_id,),
+        "SELECT text FROM messages WHERE room_id=? AND chain_id=? AND speaker_kind='bot' ORDER BY id",
+        (room_id, chain_id),
     ).fetchall()
     return [row["text"] for row in rows]
+
+
+def _close_repeat(conn, room_id: str, chain_id: str, stamp: str) -> None:
+    _close_chain(conn, chain_id, "repeat", stamp)
+    _insert_message(conn, room_id=room_id, speaker="system", kind="system", text=REPEAT_TEXT,
+                    created=stamp, chain_id=chain_id)
 
 
 def _cancel_chain(conn, chain_id: str, reason: str, stamp: str) -> None:
@@ -489,7 +497,9 @@ class Hub:
                     "UPDATE turns SET status='skipped', skip_reason=?, finished_at=? WHERE id=?",
                     (reason, stamp, turn["id"]),
                 )
-                if reason in ("time_limit", "max_bot_turns", "max_bot_to_bot", "repeat"):
+                if reason == "repeat":
+                    _close_repeat(conn, turn["room_id"], turn["chain_id"], stamp)
+                elif reason in ("time_limit", "max_bot_turns", "max_bot_to_bot"):
                     _close_chain(conn, turn["chain_id"], reason, stamp)
                 elif reason in ("room_paused", "room_stopped"):
                     _cancel_room(conn, turn["room_id"], reason, stamp)
@@ -522,7 +532,7 @@ class Hub:
             return "max_bot_turns"
         if turn["cause"] == "bot" and chain["consecutive_b2b"] >= self.settings.max_consecutive_b2b:
             return "max_bot_to_bot"
-        if repeat_detected(_bot_texts(conn, turn["room_id"]), self.settings.repeat_ratio):
+        if repeat_detected(_bot_texts(conn, turn["room_id"], turn["chain_id"]), self.settings.repeat_ratio):
             return "repeat"
         bot = self.settings.bot(turn["bot_id"])
         if bot is None:
@@ -671,8 +681,8 @@ class Hub:
             if (now - opened).total_seconds() > self.settings.chain_limit_seconds:
                 _close_chain(conn, chain["id"], "time_limit", stamp)
                 return
-            if repeat_detected(_bot_texts(conn, turn["room_id"]), self.settings.repeat_ratio):
-                _close_chain(conn, chain["id"], "repeat", stamp)
+            if repeat_detected(_bot_texts(conn, turn["room_id"], turn["chain_id"]), self.settings.repeat_ratio):
+                _close_repeat(conn, turn["room_id"], chain["id"], stamp)
                 return
             if bot_turns >= self.settings.max_bot_turns:
                 _close_chain(conn, chain["id"], "max_bot_turns", stamp)

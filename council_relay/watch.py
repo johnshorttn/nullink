@@ -5,6 +5,7 @@ import ctypes
 import ctypes.util
 import os
 import select
+import signal
 import struct
 from pathlib import Path
 
@@ -76,6 +77,35 @@ class Inotify:
         os.close(self.fd)
 
 
+class SignalWake:
+    """A pipe that becomes readable when a signal arrives.
+
+    The handlers only set flags, and Python resumes select() after they return (PEP 475), so without
+    this an idle relay would not notice SIGTERM or SIGHUP until the next file event.
+    """
+
+    def __init__(self):
+        self.fd, self._write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            self._previous = signal.set_wakeup_fd(self._write, warn_on_full_buffer=False)
+            self._installed = True
+        except ValueError:  # not the main thread, which is the only one that gets signals
+            self._installed = False
+
+    def drain(self) -> None:
+        try:
+            while os.read(self.fd, 512):
+                pass
+        except BlockingIOError:
+            pass
+
+    def close(self) -> None:
+        if self._installed:
+            signal.set_wakeup_fd(self._previous)
+        os.close(self.fd)
+        os.close(self._write)
+
+
 def serve(relay, path: Path, on_reload=None) -> None:
     """Run until relay.stop. Message wakes are inotify. Async runs use poll_seconds."""
     path = Path(path)
@@ -83,6 +113,7 @@ def serve(relay, path: Path, on_reload=None) -> None:
         raise SystemExit(f"messages file not found: {path}")
     relay.bootstrap(path)
     watcher = Inotify(path)
+    wake = SignalWake()
     try:
         while not relay.stop:
             if getattr(relay, "reload_requested", False):
@@ -90,18 +121,18 @@ def serve(relay, path: Path, on_reload=None) -> None:
                 if on_reload:
                     on_reload(relay)
             timeout = relay.cfg.poll_seconds if relay.has_async() else None
-            try:
-                ready, _, _ = select.select([watcher.fd], [], [], timeout)
-            except InterruptedError:
-                continue
+            ready, _, _ = select.select([watcher.fd, wake.fd], [], [], timeout)
+            if wake.fd in ready:
+                wake.drain()
             if relay.stop:
                 break
-            if ready:
+            if watcher.fd in ready:
                 watcher.read()
                 if relay.has_async():
                     relay.poll_async()
                 relay.drain(path)
-            elif relay.has_async():
+            elif not ready and relay.has_async():
                 relay.poll_async()
     finally:
+        wake.close()
         watcher.close()

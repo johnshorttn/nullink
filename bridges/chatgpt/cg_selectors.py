@@ -58,7 +58,9 @@ CODE_BLOCK_SELECTOR = "pre"
 CODE_LANG_SELECTORS = ["pre > div > div:first-child", "[class*='lang']"]
 TOAST_SELECTORS = ["[role='alert']", "[data-testid*='toast']", ".toast-root"]
 
-# ---- answer-level error text (checked only on SHORT answers/toasts) ------
+# ---- error text (searched in toasts only) --------------------------------
 BUSY_RE = r"(something went wrong|network error|error generating a response|an error occurred|hmm\.\.\.something seems to have gone wrong)"
+# The site can also put these errors where the answer goes. Must match the WHOLE answer, never part of one.
+BUSY_ANSWER_RE = r"(hmm\.\.\. ?)?something (went wrong|seems to have gone wrong)\.?|(there was an )?error generating a response\.?|network error\.?"
 RATE_LIMIT_RE = r"(you'?ve reached (our|your|the) (limit|usage)|usage (cap|limit)|too many requests|you'?ve hit the (free plan )?limit|rate limit)"
 CONTEXT_FULL_RE = r"(conversation is too long|maximum (context|conversation) length|start a new chat to continue)"

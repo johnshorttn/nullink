@@ -101,8 +101,35 @@ class LargeGmailTests(unittest.TestCase):
  def test_local_spam_move_and_purge(self):
   local=MailStore(self.root/'local');f=local.root/'cur'/'m1:2,S';f.write_bytes(b'Subject: local\r\n\r\nx')
   k=local.key(f);local.move('inbox',k,'spam');mail=CombinedMail(local,self.client)
-  self.assertEqual(mail.purge_spam(),0);import os;p=local.locate('spam',k);os.utime(p,(1,1))
+  self.assertEqual(mail.purge_spam(),0);self.age(k)
   self.assertEqual(mail.purge_spam(),1);self.assertEqual(list(local.files('spam')),[])
+ def age(self,key):
+  with self.state.db() as db:self.assertEqual(db.execute('UPDATE spam_since SET since=1 WHERE id=?',(key,)).rowcount,1)
+ def test_old_message_marked_spam_keeps_its_full_retention(self):
+  import os
+  local=MailStore(self.root/'local');mail=CombinedMail(local,self.client);keys=[]
+  for n in ('old1','old2','old3'):
+   f=local.root/'cur'/(n+':2,S');f.write_bytes(b'Subject: '+n.encode()+b'\r\n\r\nx');os.utime(f,(1,1));keys.append(local.key(f))
+  a,b,c=keys;mail.move('inbox',a,'spam');local.move('inbox',b,'spam')   # b: in Spam with no record, like pre-upgrade mail
+  now=time.time();self.assertEqual(mail.purge_spam(now),0);self.assertEqual(mail.purge_spam(now+29*86400),0)
+  # leaving Spam and coming back starts a new period
+  mail.move('spam',a,'inbox');mail.move('inbox',a,'spam');self.age(b);self.assertEqual(mail.purge_spam(now),1);self.assertTrue(local.locate('spam',a))
+  self.age(a);mail.move('spam',a,'archive');mail.move('archive',a,'spam');self.assertEqual(mail.purge_spam(now),0)
+  self.assertEqual(mail.purge_spam(now+31*86400),1)
+  with self.state.db() as db:self.assertEqual(db.execute('SELECT count(*) FROM spam_since').fetchone()[0],0)
+  self.assertTrue(local.locate('inbox',c))
+ def test_listing_skips_cache_files_that_vanish_or_break(self):
+  key=self.connect();mail=CombinedMail(MailStore(self.root/'local'),self.client)
+  ids={n:self.client.ingest(OWNER,key,n,True) for n in ('small1','small2','small3')}
+  real=mail.local.read;gone=self.client.cache.locate('inbox',ids['small1']);forgotten=self.client.cache.locate('inbox',ids['small2'])
+  def read(p):
+   if p==gone:raise FileNotFoundError(p)
+   msg=real(p)
+   if p==forgotten:self.client.forget(ids['small2'])   # row removed between read and metadata
+   return msg
+  mail.local.read=read
+  self.assertEqual([m['subject'] for m in mail.listing()],['small small3'])
+  with self.assertRaises(FileNotFoundError):mail.metadata(forgotten,real(forgotten))
  def test_backfill_paused_by_default_new_mail_continues_and_resume(self):
   key=self.connect();self.assertTrue(self.client.accounts(OWNER)[0]['backfill_paused']);self.client.start_import(OWNER,key,True)
   r=self.tick(key);self.assertEqual((r['status'],r['stage']),('history','older_paused'))
@@ -147,7 +174,7 @@ class LargeGmailTests(unittest.TestCase):
   with self.assertRaises(ValueError):self.client.map_label(OWNER,key,'Label_2','b'*24,'auto')
   with self.assertRaises(ValueError):self.client.map_label(OWNER,key,'Label_2',lid,'forever')
  def test_write_back_disabled_without_modify_scope(self):
-  self.scope=' '.join(x for x in SCOPE.split() if 'modify' not in x and 'labels' not in x)
+  self.scope='openid email '+gmail.READ+' '+gmail.COMPOSE
   key=self.connect();st=self.client.sync.status('gmail',key)
   self.assertEqual((st['enabled'],st['reason']),(False,'Reconnect Gmail to allow label sync'))
   self.client.ingest(OWNER,key,'small1',True);mail=CombinedMail(MailStore(self.root/'local'),self.client)
@@ -180,8 +207,9 @@ class LargeGmailTests(unittest.TestCase):
   key=self.connect();self.client.ingest(OWNER,key,'small1',True)
   self.assertEqual(self.client.accounts(OWNER)[0]['imported'],1)
   self.assertFalse(self.client.sync.status('gmail',key)['enabled'])
-  self.assertEqual(gmail.missing_scopes(self.client.granted_scopes(key)),gmail.REQUESTED)
-  self.assertEqual(gmail.SCOPE.split(),['openid','email','https://mail.google.com/','https://www.googleapis.com/auth/gmail.modify','https://www.googleapis.com/auth/gmail.labels','https://www.googleapis.com/auth/gmail.compose','https://www.googleapis.com/auth/gmail.settings.basic','https://www.googleapis.com/auth/gmail.settings.sharing'])
+  self.assertEqual(gmail.missing_scopes(self.client.granted_scopes(key)),[gmail.MODIFY])
+  self.assertEqual(gmail.SCOPE.split(),['openid','email','https://www.googleapis.com/auth/gmail.modify'])   # no permanent delete, no settings
+  self.assertEqual(gmail.missing_scopes({gmail.FULL}),[])   # an older, wider grant keeps working
  def test_setup_status_details_never_leak_tokens_and_shortcuts(self):
   key=self.connect();self.client.start_import(OWNER,key,True);self.client.sync_now(OWNER,key)
   d=self.client.details(OWNER)[0];blob=json.dumps(d)
@@ -192,4 +220,44 @@ class LargeGmailTests(unittest.TestCase):
   with self.state.db() as db:db.execute("INSERT INTO provider_ops VALUES ('op1','gmail',?,'small1','[]','[]','[]','[]','failed',8,0,'e',0)",(key,))
   self.assertEqual(self.client.retry_failed_now(OWNER,key),{'messages_requeued':1,'writeback_requeued':1})
   with self.assertRaises(PermissionError):self.client.sync_now('intruder',key)
+ # ---- network runs outside the app's global lock; state may change during any request ----
+ def test_requests_release_the_lock_and_restore_it(self):
+  import app,threading
+  key=self.connect();self.client.start_import(OWNER,key,True);free=[];http=self.client.http;stream=self.client.stream
+  def probe(call):
+   def run(*a,**k):
+    def other():
+     got=app.MUTATION._lock.acquire(timeout=2);free.append(got)
+     if got:app.MUTATION._lock.release()
+    t=threading.Thread(target=other);t.start();t.join();return call(*a,**k)
+   return run
+  self.client.http=probe(http);self.client.stream=probe(stream);app.network_outside_lock(self.client)
+  with app.MUTATION:
+   self.client.ingest(OWNER,key,'big1',True);self.client.sync_page(OWNER,key);self.assertTrue(app.MUTATION._lock.locked())
+  self.assertFalse(app.MUTATION._lock.locked());self.assertGreater(len(free),4);self.assertTrue(all(free))
+ def test_changes_during_a_sync_pass_are_not_overwritten(self):
+  key=self.connect();self.client.start_import(OWNER,key,True);http=self.client.http;hits=[]
+  def during(url,*a,**k):
+   if '/messages?' in url and not hits:
+    hits.append(self.client.sync_page(OWNER,key));self.client.set_backfill(OWNER,key,False)
+   return http(url,*a,**k)
+  self.client.http=during
+  self.assertEqual(self.client.sync_page(OWNER,key)['status'],'changed');self.assertEqual(hits,[{'status':'busy'}])
+  a=self.client.account(OWNER,key);self.assertEqual((a['phase'],a['stage'],a['backfill_paused']),('import','recent',0))
+  self.assertEqual(self.client.sync_page(OWNER,key)['stage'],'older')
+ def test_refresh_does_not_replace_a_newer_grant_or_drop_a_new_label(self):
+  key=self.connect();http=self.client.http
+  with self.state.db() as db:
+   old=json.loads(self.client.cipher.decrypt(db.execute('SELECT token FROM gmail_accounts').fetchone()[0]));old['expires_at']=0
+   db.execute('UPDATE gmail_accounts SET token=?',(self.client.cipher.encrypt(json.dumps(old).encode()).decode(),))
+  def reconnects(url,*a,**k):
+   with self.state.db() as db:db.execute("UPDATE gmail_accounts SET token='NEW'")
+   return http(url,*a,**k)
+  self.client.http=reconnects;self.client.access_token(OWNER,key)
+  with self.state.db() as db:self.assertEqual(db.execute('SELECT token FROM gmail_accounts').fetchone()[0],'NEW')
+  def creates(url,*a,**k):
+   with self.state.db() as db:db.execute("INSERT INTO gmail_labels VALUES (?,'Label_new','Fresh','user')",(key,))
+   return {'labels':[]}
+  self.client.http=creates;self.client.access_token=lambda *a:'t'
+  self.client.refresh_labels(OWNER,key,force=True);self.assertEqual(self.client.sync.adapter('gmail').find_label(key,'fresh'),'Label_new')
 if __name__=='__main__':unittest.main()

@@ -45,7 +45,7 @@ const setupCard=(title,sub)=>{const c=el('section',undefined,'panel setup-card')
 const connectGmail=async()=>{const r=await api('gmail/connect',{});location.assign(r.authorization_url);};
 async function setupExternal(root){
  const g=await api('gmail/status');
- root.append(el('p','Connected mail providers. Local nullverse.cloud mail stays primary. Gmail is imported read-side; write-back (labels, Cases, Spam, read, archive) needs the full permission grant.','muted'));
+ root.append(el('p','Connected mail providers. Local nullverse.cloud mail stays primary. Gmail is imported read-side; write-back (labels, Cases, Spam, read, archive) needs Google’s “read, compose and send” (gmail.modify) permission.','muted'));
  for(const blocker of g.blockers)root.append(el('p','⚠ '+blocker,'warning'));
  for(const a of g.accounts){
   const acct=el('section',undefined,'panel provider-account');acct.append(el('h2',a.address),el('p','Provider: Gmail · '+(a.error?'⚠ '+a.error:'Connected'),'small muted'));

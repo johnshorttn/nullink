@@ -41,13 +41,15 @@ class GmailTests(unittest.TestCase):
   self.assertNotIn('fixture-access',encrypted);self.assertNotIn('fixture-refresh',encrypted)
   with self.assertRaises(PermissionError):self.client.access_token('other',result['account_id'])
  def test_deleted_or_purged_gmail_member_keeps_case_for_its_account_only(self):
-  import os
   account=self.connect();mail=CombinedMail(MailStore(self.root/'local'),self.client)
   service=lambda ids:Cases(self.state,mail,ids,OWNER,permissions(OWNER,ids))
   for native in ('gone1','gone2'):
    key=self.client.ingest(OWNER,account,native,True);c=service([account]).create({'title':native,'request_id':'fixture-gmail-'+native,'message':mail.reference(key)})['case']
    if native=='gone1':mail.move('inbox',key,'trash');mail.delete('trash',key,True)
-   else:mail.move('inbox',key,'spam');os.utime(mail.locate('spam',key),(1,1));self.assertEqual(mail.purge_spam(),1)
+   else:
+    mail.move('inbox',key,'spam')
+    with self.state.db() as db:db.execute('UPDATE spam_since SET since=1')
+    self.assertEqual(mail.purge_spam(),1)
    m,=service([account]).detail(c['id'])['members'];self.assertEqual((m['deleted'],m['accounts'],m['message_ref']['provider']),(True,[account],'gmail'))
    with self.assertRaises(FileNotFoundError):service(['john@nullverse.cloud']).detail(c['id'])
  def test_no_config_no_network(self):

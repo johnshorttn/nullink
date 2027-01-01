@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +18,7 @@ from council_relay.policy import (
     pair_blocked, rollover, select_responders, would_exceed, would_exceed_turns, RoomMessage,
 )
 from council_relay.remote_runner import MAX_PROMPT
-from council_relay.secrets import load_secret, redact, secret_present
+from council_relay.secrets import load_secret, redact, redact_known, secret_present
 from council_relay.ssh_cli import MachineQueue, run_ssh
 
 _CAP_LABEL = {
@@ -37,6 +38,16 @@ _SIGN_IN = {
 }
 
 
+# A cloud run that cannot be read must not keep its seat busy for ever.
+ASYNC_MAX_AGE_SEC = 6 * 3600
+ASYNC_MAX_FAILING_SEC = 3600
+ASYNC_GONE = (404, 410)
+
+
+class StateError(Exception):
+    """state.json exists but cannot be used. It holds the spend caps and /stop, so never start without it."""
+
+
 class Relay:
     def __init__(self, cfg: Config, adapters: dict, poster, audit_path, state_path,
                  clock=None, transport=None, inline_remote=False):
@@ -48,11 +59,11 @@ class Relay:
         self.clock = clock or (lambda: __import__("time").time())
         self.transport = transport or run_ssh
         self.inline_remote = inline_remote
+        self.lock = threading.RLock()  # guards spend and state.json; SSH workers and the main loop both change them
         self.spend = self._load()
         self.history: list[RoomMessage] = []
         self.stop = False
         self.reload_requested = False
-        self.lock = threading.RLock()
         self.queues: dict[str, MachineQueue] = {}
         self._init_queues()
 
@@ -66,20 +77,32 @@ class Relay:
     def _load(self) -> Spend:
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            return Spend.from_dict(data)
+        except FileNotFoundError:
             return Spend()
-        return Spend.from_dict(data)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise StateError(
+                f"{self.state_path} cannot be read ({type(exc).__name__}). It holds the spend totals and the /stop "
+                "flag, so the relay will not start without it. Repair it, or move it away to start from zero."
+            ) from exc
 
     def save(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.spend.to_dict(), indent=2) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.state_path)
-        try:
-            os.chmod(self.state_path, 0o600)
-        except OSError:
-            pass
+        with self.lock:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            # mkstemp: a name of its own per save, mode 0600.
+            fd, tmp = tempfile.mkstemp(dir=self.state_path.parent, prefix=self.state_path.name + ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(self.spend.to_dict(), indent=2) + "\n")
+                os.replace(tmp, self.state_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     def record(self, **event) -> None:
         key = ""
@@ -226,25 +249,39 @@ class Relay:
             return
         if seat.provider == "codex":
             seat.options.setdefault("workdir", self.cfg.state_dir)
+        self._reserve(seat, estimate)
         try:
             reply = adapter.complete(system, transcript, seat)
         except Exception as exc:
+            kept = self._failed_charge(seat, estimate, exc)
             self.record(event="call", status="error", participant=pid, provider=seat.provider,
-                        model=seat.model, message_id=msg.id, error=_err(exc))
+                        model=seat.model, message_id=msg.id, error=_err(exc), cost_usd=_money(kept))
             return
-        self._finish_sync(seat, reply, msg)
+        self._finish_sync(seat, reply, msg, estimate)
+
+    def _reserve(self, seat: Participant, estimate: float) -> None:
+        """Charge the estimate before the call, on disk too, so a crash mid-call cannot lose it."""
+        add_spend(self.spend, seat.provider, estimate)
+        self.save()
+
+    def _failed_charge(self, seat: Participant, estimate: float, exc: Exception) -> float:
+        """Release the reservation only if the call was certainly not billed. Returns what stays charged."""
+        if not _unbilled(exc):
+            return estimate
+        add_spend(self.spend, seat.provider, -estimate)
+        return 0.0
 
     def _estimate(self, seat: Participant, system: str, transcript: str) -> float:
         prompt = estimate_tokens(system) + estimate_tokens(transcript)
         estimate = cost_usd(self.cfg, seat.provider, prompt, seat.max_output_tokens)
         return max(estimate, self.cfg.fallback(seat.provider))
 
-    def _finish_sync(self, seat: Participant, reply: Reply, msg: RoomMessage) -> None:
+    def _finish_sync(self, seat: Participant, reply: Reply, msg: RoomMessage, reserved: float) -> None:
         actual = cost_usd(
             self.cfg, seat.provider, reply.prompt_tokens, reply.completion_tokens,
             fallback_if_empty=True,
         )
-        add_spend(self.spend, seat.provider, actual)
+        add_spend(self.spend, seat.provider, actual - reserved)
         self.record(
             event="call", status="ok", participant=seat.id, provider=seat.provider,
             model=reply.model or seat.model, message_id=msg.id,
@@ -260,81 +297,128 @@ class Relay:
             system + "\n\nCouncil transcript:\n" + transcript
             + "\n\nReply in plain text for the council room. Do not open a pull request."
         )
+        self._reserve(seat, estimate)
         try:
             job = adapter.submit(prompt, seat, known.get("agent_id") or None)
         except Exception as exc:
             status = getattr(exc, "status", "")
             reason = "busy" if str(status) == "409" else "error"
+            kept = self._failed_charge(seat, estimate, exc)
+            if status in ASYNC_GONE:
+                self.spend.async_agents.pop(seat.id, None)  # deleted agent: launch a new one next time
             self.record(event="call", status=reason, participant=seat.id, provider=seat.provider,
-                        model=seat.model, message_id=msg.id, error=_err(exc))
+                        model=seat.model, message_id=msg.id, error=_err(exc), cost_usd=_money(kept))
             return
         agent_id = str(job.get("agent_id") or "")
         run_id = str(job.get("run_id") or "")
         if not agent_id or not run_id:
             self.record(event="call", status="error", participant=seat.id, provider=seat.provider,
-                        message_id=msg.id, error="missing_run")
+                        message_id=msg.id, error="missing_run", cost_usd=_money(estimate))
             return
-        add_spend(self.spend, seat.provider, estimate)
         self.spend.async_agents[seat.id] = {"agent_id": agent_id}
         self.spend.async_runs[seat.id] = {
             "agent_id": agent_id, "run_id": run_id, "reserved": estimate, "trigger_id": msg.id,
+            "submitted_at": self._now(),
         }
         self.record(event="call", status="submitted", participant=seat.id, provider=seat.provider,
                     model=seat.model, message_id=msg.id, run_id=run_id, cost_usd=_money(estimate))
 
     def poll_async(self) -> None:
+        """Main loop only. Provider requests run without the lock; every state change takes it."""
         if not self.spend.async_runs:
             return
-        self._rollover()
+        with self.lock:
+            self._rollover()
         for pid, run in list(self.spend.async_runs.items()):
             seat = self.cfg.participant(pid)
             adapter = self.adapters.get(pid)
             if seat is None or adapter is None or not hasattr(adapter, "poll"):
-                self.spend.async_runs.pop(pid, None)
+                with self.lock:
+                    self.spend.async_runs.pop(pid, None)
                 continue
             try:
                 result = adapter.poll(seat, run["agent_id"], run["run_id"])
             except Exception as exc:
-                self.record(event="call", status="error", participant=pid, provider=seat.provider,
-                            error=_err(exc), run_id=run.get("run_id"))
+                with self.lock:
+                    self._poll_failed(pid, seat, run, exc)
                 continue
             if result.state == "pending":
+                with self.lock:
+                    run.pop("failing_since", None)
+                    run.pop("failures", None)
+                    if self._run_age(run) >= ASYNC_MAX_AGE_SEC:
+                        self._drop_run(pid, seat, run, "expired", "did not finish in time")
                 continue
-            reserved = float(run.get("reserved") or 0.0)
-            if result.state == "done":
-                actual = cost_usd(
-                    self.cfg, seat.provider, result.prompt_tokens, result.completion_tokens,
-                    fallback_if_empty=True,
-                )
-                add_spend(self.spend, seat.provider, actual - reserved)
-                posted = bool(result.text) and not self.spend.halted and self.cfg.enabled
-                self.record(
-                    event="call", status="ok" if posted else "discarded",
-                    participant=pid, provider=seat.provider, model=seat.model,
-                    message_id=run.get("trigger_id"), run_id=run.get("run_id"),
-                    prompt_tokens=result.prompt_tokens, completion_tokens=result.completion_tokens,
-                    cost_usd=_money(actual),
-                )
-                if posted:
-                    self._post_seat(seat, result.text)
-            else:
-                add_spend(self.spend, seat.provider, -reserved)
-                self.record(event="call", status="error", participant=pid, provider=seat.provider,
-                            message_id=run.get("trigger_id"), run_id=run.get("run_id"),
-                            error=result.detail or "failed")
-            self._note_agent(adapter, seat, run["agent_id"])
-            self.spend.async_runs.pop(pid, None)
+            archived = self._agent_archived(adapter, seat, run["agent_id"])
+            with self.lock:
+                self._finish_run(pid, seat, run, result)
+                if archived:
+                    self.spend.async_agents.pop(pid, None)
         self.save()
 
-    def _note_agent(self, adapter, seat, agent_id: str) -> None:
-        try:
-            status = adapter.agent_status(seat, agent_id)
-        except Exception:
+    def _run_age(self, run: dict) -> float:
+        # Runs saved before submitted_at existed start their age at the first poll.
+        return self._now() - float(run.setdefault("submitted_at", self._now()))
+
+    def _poll_failed(self, pid: str, seat: Participant, run: dict, exc: Exception) -> None:
+        now = self._now()
+        run["failures"] = int(run.get("failures") or 0) + 1
+        failing = now - float(run.setdefault("failing_since", now))
+        self.record(event="call", status="error", participant=pid, provider=seat.provider,
+                    error=_err(exc), run_id=run.get("run_id"), failures=run["failures"])
+        if getattr(exc, "status", None) in ASYNC_GONE:
+            self._drop_run(pid, seat, run, "gone", "no longer exists")
+        elif failing >= ASYNC_MAX_FAILING_SEC or self._run_age(run) >= ASYNC_MAX_AGE_SEC:
+            self._drop_run(pid, seat, run, "unreachable", "could not be checked")
+
+    def _drop_run(self, pid: str, seat: Participant, run: dict, reason: str, why: str) -> None:
+        """Free the seat. The reservation stays charged: the run may have been billed."""
+        self.spend.async_runs.pop(pid, None)
+        self.spend.async_agents.pop(pid, None)  # may be deleted or still busy; the next turn launches a new one
+        self.record(event="call", status="dropped", participant=pid, provider=seat.provider,
+                    message_id=run.get("trigger_id"), run_id=run.get("run_id"), error=reason,
+                    cost_usd=_money(run.get("reserved") or 0.0))
+        if not self.spend.halted and self.cfg.enabled:
+            self._notice(f"{seat.name}'s cloud run {why}, so it was dropped. Mention @{seat.name} to try again.")
+
+    def _finish_run(self, pid: str, seat: Participant, run: dict, result) -> None:
+        reserved = float(run.get("reserved") or 0.0)
+        used = result.prompt_tokens > 0 or result.completion_tokens > 0
+        if result.state == "done" or used:
+            actual = cost_usd(
+                self.cfg, seat.provider, result.prompt_tokens, result.completion_tokens,
+                fallback_if_empty=True,
+            )
+        else:
+            actual = reserved  # failed with unknown usage: keep the reservation
+        add_spend(self.spend, seat.provider, actual - reserved)
+        self.spend.async_runs.pop(pid, None)
+        if result.state != "done":
+            self.record(event="call", status="error", participant=pid, provider=seat.provider,
+                        message_id=run.get("trigger_id"), run_id=run.get("run_id"),
+                        error=result.detail or "failed", cost_usd=_money(actual))
             return
-        if status == "ARCHIVED":
-            self.spend.async_agents.pop(seat.id, None)
+        posted = bool(result.text) and not self.spend.halted and self.cfg.enabled
+        self.record(
+            event="call", status="ok" if posted else "discarded",
+            participant=pid, provider=seat.provider, model=seat.model,
+            message_id=run.get("trigger_id"), run_id=run.get("run_id"),
+            prompt_tokens=result.prompt_tokens, completion_tokens=result.completion_tokens,
+            cost_usd=_money(actual),
+        )
+        if posted:
+            self._post_seat(seat, result.text)
+
+    def _agent_archived(self, adapter, seat, agent_id: str) -> bool:
+        try:
+            return adapter.agent_status(seat, agent_id) == "ARCHIVED"
+        except Exception:
+            return False
 
     def _post_seat(self, seat: Participant, text: str) -> None:
+        # Second layer: a seat must not repeat a configured key into the room, whoever it belongs to.
+        keys = [load_secret(p.key_env, p.key_file) for p in self.cfg.participants]
+        text = redact_known(text, [key for key in keys if key])
         try:
             message = self.poster.post(seat.name, text.strip())
         except Exception as exc:
@@ -381,13 +465,14 @@ class Relay:
         path = Path(path)
         messages, offset, lineno = read_new(path, 0, 0)
         room = [m for m in messages if m.session_id == self.cfg.room]
-        self.history = room[-self.cfg.context_messages:]
-        if self.spend.bootstrapped:
-            return
-        self.spend.offset = offset
-        self.spend.lineno = lineno
-        self.spend.bootstrapped = True
-        self.save()
+        with self.lock:
+            self.history = room[-self.cfg.context_messages:]
+            if self.spend.bootstrapped:
+                return
+            self.spend.offset = offset
+            self.spend.lineno = lineno
+            self.spend.bootstrapped = True
+            self.save()
 
     def drain(self, path: Path) -> int:
         path = Path(path)
@@ -401,9 +486,10 @@ class Relay:
                 continue
             self.handle(msg)
             handled += 1
-        self.spend.offset = offset
-        self.spend.lineno = lineno
-        self.save()
+        with self.lock:
+            self.spend.offset = offset
+            self.spend.lineno = lineno
+            self.save()
         return handled
 
     def has_async(self) -> bool:
@@ -511,13 +597,25 @@ class Relay:
         self._notice(text)
 
     def reload(self, cfg: Config, adapters: dict) -> None:
-        self.cfg = cfg
-        self.adapters = adapters
-        self._init_queues()
+        with self.lock:
+            self.cfg = cfg
+            self.adapters = adapters
+            self._init_queues()
 
 
 def _money(value: float) -> float:
     return round(float(value), 6)
+
+
+def _unbilled(exc: Exception) -> bool:
+    """True only when the provider cannot have charged for the call."""
+    if getattr(exc, "unsent", False) or isinstance(exc, (FileNotFoundError, PermissionError)):
+        return True  # never sent, or the local CLI could not be started
+    if str(exc) == "missing_key":
+        return True  # the adapter stopped before building a request
+    status = getattr(exc, "status", None)
+    # A 4xx is a refusal. 408 is a timeout, so work may have started.
+    return isinstance(status, int) and 400 <= status < 500 and status != 408
 
 
 def _err(exc: Exception) -> str:
