@@ -124,8 +124,6 @@ class Agent:
 
     # ---- intake ----
     def submit(self, ev: dict, submitter_uid: int | None = None) -> dict | None:
-        if not self.allow_reserved and str((ev or {}).get("action") or "").strip().lower() in RESERVED_ACTIONS:
-            raise ReservedActionError(f"{ev.get('action')} is reserved for the collector")
         ev = dict(ev)
         if submitter_uid is not None:
             ev.setdefault("details", {})
@@ -134,6 +132,10 @@ class Agent:
                 ev["identity_source"] = "os_user"
                 ev["identity_ref"] = str(submitter_uid)
         core = normalize(ev, self.redactor, self.roles)
+        # Check what will be spooled, not the raw input: normalize() can turn "integrity.chain break" into a
+        # reserved action, and the collector would then refuse that immutable entry (and all after it) forever.
+        if not self.allow_reserved and core["action"] in RESERVED_ACTIONS:
+            raise ReservedActionError(f"{core['action']} is reserved for the collector")
         return self.spool.append(core, self.host())
 
     def heartbeat(self) -> dict | None:

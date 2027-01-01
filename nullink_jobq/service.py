@@ -148,6 +148,7 @@ class Service:
         self.wake = WakeService(self.store, self.registry)
         self.router.after_commit = [self.after_change]
         self.core = threading.RLock()
+        self.submitting = {}        # (sender, event_id) -> nonce of lead submissions waiting on the master worker
         self.tick = threading.Event()
         self.stop = threading.Event()
         self.mirror = NullAuditMirror(cfg.get("nullaudit_socket"))
@@ -312,6 +313,8 @@ class Service:
                 "workers": {w: bool((c.get("workers") or {}).get(w, w == "codex")) for w in self.SUBMIT_WORKERS}}
 
     def _master_call(self, name, args, timeout=20.0):
+        """Never call this while holding self.core: the master worker calls back into this service
+        (op intake), which needs self.core on another thread."""
         import socket as _s
         s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
         s.settimeout(timeout)
@@ -362,19 +365,37 @@ class Service:
                        env["nonce"], float(env["ts"]), self.store.now(), status, json.dumps(resp)))
 
     def lead_submit(self, req):
-        import hashlib
         env = req.get("envelope")
-        actor, p, dup = self._verify_lead_request(env, "job.submit")
-        if dup is not None:
-            dup["duplicate"] = True
-            return dup
+        with self.core:
+            actor, p, dup = self._verify_lead_request(env, "job.submit")
+            if dup is not None:
+                dup["duplicate"] = True
+                return dup
+            # The event row is written only after the master answers, so this guard covers the gap.
+            claim = (actor.id, env["event_id"])
+            if claim in self.submitting:
+                raise ConflictError("this submission is already in progress; retry for its result", "in_progress")
+            if any(s == actor.id and n == env["nonce"] for (s, _), n in self.submitting.items()):
+                raise AuthError("nonce already used", "replay")
+            args = self._check_lead_submit(actor, p, req.get("prompt"))
+            self.submitting[claim] = env["nonce"]
+        try:
+            row = self._master_call("jobq_lead_submit", args)
+            with self.core:
+                return self._record_lead_submit(actor, env, args["runner"], row)
+        finally:
+            with self.core:
+                del self.submitting[claim]
+
+    def _check_lead_submit(self, actor, p, prompt):
+        """Policy checks for a verified lead submission. Returns the master worker's arguments."""
+        import hashlib
         cfg = self._submit_cfg()
         if not cfg["enabled"]:
             raise PermissionDenied("lead job submission is disabled", "submit_disabled")
         worker = p["worker"]
         if worker not in self.SUBMIT_WORKERS:
             raise ValidationError("worker must be codex, cursor or perplexity")
-        prompt = req.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 24000:
             raise ValidationError("prompt must contain 1-24000 characters")
         if hashlib.sha256(prompt.encode()).hexdigest() != p["prompt_hash"]:
@@ -390,8 +411,9 @@ class Service:
         if mode != "queue":
             raise ConflictError(f"NBiS queue mode is {mode}; lead submission needs queue mode", "mode")
         key = f"lead-{actor.id}-{p['request_key']}"
-        row = self._master_call("jobq_lead_submit", {"project": p["project"], "prompt": prompt, "request_key": key,
-                                                     "submitted_by": actor.id, "runner": worker})
+        return {"project": p["project"], "prompt": prompt, "request_key": key, "submitted_by": actor.id, "runner": worker}
+
+    def _record_lead_submit(self, actor, env, worker, row):
         jid = row.get("id")
         q = self.store.one("SELECT state, requested_by, module, assigned_worker FROM jobs WHERE id=?", (jid,)) if jid else None
         with self.store.tx() as c:
@@ -407,9 +429,10 @@ class Service:
 
     def lead_status(self, req):
         env = req.get("envelope")
-        actor, p, _ = self._verify_lead_request(env, "job.status")
-        jid = p["job_id"]
-        job = self.store.one("SELECT * FROM jobs WHERE id=?", (jid,))
+        with self.core:
+            _, p, _ = self._verify_lead_request(env, "job.status")
+            jid = p["job_id"]
+            job = self.store.one("SELECT * FROM jobs WHERE id=?", (jid,))
         out = {"job_id": jid, "queue": None, "master": None}
         if job is not None:
             keys = ("id", "project", "module", "title", "state", "block_reason", "revision", "requested_by",
@@ -461,8 +484,8 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             if op in ("submit", "job_status"):
                 try:
-                    with svc.core:
-                        return self._reply(svc.lead_submit(req) if op == "submit" else svc.lead_status(req))
+                    # Both take svc.core themselves and release it while they wait on the master worker.
+                    return self._reply(svc.lead_submit(req) if op == "submit" else svc.lead_status(req))
                 except AuthError as e:
                     with svc.core:
                         svc.router._audit_auth_failure(req.get("envelope"), e)

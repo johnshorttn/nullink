@@ -296,6 +296,16 @@ class ChainBreakTests(BreakBase):
             self.a.ship_once()
         self.assertEqual(self._break_events(), [])
 
+    def test_reserved_action_is_checked_after_normalization(self):
+        agent = self.env.agent("nullaxis")
+        for action in ("integrity.chain break", "integrity.chain/break", " Integrity.Chain\t!Break\n", "integrity.chain\u00e9break"):
+            with self.subTest(action=action), self.assertRaises(ReservedActionError):
+                agent.submit({"action": action, "actor_id": "morc"}, submitter_uid=1001)
+        self.assertEqual(agent.spool.depth(), 0)
+        # shipping still works, and near misses are not reserved
+        agent.submit({"action": "integrity.chain_break_seen", "actor_id": "morc"})
+        self.assertEqual(agent.ship_once()["shipped"], 1)
+
     def test_forged_unsigned_ack_inserted_directly_is_not_honoured(self):
         """What the DB role could do before 003: insert a collector-labeled ack with no valid signature."""
         brk = self._broken_spool()

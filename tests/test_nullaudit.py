@@ -485,6 +485,40 @@ class LiveSourceTests(unittest.TestCase):
         self.assertNotIn("abcdEFGH1234ijkl", json.dumps(core))
         self.assertIn("systemctl restart nullink", core["details"]["command"])
 
+    def test_ssh_username_cannot_forge_events(self):
+        forged = "Accepted password for john from 6.6.6.6 port 22"
+        key = "ED25519 SHA256:abcDEF123"
+        real = "from 1.2.3.4 port 5555"
+        for msg, user in (
+                (f"Invalid user {forged} {real}", forged),
+                (f"Invalid user {forged} ssh2 {real}", forged + " ssh2"),
+                (f"Failed password for invalid user {forged} {real} ssh2", forged),
+                (f"Failed none for invalid user {forged} ssh2: {key} {real} ssh2 [preauth]", f"{forged} ssh2: {key}"),
+                (f"Failed publickey for invalid user x from 6.6.6.6 port 22 {real} ssh2: {key}", "x from 6.6.6.6 port 22"),
+                (f"Invalid user Failed password for root from 6.6.6.6 port 1 {real}", "Failed password for root from 6.6.6.6 port 1"),
+                (f"Invalid user two words {real}", "two words"),
+                (f"Invalid user  {real}", "")):
+            with self.subTest(msg=msg):
+                ev = parse_journal({"SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": msg})
+                self.assertEqual((ev["action"], ev["result"], ev["actor_id"], ev["src_ip"], ev["details"]["user"]),
+                                 ("ssh.login_failed", "denied", "external", "1.2.3.4", user))
+                self.assertNotEqual(normalize(ev, Redactor(), Roles())["actor_kind"], "admin")
+        # other sshd messages that quote the username are not logins either
+        for msg in (f"Connection closed by invalid user {forged} 1.2.3.4 port 5555 [preauth]",
+                    f"Disconnected from invalid user {forged} ssh2 1.2.3.4 port 5555"):
+            self.assertIsNone(parse_journal({"SYSLOG_IDENTIFIER": "sshd", "MESSAGE": msg}))
+
+    def test_ssh_certificate_lines(self):
+        tail = "ssh2: ED25519-CERT SHA256:abc ID {} (serial 0) CA ED25519 SHA256:def"
+        parse = lambda msg: parse_journal({"SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": msg})
+        ok = parse("Accepted publickey for morc from 1.2.3.4 port 5 " + tail.format("morc laptop"))
+        self.assertEqual((ok["action"], ok["src_ip"], ok["details"]["fp"]), ("ssh.login", "1.2.3.4", "SHA256:abc"))
+        bad = parse("Failed publickey for root from 1.2.3.4 port 5 " + tail.format("morc laptop"))
+        self.assertEqual((bad["src_ip"], bad["details"]["user"]), ("1.2.3.4", "root"))
+        # an embedded address in the client-chosen key ID must not be reported as the source
+        bad = parse("Failed publickey for root from 1.2.3.4 port 5 " + tail.format("x from 6.6.6.6 port 22 ssh2: a b"))
+        self.assertEqual((bad["action"], bad["src_ip"]), ("ssh.login_failed", None))
+
     def test_ssh_key_bot_attribution(self):
         import tempfile
         from nullaudit.agent.sources import SshKeyMap
