@@ -11,6 +11,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
 from cryptography.fernet import Fernet, InvalidToken
+from cases import record_deletion
 from core import MailStore, MAX_MAIL, FOLDERS, SPAM_DAYS, addresses
 
 READ='https://www.googleapis.com/auth/gmail.readonly'
@@ -655,11 +656,11 @@ class CombinedMail:
         cutoff=(now or time.time())-days*86400;count=0
         for p in list(self.gmail.cache.files('spam')):
             if p.stat().st_mtime<cutoff:
-                key=self.key(p)
+                key=self.key(p);record_deletion(self.gmail.state,self,p)
                 if self.gmail.reference(key):self.gmail.forget(key)
                 p.unlink(missing_ok=True);count+=1
         for p in list(self.local.files('spam')):
-            if p.stat().st_mtime<cutoff:p.unlink(missing_ok=True);count+=1
+            if p.stat().st_mtime<cutoff:record_deletion(self.gmail.state,self,p);p.unlink(missing_ok=True);count+=1
         return count
     def attachment(self,folder,key,index):
         if not self.gmail.reference(key):return self.local.attachment(folder,key,index)
@@ -678,10 +679,11 @@ class CombinedMail:
     def delete(self,folder,key,confirm=False):
         """Permanent local delete from Trash. A Gmail message is tombstoned so sync never re-imports it;
         the Gmail copy itself stays in Gmail Trash (Gmail empties it after 30 days). Nothing is deleted at Google."""
-        if not self.gmail.reference(key):return self.local.delete(folder,key,confirm)
         if confirm is not True:raise ValueError('Permanent delete requires confirmation')
         if folder!='trash':raise ValueError('Move the message to Trash before deleting it permanently')
-        p=self.gmail.cache.locate(folder,key);self.gmail.forget(key);p.unlink(missing_ok=True)
+        p=self.locate(folder,key);record_deletion(self.gmail.state,self,p)
+        if not self.gmail.reference(key):return self.local.delete(folder,key,confirm)
+        self.gmail.forget(key);p.unlink(missing_ok=True)
     def move(self,folder,key,target):
         if not self.gmail.reference(key):return self.local.move(folder,key,target)
         result=self.gmail.cache.move(folder,key,target)

@@ -128,16 +128,25 @@ def details(msg):
             'dkim_domains': re.findall(r'\bd=([A-Za-z0-9.-]+)', ' '.join(str(v) for v in msg.get_all('DKIM-Signature', [])))[:5]}
 
 # ---- Script-safety scan (detection only; scripts never run) ----
+# Mail is untrusted and `re` holds the GIL, so every pattern must be linear: no two adjacent
+# quantifiers that match the same bytes, and nothing that rescans the same tag from several starts.
 SCRIPT_PATTERNS = [
     ('script tag', re.compile(rb'<\s*script\b', re.I)),
-    ('inline event handler', re.compile(rb'<[^>]{0,2000}\son[a-z]{3,20}\s*=', re.I)),
-    ('javascript: URL', re.compile(rb'(?:href|src|action|formaction)\s*=\s*["\']?\s*(?:java|vb)script:', re.I)),
+    ('inline event handler', re.compile(rb'<[^<>]*\son[a-z]{3,20}\s*=', re.I)),
+    ('javascript: URL', re.compile(rb'(?:href|src|action|formaction)\s*=\s*(?:["\']\s*)?(?:java|vb)script:', re.I)),
     ('iframe/frame', re.compile(rb'<\s*i?frame\b', re.I)),
     ('form', re.compile(rb'<\s*form\b', re.I)),
     ('embedded object', re.compile(rb'<\s*(?:object|embed|applet)\b', re.I)),
     ('obfuscated script', re.compile(rb'\beval\s*\(|\batob\s*\(|String\.fromCharCode|document\.write\s*\(|\bunescape\s*\(|(?:\\x[0-9a-f]{2}){12,}|(?:%u[0-9a-f]{4}){6,}', re.I)),
-    ('meta refresh', re.compile(rb'<\s*meta[^>]+http-equiv\s*=\s*["\']?refresh', re.I)),
 ]
+META_TAG = re.compile(rb'<\s*meta[^>]+', re.I)          # consumes the whole tag, so matches never overlap
+META_REFRESH = re.compile(rb'http-equiv\s*=\s*["\']?refresh', re.I)
+
+def script_kinds(data):
+    kinds = [kind for kind, rx in SCRIPT_PATTERNS if rx.search(data)]
+    if any(META_REFRESH.search(tag.group()) for tag in META_TAG.finditer(data)): kinds.append('meta refresh')
+    return kinds
+
 RISKY_EXT = {'.html': 'HTML attachment', '.htm': 'HTML attachment', '.xhtml': 'HTML attachment', '.svg': 'SVG (can contain script)', '.js': 'JavaScript',
              '.jse': 'JScript', '.vbs': 'VBScript', '.vbe': 'VBScript', '.hta': 'HTML application', '.ps1': 'PowerShell', '.psm1': 'PowerShell',
              '.bat': 'batch script', '.cmd': 'batch script', '.wsf': 'Windows script', '.wsh': 'Windows script', '.scr': 'screensaver executable',
@@ -163,8 +172,7 @@ def scan(msg):
         if budget <= 0: continue
         data = (p.get_payload(decode=True) or b'')[:budget]; budget -= len(data)
         if ctype in ('text/html', 'image/svg+xml', 'application/xhtml+xml') or ext in ('.html', '.htm', '.svg', '.xhtml', '.hta'):
-            for kind, rx in SCRIPT_PATTERNS:
-                if rx.search(data): add(kind, 'found in ' + ('HTML body' if not name else name), where)
+            for kind in script_kinds(data): add(kind, 'found in ' + ('HTML body' if not name else name), where)
         if b'vbaProject' in data or (data[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1' and (b'VBA' in data or b'Macros' in data)):
             add('Office macro', 'VBA macro project in ' + (name or ctype), where)
     return found
